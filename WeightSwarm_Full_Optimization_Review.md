@@ -1,5 +1,16 @@
 # WeightSwarm — Full Optimization Review and Breakthrough Opportunity Map
 
+> **REVISION 2 — Full local-inference acceleration, current competitive landscape, and prebuilt-quantization-vs-prebuilt-quantization review**  
+> **Updated:** December 20, 2026  
+> **Preservation:** The complete original Review v1 follows below without deletion or omission. This revision appends a new research and architecture addendum after the original Section 24. The original WeightSwarm v2.2 and Inference Layer v1.1 source documents remain unchanged.  
+> **Research status:** Unlike the original Review v1, this addendum includes external research checked on December 20, 2026. Published figures below are attributed to their respective authors and experimental conditions; they are not WeightSwarm measurements.
+
+**Revision 2 executive direction:** WeightSwarm should evolve from a weight-delivery system with an inference advisor into a **profile-driven, multi-objective inference optimization and execution system**. It should be able to select and coordinate backend, kernels, weight representation, quantization, speculative method, MoE expert layout, precision residency, KV policy, memory placement, and workload scheduling. The original system architecture remains the asset fabric and local control plane; this addendum defines how to make the local execution path itself more competitive.
+
+---
+
+# WeightSwarm — Full Optimization Review and Breakthrough Opportunity Map
+
 **Document type:** Independent architecture review and optimization capture  
 **Baseline reviewed:** `WeightSwarm — Full Technical Documentation v2.2` and `WeightSwarm Inference Layer — Technical Design v1.1`  
 **Review date:** December 20, 2026  
@@ -1796,3 +1807,1212 @@ That is materially broader than decentralized model distribution. It is also tes
 **Can it become faster than what is known?** It may outperform selected baselines on selected workloads through coordinated optimization. That claim must be earned through controlled comparisons. The highest-value research is not to pretend physical limits disappear; it is to make fewer operations fall onto the critical path.
 
 **What is the largest opportunity?** Make the whole stack predictive and joint: configuration, precision, draft, expert residency, device placement, transport, warm-up, and model transition should be one coordinated plan, with every prediction corrected by local measurements.
+
+
+
+# Addendum 2 — Full State-of-the-Art Acceleration Dive
+
+**Research cutoff:** December 20, 2026  
+**Purpose:** Expand the original review into a direct competitive program for local inference, with particular emphasis on full-local-model users and direct prebuilt-quantization comparisons.  
+**Relationship to prior content:** This is additive. The 24 original sections and original 70-lever matrix are preserved above. New levers below extend that matrix; they do not invalidate the prior rows.
+
+## 25. Executive findings from the expanded review
+
+The expanded review changes the priority order in four important ways.
+
+1. **WeightSwarm needs an execution optimizer, not only a weight optimizer.** The catalog should publish and resolve models, quantizations, expert packs, and speculative artifacts, but a local execution planner must choose the actual runtime/backend/kernel/profile for the user's hardware and workload.
+2. **The most important quantization test is prebuilt quant versus prebuilt quant.** Compare the best existing Q4-class artifact against WeightSwarm's independently produced Q4-class artifact on the same model, hardware, backend, runtime, and quality constraints. “Can we derive Q4 locally?” is a separate acquisition-cost question, not the quantization-performance question.
+3. **MoE storage layout is a first-order inference optimization.** Generic tensor chunking is not sufficient for the hot path. Complete `(layer, expert)` blocks should have execution-oriented contiguous, aligned packs, with direct-I/O/pinned-buffer paths where the OS and device support them. A strong implementation must directly compete with SGLang's SSD Expert Pack, not merely with generic mmap offload.
+4. **Precision can be tiered inside a model and inside an expert.** Recent work on adaptive-precision expert offload suggests keeping a cheap executable base available and fetching only precision refinements for experts whose quality contribution justifies it. This is a separate approximate-inference profile with explicit fidelity controls, not an invisible replacement for exact execution.
+
+### 25.1 The real target
+
+The target is not “always maximize tokens per second.” It is:
+
+> For a stated quality floor and workload, minimize time and resources required to deliver useful, correct-enough output—while selecting the best supported local execution path and preserving user control.
+
+The system must optimize the **quality–latency–throughput–memory–energy Pareto frontier**. A single scalar score can rank candidates for a selected profile, but the system should retain the frontier and expose the trade-offs.
+
+### 25.2 What can be claimed now
+
+- WeightSwarm has a credible architecture for integrating weight availability, local execution optimization, and population measurements.
+- Current systems already contain powerful components that WeightSwarm must absorb or beat: kernel libraries, specialized serving runtimes, SSD expert packs, adaptive speculation, mixed-precision quantization, and KV/prefix caching.
+- The new research literature provides specific mechanisms worth implementing or benchmarking; it does not prove WeightSwarm will be faster.
+- A coordinated system can outperform a fixed baseline on selected workloads if its decisions reduce critical-path work and its control overhead remains below the savings.
+- No honest architecture can promise to beat every optimized runtime on every GPU, CPU, model, context length, concurrency level, and objective.
+
+**Important correction to the original Inference Layer v1.1:** its statement that speculative decoding is the only resident-model tokens-per-second lever is too restrictive. Quantization can directly accelerate a fully resident model when it reduces weight traffic or activates more efficient hardware-native matrix kernels; backend/kernel selection, fused operations and graph execution can also improve the resident hot loop. The network still does not accelerate a resident model's decode path merely by supplying its weights. The additional acceleration comes from the representation and execution path selected after the weights are resident.
+
+## 26. Competitive landscape: what WeightSwarm must beat, absorb, or orchestrate
+
+The previous review's competitive framing remains valid but needs a more precise baseline set. WeightSwarm is not competing with one monolithic “local inference” product. It competes against specialist systems at each layer.
+
+| Area | Strong current baseline class | What it already does | WeightSwarm response |
+|---|---|---|---|
+| GPU inference kernels | FlashInfer and runtime-native fused kernels | Specialized attention, GEMM, MoE, low-bit and sparse kernels; backend selection by hardware generation | Integrate and profile these first. Build custom kernels only where measured gaps remain. |
+| Local serving/runtime | SGLang, vLLM, TensorRT-LLM, llama.cpp, ExLlama, MLX, other hardware-native engines | Scheduling, graph execution, kernels, quantized formats, speculative decoding, caching, device-specific optimizations | Be a planner/provider across runtimes; do not replace the best backend without evidence. |
+| MoE SSD streaming | SGLang SSD Expert Pack and related expert-aware streaming paths | Contiguous expert pack, aligned direct I/O, pinned staging, asynchronous H2D, bounded GPU expert cache | Absorb the physical layout and I/O path; extend to verified LAN/WAN tiering and predictive cross-layer delivery. |
+| MoE expert prediction | ProMoE, Pre-gated MoE, AdapMoE, APEX, DoMoE and related research | Hidden-state/cross-layer prediction, confidence-based prefetch, domain-aware routing tables, adaptive cache policy | Combine local signals, confidence, domain and task priors, cache pressure, transfer time and precision-cost models. |
+| Adaptive expert precision | MoE-APEX and APRO-MoE | Dynamic or nested expert precision to avoid fetching/holding maximum precision for every expert | Make precision refinements first-class, content-addressed, cacheable and selectable under an explicit quality profile. |
+| Speculative decoding | EAGLE, native MTP, DFlash, DSpark, DSpine, n-gram, suffix, adaptive verification | Different draft styles, per-request confidence and verification control | Build a runtime-aware method selector and benchmark every compatible method. Do not hard-code EAGLE/Medusa. |
+| Weight quantization | llama.cpp imatrix/importance-aware quantization, GPTQ/AWQ/AutoRound/HQQ and NVIDIA ModelOpt AutoQuantize | Importance-aware and per-layer mixed precision; hardware-specific low-bit formats | Run a prebuilt-vs-prebuilt tournament; co-design quantization with actual backend kernels and model workload. |
+| KV/prefix cache | SGLang HiCache, vLLM prefix caching, CPU/memory tier systems, recent KV research | Prefix reuse, hierarchical caching, cache quantization, cache-aware eviction | Optional runtime bridge, local/private by default. Do not confuse KV sharing with WeightSwarm's weight fabric. |
+| Model acquisition/distribution | Model-serving caches, registries, P2P distribution, local model managers | Download acceleration and artifact caching | Preserve the network differentiator: immutable verified assets, peer aggregation, local import, expert-level streaming and population profiles. |
+
+### 26.1 Direct MoE competitor: SGLang SSD Expert Pack
+
+SGLang's August 29, 2026 SSD Expert Pack article describes a practical consumer-hardware MoE path: complete `(layer, expert)` payloads are laid out contiguously, read into preallocated aligned pinned buffers using `O_DIRECT`, transferred asynchronously to a GPU expert cache, and reused on cache hits. Its authors explicitly note that direct I/O does not increase SSD physical bandwidth; it removes a page-cache-to-pinned-memory traversal, a synchronization handoff, and page-cache pollution. [S1][S2]
+
+The article reports the following results on one consumer machine (Intel Ultra5 230F, 32 GB RAM, 2 TB TiPro9000 SSD, RTX 5090 32 GB), with ten fixed requests sent one at a time, five Alpaca and five MMLU, temperature 0, and 200 output tokens:
+
+| Model comparison | Prefill result reported | Decode result reported | Interpretation |
+|---|---:|---:|---|
+| DeepSeek-V4-Flash vs its stated baseline | 2.28× Alpaca; 3.39× MMLU | 6.92× Alpaca; 6.55× MMLU | Strong result for this setup and baseline; not a universal speedup. |
+| Kimi-K3 vs llama.cpp | 6.96× Alpaca; 5.80× MMLU | 3.30× Alpaca; 3.52× MMLU | Cross-runtime comparison; must be reproduced and extended under matched runtime/hardware settings. |
+
+The article also explicitly describes an important remaining limitation: in its current execution path, an expert-cache miss is awaited before the MoE kernel that consumes that expert launches. Reads and transfers for missing experts may overlap with each other, but the described path does not overlap that delivery with the consuming MoE compute. This is an important opportunity for WeightSwarm to investigate cross-step and cross-layer prefetch pipelines—without assuming the overlap is always possible. [S1][S2]
+
+**WeightSwarm consequence:** Expert Pack-style storage and `O_DIRECT` are not optional exotic optimizations for the MoE tier. They should be a required baseline and a first-class execution format. WeightSwarm can add verified content addressing, LAN/WAN source selection, fragment recovery, peer-level replication, confidence prefetch and a shared performance model. It must not claim that the content-addressed network alone is faster than SGLang's local SSD hot path.
+
+### 26.2 New expert-precision competitor: APRO-MoE
+
+A December 10, 2026 preprint, APRO-MoE, describes a nested expert representation. Every expert has an executable low-precision base resident in memory; higher-precision refinement data is fetched from SSD only when the routing history and accumulated gating weight justify the upgrade. The paper reports, on its evaluated Qwen3.5 models, 10.0–20.9× request-level prefill throughput, 2.1–2.6× single-request decode rate, and at 16 concurrent requests up to 19.75× and 9.86× aggregate output throughput over the fastest evaluated SSD-offloading baselines for the two tested models. It reports MMLU and HellaSwag scores within 0.3 percentage points of its uniform high-precision baseline in its evaluation setting. These are paper-specific results, not portable guarantees. [S3]
+
+This suggests a major WeightSwarm research direction:
+
+- Store an always-executable base representation for each expert in a fast tier.
+- Store refinement information (residuals, correction blocks, or a higher-precision expert variant) in slower local or swarm tiers.
+- Use route confidence, gating contribution, task/profile requirements and available bandwidth to decide which experts warrant refinement.
+- Reuse reconstructed refined experts across subsequent tokens/requests while their value exceeds cache opportunity cost.
+- Preserve a clearly identified approximate/adaptive-precision mode and a full-quality mode.
+
+This is more interesting than merely adding more Q4 files to a catalog. It makes the model's precision distribution adapt to actual runtime need.
+
+### 26.3 Adaptive prefetch research: confidence and domain matter
+
+- **MoE-APEX (ASPLOS 2026)** combines token-level dynamic expert loading, layer-level adaptive prefetch and sequence-level cost-aware caching, including substituting lower-precision variants for less-critical cache-miss experts. It reports 1.34×–9.75× decode speedups over the state-of-the-art offloading systems evaluated across its edge devices. This is an especially relevant competitor because it couples precision and offload rather than optimizing each separately. [S23]
+- APEX uses a lightweight prefetch router and confidence model; its paper reports over 99% overlap accuracy and up to 26% lower per-token latency and 41% better energy-delay product in its correctness-preserving mode over its tested baselines. [S4]
+- DoMoE builds domain-specific routing tables and balances prediction quality against prediction overhead; its paper reports 1.32× average throughput and a 1.22× expert-hit-ratio improvement in its evaluated settings. [S5]
+- The prior ProMoE, Pre-gated MoE and AdapMoE mechanisms in the original documents remain relevant. Their predictions should be evaluated as a family of interchangeable predictors rather than treated as one universal routing heuristic.
+- SGLang v1.0's December 2026 release highlights also show that modern serving engines are integrating hierarchical KV, adaptive speculation, low-latency execution, sparse-attention memory, low-bit attention/GEMM/MoE kernels and SSD Expert Pack. This is a reminder that the benchmark target is a moving runtime stack, not a frozen list of older algorithms. [S24]
+
+A predictor that is accurate but too expensive is not a speedup. A predictor with excellent recall but excessive false positives can evict useful experts or saturate the storage bus. WeightSwarm must optimize **net saved critical-path time**, not prediction accuracy in isolation.
+
+## 27. New first-class engine: the WeightSwarm Execution Planner
+
+The main conceptual change is to create a control-plane component that chooses an entire executable configuration, not isolated settings.
+
+Suggested name: **WSEP — WeightSwarm Execution Planner**. The internal runtime component can remain `ws-infer`; WSEP describes the role and objective, not necessarily a new crate.
+
+### 27.1 Joint decision vector
+
+For a given model and request/workload, the planner considers:
+
+```text
+ExecutionPlan = {
+  model_artifact,
+  quantization_or_precision_profile,
+  backend_and_kernel_family,
+  device_and_layer_placement,
+  speculative_method_and_verify_budget,
+  attention_and_KV_policy,
+  expert_pack_and_expert_cache_policy,
+  prefetch_horizon_and_confidence_threshold,
+  batch_and_request_schedule,
+  graph_or_compile_specialization,
+  memory_reservations,
+  power_thermal_policy,
+  model_and_adapter_resident_set,
+  fallback_and_rollback_plan
+}
+```
+
+Not all fields apply to every architecture. Dense models do not need expert policies; models without draft support do not need speculative pairs; pure-local mode does not use WAN placement. The planner chooses from valid combinations only.
+
+### 27.2 Why a joint plan is better than independent optimizers
+
+Independent optimizers can conflict:
+
+- A quantizer chooses a format that fits VRAM but has no fast kernel on the installed GPU.
+- A speculative drafter improves single-user latency but consumes memory needed for KV cache or the target's resident hot set.
+- A graph-capture strategy reduces launch overhead but reserves too much VRAM and lowers concurrency.
+- An aggressive prefetch policy loads experts that are soon evicted by a model swap.
+- A scheduler batches requests to maximize aggregate throughput but damages interactive TPOT.
+- A quantized expert base lowers storage bytes but adds dequantization work on every use.
+
+WSEP evaluates the **combined plan** with a cost model and rejects improvements that create a larger cost elsewhere.
+
+### 27.3 Control-loop architecture
+
+1. **Probe:** detect accelerator, memory topology, available kernels, driver/runtime, storage, OS, power/thermal status and link capabilities.
+2. **Resolve:** find compatible model artifacts, quant packs, expert packs, draft methods, adapters and runtime backends.
+3. **Predict:** estimate workload shape, concurrency, prefix reuse, expert demand, expected model transitions and request deadlines.
+4. **Plan:** generate a small candidate set using measured cost tables and learned priors.
+5. **Prepare:** reserve memory, warm kernels/graphs, stage weights, cache experts, attach drafts and start prefetch.
+6. **Execute:** observe runtime events without placing control-plane work in the token-critical path.
+7. **Measure:** record per-request metrics, quality/acceptance signals, stalls, copy time, cache hits, energy and memory pressure.
+8. **Adapt:** update the next plan with hysteresis and bounded changes; avoid oscillation or unexpected mid-response behavior.
+9. **Validate:** periodically run low-impact canaries or replay benchmarks and roll back regressions.
+
+### 27.4 Planner must be fast and safe
+
+The planner should not perform expensive search on each token. Use a two-timescale design:
+
+- **Slow loop:** installation, model import, idle time, session start, hardware change, or profile change. Runs calibration, backend search, quantization choice, graph capture and plan preparation.
+- **Fast loop:** per token/batch/request. Uses constant-time or bounded-cost decisions: expert cache admission, speculative verify length, request priority and prefetch dispatch.
+
+No heavy Python control logic, filesystem metadata scans, network DHT lookups, or profiling should occur on the GPU execution critical path. Precompute and cache all necessary decisions.
+
+## 28. Profiles, balance and the multi-objective optimizer
+
+Keep the existing performance-profile and balancing idea, but make it a core system contract rather than a table of recommendations.
+
+### 28.1 Profiles are explicit objective functions
+
+WeightSwarm should provide these profiles, with user-selectable preferences and an automatic mode:
+
+| Profile | Primary objective | Guardrails |
+|---|---|---|
+| **Balanced (default)** | Best useful performance across TTFT, TPOT, throughput, quality, memory and energy | Stable quality floor; bounded memory; avoid extreme trade-offs |
+| **Interactive** | Minimize TTFT and p95/p99 TPOT for one user | Limit batching delay; favor fast resident hot set and low-overhead speculation |
+| **Maximum single-session speed** | Maximize one request's decode speed | Permit more draft memory/compute if net gain is measured |
+| **Aggregate throughput** | Maximize completed tokens or requests per second at target SLO | Continuous batching, admission control and fairness |
+| **Quality-first** | Preserve maximum task quality subject to hardware | Higher precision, conservative adaptive expert refinement, no lossy shortcuts |
+| **Long-context / agentic** | Minimize repeated prefill and tool-loop wall-clock | Prefix/KV reuse, cache-aware prompt handling, stable resident model sets |
+| **Memory-constrained** | Make the largest useful workload fit with tolerable stalls | Expert streaming, adaptive precision, strict cache budget and prefetch confidence |
+| **Energy / thermal** | Minimize joules per useful token and throttling | Power-aware placement, batch timing and device choice |
+| **Offline / privacy-first** | Best performance with network/telemetry disabled | Local model import, local priors and local caches only |
+| **Workflow completion** | Minimize total task completion time | Model cascades, router/coder/verifier schedule, predictive warm-up and adapters |
+
+### 28.2 Maintain a Pareto frontier
+
+Do not collapse every candidate into one universal “WeightSwarm score.” Maintain a Pareto set across:
+
+- task quality / pass rate / perplexity or agreed validation metric;
+- TTFT and p50/p95/p99 TPOT;
+- single-stream decode rate;
+- aggregate output throughput and goodput under SLO;
+- peak and steady-state GPU/CPU/RAM/VRAM usage;
+- storage bytes and network bytes per request;
+- energy per useful output token;
+- stability and variance across runs.
+
+The profile chooses a point or a constrained region on that frontier. Users should be able to inspect why a setting was selected and pin a configuration.
+
+### 28.3 Hysteresis and session stability
+
+Do not change quant, model, or semantic behavior unexpectedly in the middle of a response. Within-session safe adaptation may include speculative verify budget, cache policy, prefetch horizon, and batch scheduling. Changes to weight precision or expert approximation should follow the user's selected policy and documented layer/token boundary rules; fidelity escalation should default to a session restart unless a validated nested representation supports safe refinement.
+
+### 28.4 Profiles are hardware- and software-specific
+
+A profile key must include more than “GPU class”:
+
+```text
+(model hash, tokenizer hash, quant artifact hash,
+ runtime + version, backend + kernel version,
+ accelerator model + memory size + topology,
+ driver + firmware, CPU + NUMA topology,
+ storage device + filesystem + direct-I/O capability,
+ power/thermal mode, OS, batch/concurrency,
+ context-length band, task/workload class, sampling policy)
+```
+
+A public aggregate can be coarser for privacy, but local measurements should retain the detailed compatible key. Population aggregates are only priors, not guarantees.
+
+## 29. Quantization: the direct prebuilt-Q4-versus-prebuilt-Q4 competition
+
+This is a central new workstream. Separate three distinct questions that were previously blended together:
+
+1. **Artifact acquisition:** Is a published quant faster to fetch, or should it be generated locally from a source pack?
+2. **Quantization quality:** At a given effective bit budget, which quantizer preserves the most task quality?
+3. **Inference execution speed:** Given a ready-to-run quantized checkpoint, which artifact/backend/kernel combination actually produces the fastest useful inference?
+
+The user’s direct question concerns the third, and it must be benchmarked as **prebuilt versus prebuilt**.
+
+### 29.1 The fair Q4-vs-Q4 tournament
+
+For a chosen exact source model and hardware target, compare at least:
+
+| Candidate | Example | What it tests |
+|---|---|---|
+| Upstream best prebuilt Q4 | Strong community GGUF Q4_K_M / IQ variant, or backend-native AWQ/GPTQ/EXL2 W4 path | Existing best available reference, not a weak default |
+| WeightSwarm prebuilt Q4 | Generated offline using selected calibration and importance data | Whether WeightSwarm quantization process improves same-budget quality or speed |
+| WeightSwarm execution-aware mixed Q4 | Per-layer/per-tensor/per-expert assignments with effective average near the chosen Q4 budget | Whether non-uniform precision produces a better quality–speed point |
+| Backend-native low-bit candidate | FP4/NVFP4/MXFP4 or architecture-supported W4A16/W4A8 | Whether hardware-native formats execute faster than generic 4-bit formats |
+| Higher-precision reference | FP8/BF16 or corresponding reference | Quality and throughput ceiling |
+| Lower-precision reference | Q3/Q2/other supported low-bit | Fit/throughput boundary and quality degradation |
+
+Do not assume that “Q4” means identical precision. A nominal 4-bit checkpoint may have different effective bits-per-weight because of scales, group metadata, zero-points, outlier tensors, unquantized embeddings, high-precision layers, padding, and packing. Report both nominal format and actual effective BPE / bytes per parameter.
+
+**Source-lineage rule:** ideally, create the WeightSwarm candidate from the same original BF16/FP16 (or stronger canonical) source used to create the upstream quant. Do not re-quantize an upstream Q4 into another Q4 and then claim a fair quality comparison; that can stack quantization error. If only a pre-quantized source exists, record its exact provenance and compare it as a separate conversion experiment. Repacking an existing Q4 into a better runtime layout may improve load or execution without improving the information quality of its weights.
+
+### 29.2 Three mandatory comparison tracks
+
+**Track A — Same backend and same runtime.** Hold hardware, driver, runtime version, kernel selection policy, prompt, batch, context, sampling and concurrency constant. Compare the packs through the same backend where supported. This isolates differences in weight representation, memory traffic and quantization layout.
+
+**Track B — Best supported production stack for each artifact.** Let each format use its best supported backend and kernel. This answers what a user should actually run. It does not isolate quantization alone, so report it separately.
+
+**Track C — Quality matched.** Choose candidates that fall within a declared task-quality tolerance or equivalent held-out evaluation band. A WeightSwarm Q4.6 that preserves quality may be compared against an upstream Q4_K_M; a lower nominal bit count can still be a fair quality-matched contender. Report the effective BPE and exact task results.
+
+Add two additional resource views:
+
+- **Same effective BPE:** equalize actual stored weight bits per parameter, including metadata and exceptions.
+- **Same memory budget:** compare the fastest quality-valid artifact fitting the same VRAM/RAM budget.
+
+Never blend the results of these tracks into one multiplier.
+
+### 29.3 What can make WeightSwarm Q4 faster than upstream Q4?
+
+A new quantizer alone does not guarantee faster inference. If both artifacts use the same format, same tensor layout and same kernels, runtime differences may be negligible. WeightSwarm can win only through measurable differences such as:
+
+1. **Lower effective bit cost at equal quality:** use better calibration and per-layer/per-tensor sensitivity to reduce bytes read without unacceptable quality loss.
+2. **Hardware-native representation:** select a format the target GPU/CPU can multiply efficiently rather than one that requires expensive unpacking or dequantization.
+3. **Kernel-friendly grouping:** choose block/group sizes that map well to the backend's tile sizes, alignment and vector widths.
+4. **Outlier-aware packing:** retain sensitive outlier channels/blocks at higher precision while lowering the rest, if this improves the quality–speed point and the kernel supports it efficiently.
+5. **Per-layer and per-expert assignments:** assign precision based on sensitivity and actual runtime contribution, not a uniform global bit width.
+6. **Backend-native layout:** serialize tensors in the order, stride, tiling and packing format expected by the selected kernel to avoid runtime transposes or repacking.
+7. **Fused dequantization and matrix multiplication:** avoid separate unpack/dequant passes where the accelerator supports fused low-bit operations.
+8. **Activation-aware formats:** select W4A16, W4A8, W8A8, FP8, NVFP4/MXFP4 or other supported combinations based on kernel support, not storage size alone.
+9. **Cache alignment and expert locality:** arrange hot groups so fewer cache lines, pages, reads and H2D operations are needed.
+10. **Workload-specific calibration:** preserve the quality of the tasks the selected profile actually serves, while preventing overfitting to the public calibration set.
+
+### 29.4 Quantization–kernel co-design
+
+The quantizer must optimize a target execution contract, not just reconstruction error. Its output should be evaluated by:
+
+- quality loss / task metrics;
+- actual bytes transferred from memory;
+- unpack/dequantization time;
+- kernel occupancy and tensor-core/vector utilization;
+- memory bandwidth and cache-line behavior;
+- launch count and intermediate allocations;
+- per-layer and per-expert time;
+- end-to-end TPOT and throughput.
+
+A format with lower perplexity loss can still be slower. A smaller file can still be slower. A nominal 4-bit format can be slower than FP8/BF16 if the backend has excellent native high-precision kernels but inefficient low-bit dequantization. Conversely, a native FP4/INT4 kernel can be markedly faster if the hardware path is optimized.
+
+### 29.5 Methods to benchmark, not to assume
+
+The quantization tournament should include, where architecture and runtime support permit:
+
+- GGUF families including Q4_K_M and IQ families, with importance-matrix calibration;
+- GPTQ and AWQ variants;
+- EXL2 where the ExLlama backend is relevant;
+- AutoRound/HQQ and other supported post-training methods;
+- backend-native FP8 and FP4 variants;
+- NVIDIA NVFP4 / MXFP4 on compatible generations and software stacks;
+- mixed-precision per-layer and per-tensor formats;
+- per-expert mixed precision for MoE;
+- model-family-specific formats such as ternary/BitNet only when the model was trained or adapted for that representation.
+
+Current toolchains already provide important parts of this space: llama.cpp supports importance-matrix-guided quantization, tensor overrides and target bits-per-weight; Hugging Face lists several quantization families; NVIDIA ModelOpt AutoQuantize searches per-layer assignments under an effective bit budget. WeightSwarm must therefore go beyond “we also support mixed precision.” Its differentiator is the joint choice of quant, runtime, kernel, workload profile, caching and artifact distribution. [S6][S7][S8][S9]
+
+### 29.6 The quantization manifest must be execution-aware
+
+A prebuilt WeightSwarm artifact should carry:
+
+- source model root hash, tensor schema and tokenizer hash;
+- quantizer name/version/commit and exact recipe;
+- calibration corpus identifier/hash and license/provenance metadata (never user prompts);
+- per-layer/per-tensor/per-expert dtype and group-size assignments;
+- effective BPE, total bytes, outlier/high-precision exceptions;
+- scale/zero-point encoding, layout, alignment and packing metadata;
+- supported accelerator families, runtime versions, backend and kernel compatibility;
+- measured quality metrics and confidence intervals;
+- TTFT, TPOT, decode throughput, prefill throughput, peak memory and energy profiles;
+- whether inference is exact with respect to the quantized artifact or includes additional approximation such as adaptive precision.
+
+The canonical content-addressed model manifest and the execution-specific artifact manifest should be distinct but linked. One model may have many backend-specific execution packs. Do not force a single “universal quant” that sacrifices every backend's native layout.
+
+### 29.7 Derived quantization stays—but it is a separate cost path
+
+The original fetch-versus-derive break-even optimizer remains. Evaluate:
+
+- already available prebuilt variant in local cache;
+- prebuilt variant on LAN;
+- prebuilt variant from multiple swarm peers;
+- local derivation from already-local canonical source;
+- remote source fetch followed by local derivation;
+- streaming derivation in chunks where dependencies allow;
+- reusing an already-generated identical variant from a LAN cache.
+
+For the **inference speed test**, quantization is done beforehand. The online user should not pay quantizer compute unless no suitable prebuilt artifact exists or derivation wins the time-to-ready calculation.
+
+### 29.8 Nested precision and residual refinement
+
+Research direction: represent a tensor/expert as an executable base plus optional refinement payloads. The base can be e.g. a low-precision executable representation, with residual bitplanes or correction blocks allowing a better approximation when fetched and fused/reconstructed.
+
+Potential benefits:
+
+- all experts can have a small executable baseline;
+- high-value experts can be upgraded without fetching a full higher-precision copy;
+- swarm/WAN transfer fetches only missing refinement data;
+- a LAN cache can retain common refinement layers;
+- runtime can choose refinement per layer/expert according to profile and confidence.
+
+Open engineering challenges:
+
+- reconstruction and dequantization cost may exceed bytes saved;
+- residual layout must map to efficient fused kernels;
+- refinement boundaries and accumulation order affect numerical behavior;
+- mixed precision within a sequence may affect output quality or reproducibility;
+- exact equivalence to a full higher-precision model is not guaranteed unless representation math and kernel behavior explicitly provide it.
+
+This should be a research prototype, initially limited to MoE expert groups where demand is sparse and the APRO-MoE pattern provides a direct comparator.
+
+## 30. ExpertPack: make the MoE weight layout a first-class artifact
+
+### 30.1 Why generic chunks are not the hot-path layout
+
+The canonical storage graph should remain content-addressed and deduplicated at tensor/chunk level. But the best *execution read unit* may be a complete expert, layer group or block, not an arbitrary chunk. An expert computation typically needs several associated projections together. Reading scattered tensor ranges, then assembling them, can add seeks, copies, syscalls, bookkeeping and synchronization.
+
+Use two related representations:
+
+1. **Canonical data graph:** immutable content-addressed tensors/chunks; authoritative integrity and deduplication source.
+2. **ExecutionPack:** an optional materialized, backend-specific layout that groups the bytes the runtime needs together (e.g. all roles for one `(layer, expert)`), with aligned offsets and a compact index.
+
+ExecutionPack is derived and rebuildable; it must not replace the canonical graph or become the only integrity root.
+
+### 30.2 Proposed ExpertPack structure
+
+For each model and compatible backend:
+
+- contiguous block per `(layer, expert)` containing all required projection tensors;
+- optional separate blocks for shared experts, router, attention and dense/shared components;
+- alignment metadata for disk direct-I/O and H2D requirements;
+- block checksums and references to canonical tensor/chunk hashes;
+- per-expert precision variant and optional refinement payload references;
+- expert-to-offset index with exact size, padding and alignment;
+- optional quantized prepack optimized for GPU kernel and memory layout;
+- pack version, source root hash, backend compatibility and creation recipe.
+
+The canonical chunks prove what the pack should contain. At creation, verify the assembled pack against those references. During reads, verify per-block hashes or authenticated block checksums before the data is admitted to a trusted execution buffer.
+
+### 30.3 Direct-I/O and pinned-buffer pipeline
+
+Where platform/filesystem/storage support permits:
+
+1. Preallocate aligned pinned host staging buffers.
+2. Open expert pack using direct I/O (e.g. `O_DIRECT`) with all file offsets, read lengths and buffer addresses satisfying platform alignment constraints.
+3. Issue asynchronous reads for predicted experts.
+4. Verify the block while overlapping data movement where safe.
+5. Launch asynchronous H2D transfers into pre-reserved GPU expert-cache slots.
+6. Signal readiness through events/futures; consuming kernels wait only for required experts.
+7. Recycle staging buffers through a ring/slot pool.
+
+Fallback to buffered I/O or another OS-native async path when direct I/O is unsupported or slower. Do not assume the alignment contract is always 4096 bytes; query/validate the actual device/filesystem contract. Direct I/O may reduce page-cache copies and pollution, but it does not increase physical SSD bandwidth. [S1][S2]
+
+### 30.4 Add pipeline overlap that the baseline does not yet provide
+
+SGLang's published current path notes that the selected expert miss is awaited before the consuming MoE computation, despite overlapping reads of different missing experts. WeightSwarm should test a deeper pipeline:
+
+- **Prefill:** after routing for the current layer/batch is known, begin transfer of experts predicted for the next layer(s) while current layer compute continues. For a batch, prefetch the union of expert IDs required by all active sequences, but rank by expected reuse and deadlines.
+- **Decode:** use current-layer hidden states and cross-layer router prediction to fetch candidate next-layer experts before the sequential dependency reaches them.
+- **Inter-request:** aggregate likely expert demand across active requests; one fetched expert serves every request that needs it, where model/version/precision are identical.
+- **Speculative branch:** when target verification will evaluate candidate sequences, prefetch only if the expected accepted branch justifies transfer; cancel or demote abandoned branch requests.
+- **Cache-pressure aware:** do not fetch an expert that is likely to be evicted before use.
+
+This is a measured hypothesis, not a guaranteed pipeline. Layer dependencies, router timing and available compute slack determine whether overlap is possible.
+
+### 30.5 Expert cache admission and eviction
+
+Replace plain LRU as the only decision with a cost-aware value:
+
+```text
+expert_value ≈ P(reuse before eviction) × expected miss penalty
+               × expected request count
+               × quality/precision value
+               - bytes held × opportunity cost
+               - load/compute cost
+```
+
+Inputs can include:
+
+- local recent route frequency and recency;
+- accumulated routing/gating importance;
+- expert reuse across concurrent requests;
+- domain/task-class routing priors;
+- prefetch confidence and prediction age;
+- current SSD/peer read latency and cache pressure;
+- expert precision tier and upgrade benefit;
+- expected model/session lifetime.
+
+Use a byte-weighted policy because experts can have different sizes. Add admission filters to prevent one-off experts from polluting VRAM. Use probationary and protected segments, frequency sketches, and explicit pins for current active computations.
+
+## 31. MoE execution: confidence, precision, domain, sharing and placement
+
+### 31.1 Unified expert demand estimator
+
+Combine, rather than choose one, these signals:
+
+- exact current router selections (ground truth for the current computation);
+- cross-layer gate prediction;
+- hidden-state prefetch predictor;
+- domain/task-class expert priors;
+- swarm population expert histograms as cold-start priors;
+- recent local sequence history;
+- speculative candidate context when compatible;
+- current concurrent-request batch union.
+
+The aggregate predictor should output a probability distribution and confidence, not just a top-k list.
+
+### 31.2 Cost-aware prefetch threshold
+
+For candidate expert `e`, prefetch only when the expected benefit is positive:
+
+```text
+expected_saved_time(e)
+  = P(e used before deadline) × miss_cost(e)
+    - transfer_cost(e) - verification_cost(e)
+    - cache_displacement_cost(e) - predictor_cost(e)
+```
+
+Use separate policies for:
+
+- local NVMe;
+- LAN cache peer;
+- WAN swarm peer;
+- base-precision expert;
+- precision refinement;
+- low-latency interactive deadline vs throughput-oriented batch.
+
+A remote prefetch might be worthwhile into NVMe but not worthwhile directly into scarce VRAM. A local SSD prefetch may be useful at lower confidence than a WAN prefetch because its latency is shorter. A false positive in VRAM also has a more expensive opportunity cost than a false positive in L3.
+
+### 31.3 Domain-aware expert prior
+
+DoMoE suggests that route history is domain dependent and that comparing a token to a global history may create unnecessary predictor overhead. WeightSwarm can maintain compact, privacy-preserving domain/task-class profile sketches at local scope and optionally share aggregated cohort distributions. The system should:
+
+- use prefill-level embedding or task classification to choose a small candidate domain table;
+- avoid searching the whole token/expert history on every layer;
+- adapt predictor horizon based on measured confidence;
+- let actual router outcomes rapidly override stale priors;
+- keep domain labels and prompts local by default; share only thresholded aggregates if users opt in.
+
+Do not require a hand-labeled domain taxonomy for every request. A lightweight task-class classifier or learned compact prototype may be sufficient, but its cost must be measured.
+
+### 31.4 Adaptive precision per expert
+
+Implement the APRO-MoE / MoE-APEX idea as a distinct precision controller:
+
+- retain an executable low-precision base representation for all experts if it fits the chosen budget;
+- maintain higher-precision full variants or residual refinements in NVMe/LAN/WAN;
+- select upgrades based on gating contribution, expert sensitivity, accumulated importance, task quality requirements, and reuse;
+- stage likely refinements while base experts run;
+- prioritize high-probability, high-impact experts;
+- allow quality-first users to pin high precision and disable approximation;
+- report when an approximate adaptive precision path is active.
+
+Possible extension: refine precision as a per-expert staircase (e.g. low-bit base → medium refinement → high-precision full) rather than binary high/low. Optimize the quality gain per byte and per millisecond of refinement.
+
+### 31.5 High-value experts and WAN placement
+
+The swarm's unique advantage is network-wide availability. For popular models:
+
+- replicate hot base-expert packs across peers with low RTT and good uptime;
+- place less popular expert refinements at lower replication or larger cold tiers;
+- keep routing statistics separate from placement decisions so popularity does not become a self-fulfilling monopoly;
+- ensure rare experts remain reconstructible through erasure-coded redundancy;
+- consider regional/LAN hot sets for privacy, legal and latency reasons;
+- use deadline-aware hedged fetches only for misses whose expected stall cost justifies redundant traffic.
+
+The peer network should deliver **expert-level execution blocks**, not only generic tensor files. Canonical hashes still govern authenticity and deduplication.
+
+## 32. Speculative decoding: expand from auto-pairs to a method portfolio
+
+The old E2 design should become a speculative-method portfolio. Current vLLM documentation lists model-based drafters including EAGLE, MTP, DFlash and DSpine, plus draft models, n-gram, suffix, dynamic speculative decoding, adaptive verification and per-request acceptance metrics. It explicitly notes that method selection depends on model family, traffic, hardware and sampling settings. [S10]
+
+### 32.1 Candidate classes
+
+| Class | Examples | Advantage | Cost / caveat |
+|---|---|---|---|
+| Target-native prediction heads | MTP | No separate general drafter if trained into target model; strong compatibility | Only available for compatible target checkpoints and runtime |
+| Hidden-state-conditioned drafters | EAGLE-family | Strong draft quality using target-side features | Extra draft compute, memory and compatibility requirements |
+| Parallel block-diffusion drafters | DFlash / DFlash2 and related | Draft multiple tokens in one forward step; target context/KV features improve acceptance | Dedicated compatible drafter and target integration; not universal |
+| Confidence-calibrated block drafting | DSpark-style | Can vary verified block length by per-position confidence | Requires good confidence calibration and runtime support |
+| N-gram / suffix | N-gram, suffix matching | Very low model-side overhead; can exploit repeated code/text/history | Workload-specific and limited when output has low repetition |
+| Small independent draft model | Draft model | Broad and flexible pair ecosystem | Draft compute may outweigh saved target work, especially on weak hardware |
+| Parallel multi-drafter / tree methods | PARD and related | Explore multiple candidate continuations or drafter structures | Can increase memory/verification work; needs task/hardware evaluation |
+| Custom task-specialized drafter | Community/custom speculators | Could optimize for code, math, structured output or a target family | Requires training, testing, distribution and support maintenance |
+
+DFlash's paper describes a lightweight block-diffusion draft model conditioned on target-model context features and reports over 6× lossless acceleration across its evaluated models/tasks, up to 2.5× higher than the compared EAGLE-3 setup. The LMSYS follow-up shows task-specific end-to-end comparisons and highlights target KV injection as an acceptance improvement. These are research/deployment results under particular tests, not universal multipliers. [S11][S12]
+
+### 32.2 Adaptive verification must be first-class
+
+vLLM's current adaptive verification feature profiles the cost of different verification shapes and selects the number of speculative positions to maximize expected accepted tokens per second. It can use a confidence head, online acceptance estimator, or observed suffix acceptance statistics. [S13]
+
+WeightSwarm should use the same general principle:
+
+- predict acceptance probability per draft position;
+- estimate the verify cost for the current batch shape and hardware;
+- account for target-model compute, drafter compute, memory pressure and batch concurrency;
+- allocate a variable verify budget across requests;
+- stop drafting early when marginal expected accepted tokens are not worth the cost;
+- learn from per-request acceptance, not only pair-wide averages.
+
+The swarm's cohort statistics should pick promising candidates initially; local online calibration should quickly take over.
+
+### 32.3 Speculation selection objective
+
+For candidate method `m`, estimate:
+
+```text
+net_gain(m) = expected_target_steps_avoided
+              - draft_cost(m)
+              - verification_cost(m)
+              - extra_memory_cost(m)
+              - scheduler_interference(m)
+```
+
+The real optimizer predicts p50/p95 user TPOT and aggregate throughput at the expected concurrency, not only average acceptance length. A method can improve one user's TPOT while reducing server throughput; the selected profile determines which trade-off is acceptable.
+
+### 32.4 Synergies with MoE routing: use target-side information, not token guesswork
+
+The earlier statement “draft tokens imply target expert routes” is too strong. Token identity alone does not determine hidden states or router logits. A valid design needs one of:
+
+- target hidden-state features shared with a compatible drafter;
+- target-side partial computation to predict next-layer routing;
+- a trained route predictor calibrated against the target model;
+- probabilistic routing priors used only to stage candidates, with exact target routing determining correctness.
+
+DFlash-style target feature/KV injection suggests a useful integration surface for speculation and MoE prefetch, but only for compatible model pairs and implementations. The system must not claim that speculative token text directly reveals the target's expert choices.
+
+### 32.5 Draft artifact catalog and pair profiles
+
+A speculative artifact should include:
+
+- exact target-model hash and target revision;
+- supported target quantization formats and runtime versions;
+- draft architecture/config/hash;
+- required target hidden-state or KV-injection interface;
+- supported sampling/verification semantics;
+- measured acceptance distribution by task/context/concurrency;
+- draft memory and compute costs;
+- quality/correctness class (exact verification vs explicitly lossy method);
+- compatible kernel/backend versions.
+
+E2 becomes a portfolio resolver, not “attach the top pair by global acceptance rate.”
+
+## 33. Resident-model acceleration beyond speculative decoding
+
+This section focuses on users with full local models already stored or resident. Weight distribution itself is not the hot-loop accelerator; the runtime execution stack is.
+
+### 33.1 Backend and kernel portfolio
+
+The best runtime depends on model family, accelerator, quant format, concurrency and task. WeightSwarm should discover and benchmark existing best backends before building replacements:
+
+- FlashInfer and runtime-native attention/GEMM/MoE kernels;
+- SGLang and vLLM execution paths for supported GPUs and model families;
+- TensorRT-LLM where the NVIDIA hardware/software stack supports the model and precision;
+- llama.cpp for GGUF, CPU and consumer/local workflows;
+- ExLlama where its formats and GPU paths fit;
+- MLX/Metal for Apple Silicon;
+- ROCm-native paths for AMD GPUs;
+- Intel AMX/VNNI/oneDNN/other optimized CPU backends where applicable.
+
+FlashInfer's December 16, 2026 release notes show continued addition of specialized attention, sparse attention, MLA prefill, MoE, all-reduce and low-bit paths for new accelerator generations. This is evidence of how rapidly hardware-specific kernel specialization is moving; WeightSwarm should integrate and profile rather than assume one general kernel is optimal. [S14]
+
+### 33.2 Kernel auto-selection and autotuning
+
+For each model/shape/hardware key, benchmark candidate:
+
+- attention backend and tile/block sizes;
+- GEMM backend and matrix tile configurations;
+- MoE grouped-GEMM backend;
+- activation, normalization and rotary kernels;
+- fused sampling/logits processing where supported;
+- quantized GEMM/dequant path;
+- memory layout and prepacking;
+- multi-GPU collective and all-reduce configuration.
+
+Persist selected kernels and performance data. Re-run only when hardware, driver, runtime or workload changes enough to invalidate the profile. Use safe online canaries; do not let autotuning randomly alter production behavior.
+
+### 33.3 CUDA Graphs, compile and warm-up
+
+Capture and reuse execution graphs for common prompt/batch shapes where supported. Add:
+
+- session-start graph warm-up;
+- graph caches keyed by model/backend/shape/context/batch;
+- piecewise graph capture for dynamic portions;
+- torch.compile or equivalent ahead-of-time compilation when beneficial;
+- kernel compilation/preloading during idle time;
+- graph-aware memory budgeting.
+
+Graph capture is not free: captured variants and padding may consume VRAM, reduce concurrency or waste compute. Keep only the graphs with measurable net value. Use lazy or bounded specialization rather than capturing every possible shape.
+
+### 33.4 Prefill and decode require separate optimization plans
+
+Prefill is typically large matrix work over many prompt tokens; decode is often small-batch, sequential and memory-bound. They can prefer different kernels, batch policies and resource placements.
+
+For local hardware, investigate:
+
+- chunked prefill to protect interactive decode latency;
+- continuous batching and iteration-level scheduling;
+- separate prefill and decode kernel profiles;
+- transfer/compute overlap between layers and devices;
+- prefill on one local GPU and decode on another only when the model, KV transfer and local interconnect costs justify it;
+- CPU/NUMA placement for tokenizer, sampling, staging and routing support tasks.
+
+Any split should remain inside the user's trusted local system or explicitly configured private cluster; it is not a reason to move default inference compute into the public swarm.
+
+### 33.5 Sampling, tokenizer and structured-output path
+
+On small models, the bottleneck may not be the main GEMM. Examine:
+
+- tokenization and detokenization cost;
+- logits transfer from GPU to CPU;
+- top-k/top-p/temperature processing;
+- grammar-constrained or JSON-schema decoding;
+- repetition penalties and custom logits processors;
+- synchronization between sampler and GPU.
+
+Fuse supported sampling operations, keep logits processing on-device where appropriate, avoid repeated host/device round-trips, cache compiled grammar state and reduce per-token allocations. Preserve exact sampling semantics; any changed sampling implementation needs equivalence tests.
+
+### 33.6 Memory planning for a fully resident model
+
+A resident model can still be slower due to poor memory budgeting, paging, fragmented allocations, KV-cache contention, unnecessary copies or graph workspace. Reserve and account for:
+
+- model weights and quantized scratch buffers;
+- KV cache and prefix-cache allocations;
+- speculative drafter and candidate buffers;
+- graph capture memory and workspaces;
+- GPU expert cache for MoE;
+- transfer/staging buffers;
+- activation and temporary tensor memory;
+- driver/runtime/OS reserve.
+
+E1 should evolve from “largest quant that fits” into a **joint resident-set budgeter**. It must include the target, draft, adapters, hot experts, graph pools, KV cache, workspace and concurrency. A Q4 target that fits alone but forces KV eviction or disables useful speculation may be inferior to a slightly smaller or differently mixed-precision plan.
+
+### 33.7 Attention algorithm, sparsity and architecture-aware execution
+
+The planner must not treat every model as a dense Transformer with one generic attention path. For a compatible architecture, benchmark and select among:
+
+- FlashAttention-style fused tiled attention and the runtime's best decode attention kernel;
+- grouped-query and multi-query attention layouts where the model architecture already uses them;
+- Multi-head Latent Attention (MLA) paths for models trained with MLA;
+- sliding-window and local attention for architectures that define those semantics;
+- block-sparse or query-sparse attention when the model supports sparse indexing and the kernel is efficient;
+- linear/recurrent/state-space paths for Mamba or hybrid architectures;
+- long-context attention backends selected by sequence length and batch shape.
+
+These are not post-hoc switches that can be applied to any model without changing its semantics. The architecture, checkpoint and runtime must support the path. The December 2026 FlashInfer release stream is a useful indicator of active specialization in sparse attention, MLA, Mamba/KDA and low-bit MoE. [S14]
+
+### 33.8 Structured sparsity and conditional computation
+
+Research two distinct categories and keep their claims separate:
+
+1. **Hardware-supported structured sparsity:** N:M/2:4 or other structured patterns that a particular accelerator/kernel can skip efficiently. This can reduce matrix work, but only where the hardware and kernel support the exact sparse layout and the model tolerates the pruning/quantization procedure.
+2. **Unstructured weight or activation sparsity:** may reduce theoretical nonzero operations but can be slower if indexing, irregular memory access and low utilization outweigh skipped arithmetic. Do not assume sparse means fast.
+
+For suitable model families, evaluate activation sparsity, structured pruning, expert/channel pruning and token/patch pruning. These are quality-changing unless the method is mathematically exact for the architecture. Keep them in explicitly labeled approximation profiles, and compare task quality plus end-to-end speed—not FLOPs alone.
+
+## 34. KV cache and prefix optimization: add a separate runtime bridge
+
+The original WeightSwarm documents place KV caching outside the weight-distribution core. Keep that boundary. However, because the user now wants the full local-inference acceleration opportunity, provide an **optional local KV/prefix optimization adapter**. It is not part of the public weight swarm and must not export prompt-derived KV data by default.
+
+### 34.1 Why it matters
+
+In long-context and agentic workflows, repeated prefixes can make prefill a larger cost than decode. Caching reusable KV state can reduce TTFT without changing model weights. SGLang HiCache and vLLM prefix caching already make this an established baseline class, so WeightSwarm should integrate with it rather than claim the idea as unique. [S15]
+
+### 34.2 December 2026 research signals
+
+- TileKV focuses on the *cost of reading cached KV*, not only cache capacity. It stores INT8 KV in a way that an Intel AMX matrix engine can consume directly, avoiding repeated conversion; its paper reports up to 48.3× goodput over vLLM on its CPU benchmark. This is a specialized CPU-serving result, not a general GPU multiplier. [S16]
+- CoRE/APP coordinate KV residency and prefix eviction for agentic coding workloads. The paper reports up to 38% lower mean TTFT with a host tier and 52% without one for CoRE, and up to 34% from APP alone in its tested workloads. [S17]
+- NVIDIA AutoQuant KV uses layer-wise mixed precision for KV under an average bit budget. The lesson is to measure cache-read performance and quality, not just bytes saved. [S18]
+- KVCC explores integrating multiple KV-cache optimizations through a compiler/DSL-style approach; it suggests a connector and policy abstraction rather than one-off hand integrations for every technique. [S19]
+
+### 34.3 WeightSwarm-local KV bridge architecture
+
+- use runtime-owned KV APIs (vLLM/SGLang/other supported cache manager) and preserve their correctness/versioning rules;
+- keep data local by default; optional sharing only within a user-trusted LAN/workgroup with explicit opt-in and encryption;
+- use exact model, tokenizer, layer, adapter, RoPE/position, attention-mask and context identity in cache keys;
+- avoid cross-session leakage; bind KV to user/session/security scope;
+- support GPU → host RAM → local NVMe tiers when backend supports it;
+- choose K and V precision separately by layer/head sensitivity and the actual attention kernel;
+- optimize read reuse and memory layout alongside compression;
+- evict based on expected prefix reuse, workflow state and invalidation events, not LRU alone.
+
+Do **not** upload KV caches or prompts to the public swarm by default. WeightSwarm's public network should distribute immutable model assets, not private conversation state.
+
+### 34.4 Keep the separation clear
+
+`ws-weights` handles model weights, experts, adapters, drafts and execution packs. `ws-kv-bridge` is an optional runtime integration. The latter can make a user's local workflows faster but should have separate security, correctness and benchmark claims.
+
+## 35. Model/workload-level optimization: reduce work before making kernels faster
+
+The fastest token is often a token the system did not need to generate with the largest model. These methods change task execution and therefore need explicit quality and semantic reporting.
+
+### 35.1 Model cascade and specialist routing
+
+Use a small model/router to handle easy or classifiable requests and escalate to a larger model only when confidence or task difficulty requires it. Maintain a task-level quality gate and fallback. This can improve requests-per-second or task completion time but may not improve per-request speed on difficult queries.
+
+### 35.2 Early exit and adaptive depth
+
+Investigate layer exit, adaptive computation, token-level early exit or specialist routing where supported by model architecture and validated quality. Treat as approximate/task-changing unless the model design provides exact semantics. Never present this as a transparent acceleration if it changes outputs or accuracy.
+
+### 35.3 Context compaction and prompt reuse
+
+For agentic workflows, reduce redundant prefix input through context compaction, retrieval, structured state, prompt caching and prefix/KV reuse. Preserve necessary task information and report quality. The optimizer should reason about the cost of model prefill separately from output generation.
+
+### 35.4 Batch scheduling and queueing
+
+Use dynamic batching and admission control based on SLOs. The interactive profile may prefer smaller batches and lower queue delay; aggregate-throughput profile may batch more aggressively. Include fairness, starvation prevention, prefill/decode interference and request deadlines.
+
+### 35.5 Agentic workflow orchestration
+
+A workflow may require a router, coder, verifier, summarizer and tool model. Keep a set-level resource plan:
+
+- predict the next model/adapter while the current stage runs;
+- hold drafts and small routers pinned if memory budget allows;
+- prefer adapters for safe task changes over full base-model swaps;
+- reuse validated prompt prefixes and local KV where allowed;
+- execute independent tool steps concurrently;
+- select the smallest model that meets each stage's quality requirement;
+- avoid speculative preparation if the workflow transition is unlikely.
+
+Measure total task completion time and pass rate, not just the coder model's isolated tokens per second.
+
+## 36. CPU, Apple, AMD and heterogeneous-device execution
+
+A WeightSwarm optimization profile must not assume NVIDIA CUDA.
+
+### 36.1 CPU path
+
+- select kernels for AVX2/AVX-512/AMX/VNNI or equivalent matrix facilities;
+- consider NUMA-local weight placement, pinning, huge pages where beneficial, and thread affinity;
+- test INT8/INT4 paths that map to native instructions;
+- optimize KV prefix reuse and memory reads, not just quantized cache size;
+- keep tokenizer, sampling and I/O threads from contending with compute.
+
+TileKV's design is a strong reminder that a smaller cache is not automatically faster: repeated reads and conversion cost can dominate. [S16]
+
+### 36.2 BitNet / ternary models
+
+BitNet.cpp provides a specialized inference path for models designed for 1.58-bit ternary weights. This should be treated as a distinct model family/backend opportunity, not as a generic conversion that can turn any BF16 model into a no-loss 1.58-bit checkpoint. Include supported BitNet models as a CPU baseline and catalog class where licensing permits. [S20]
+
+### 36.3 Apple Silicon and unified memory
+
+Optimize Metal/MLX-specific layouts and kernels, account for unified-memory bandwidth and pressure, and avoid assuming discrete-GPU H2D staging. A model's “resident” budget is different on unified-memory systems because CPU, GPU and OS share physical memory capacity.
+
+### 36.4 AMD and other accelerators
+
+Use hardware-specific quantization/kernel compatibility matrices. Profile ROCm and supported accelerator backends; do not reuse CUDA-specific execution packs blindly. Backend-specific artifacts should be first-class.
+
+### 36.5 Multiple local GPUs
+
+Model PCIe/NVLink/topology bandwidth, GPU memory capacity, collective overhead and per-device load. Place layers, experts, draft model and KV according to the actual topology. A multi-GPU plan can lose to a single GPU if inter-device transfer dominates. This is still local inference; public-swarm compute splitting remains outside core scope.
+
+## 37. Execution Capsules: package the winning configuration, not only the weights
+
+Introduce an optional **Execution Capsule** associated with a model artifact. It is a signed, content-addressed description of a known-good local execution configuration:
+
+```text
+ExecutionCapsule = {
+  model_root,
+  execution_pack_hashes,
+  quant_artifact_hash,
+  runtime/backend compatibility,
+  kernel selection metadata,
+  graph/compile recipe (not blindly trusted executable code),
+  speculative method and pair compatibility,
+  MoE expert-cache and prefetch profile,
+  KV adapter policy (local only),
+  memory budget and device placement,
+  performance profile key,
+  benchmark provenance and confidence interval,
+  safety/quality constraints
+}
+```
+
+The capsule is a recommendation and reproducible recipe, not a remote binary that executes automatically. The user machine validates compatibility, recompiles/trusts local kernels according to policy and may reject any component. Hardware-specific executable code or graph binaries must not be trusted merely because the capsule is content-addressed; signature, provenance, sandboxing and local validation still matter.
+
+Potential network externality: users on matching hardware/backend combinations can share validated profiles and artifact layouts, while each machine keeps private local state and local recalibration.
+
+## 38. Updated benchmark standard: how WeightSwarm proves it is faster
+
+The review now requires a stricter benchmark program. Do not publish a single “tok/s” score as the proof.
+
+### 38.1 Benchmark suites
+
+Run three independent suites:
+
+**Suite A — resident dense model:** full model in VRAM or local RAM, no weight transfer on the hot path. Compare upstream best quant versus WeightSwarm quant; native runtime vs WSEP-selected backend; speculation off/on; graphs off/on; balanced vs interactive profile.
+
+**Suite B — MoE expert streaming:** compare runtime-native offload, best local SSD Expert Pack, WeightSwarm local ExpertPack, WeightSwarm LAN ExpertPack, and WeightSwarm swarm ExpertPack. Test both warm and cold expert caches, route locality, batch size and concurrency.
+
+**Suite C — acquisition/workflow:** compare manual single-origin download, best P2P cache, WeightSwarm cold acquisition, warm cache, adapter/family swaps, workflow prewarming, and local-import-only execution.
+
+### 38.2 Baseline matrix
+
+| Hardware/use case | Baselines that must be tried |
+|---|---|
+| NVIDIA high-end / data center | Best supported TensorRT-LLM, vLLM and SGLang configurations, FlashInfer-backed paths where applicable, vendor-recommended quant/kernel settings |
+| NVIDIA consumer GPU, dense GGUF/local | llama.cpp optimized build, ExLlama where compatible, vLLM/SGLang if model and hardware support are appropriate |
+| NVIDIA consumer GPU, oversubscribed MoE | SGLang SSD Expert Pack; llama.cpp expert-aware SSD streaming; model-specific optimized offload baseline |
+| Apple Silicon | MLX and current Metal-native backends, plus llama.cpp Metal where relevant |
+| AMD GPU | Best supported ROCm-native runtime/kernel combination and llama.cpp ROCm if applicable |
+| CPU with matrix extensions | llama.cpp CPU backend, vLLM CPU where supported, oneDNN/AMX-native paths, BitNet-specific engine for compatible models |
+| multi-GPU local | Best supported tensor/expert parallel configuration with correct interconnect-aware settings |
+
+Do not run every runtime against every model if it does not genuinely support that architecture. Record unsupported combinations rather than using an artificially slow compatibility fallback as a baseline.
+
+### 38.3 Metrics to publish
+
+**Interactive latency:** TTFT, TPOT, per-token ITL distribution, p50/p95/p99, time to first useful token, stall duration, user-visible streaming gaps.
+
+**Decode:** single-stream output tok/s, accepted speculative tokens per verification cycle, draft overhead, target utilization, token-level variance.
+
+**Serving throughput:** aggregate output tok/s, requests/s, goodput under latency SLO, fairness and per-request throughput at fixed concurrency.
+
+**Prefill:** input tok/s, TTFT, prompt processing time, prefix cache hit and reused-token count.
+
+**Memory and data movement:** VRAM/RAM/CPU/SSD usage, cache hit rate, expert bytes read, bytes transferred per generated token, H2D bytes/time, host-copy time, kernel time, page faults, queue depth.
+
+**Efficiency:** joules per useful output token, power, temperature, clock throttling and CPU utilization.
+
+**Quality and correctness:** perplexity/held-out loss where applicable, task pass rates, code tests, reasoning/structured-output correctness, distributional/speculative equivalence, exactness mode and regressions.
+
+### 38.4 Benchmark controls
+
+- Pin exact model source revision, tokenizer, quant artifact hashes, runtime versions, driver, firmware, compiler and kernel versions.
+- Use the same prompt dataset, context-length distribution, output target, sampling policy and stopping conditions for every comparison.
+- Warm up JIT/graphs and report warm and cold cases separately.
+- Reset or deliberately preserve prefix/KV and expert caches; state which condition is measured.
+- Run multiple repetitions, report confidence intervals and raw distributions, not just mean.
+- Fix power and thermal policy; monitor throttling.
+- Match concurrency and queue depth. Single-request and multi-user results are separate tests.
+- Report per-model and per-hardware results; do not extrapolate from one RTX 5090 test to all consumer devices.
+- Track ITL and TPOT separately. Speculative methods emit multiple tokens per verify step, so simple inter-token timing can be misleading; report user-visible TPOT and output throughput clearly. [S21]
+- Separate end-to-end results from microbenchmarks. An improved kernel does not prove improved task throughput if queueing or memory pressure dominates.
+
+### 38.5 Prebuilt-quant benchmark table template
+
+For each source model and hardware/backend combination, fill the following:
+
+| Field | Upstream prebuilt Q4 | WeightSwarm prebuilt Q4 | WeightSwarm mixed-precision pack | Native FP8/FP4 | Notes |
+|---|---:|---:|---:|---:|---|
+| Source model root hash | | | | | Must match |
+| Nominal quant | | | | | |
+| Effective BPE | | | | | Include metadata/exceptions |
+| Disk bytes | | | | | |
+| Peak VRAM / RAM | | | | | Include scratch/workspace |
+| Backend/kernel | | | | | Best supported and same-backend tracks |
+| Prefill tok/s | | | | | |
+| Decode tok/s | | | | | Single stream |
+| TPOT p50/p95/p99 | | | | | |
+| Aggregate throughput | | | | | At fixed concurrency |
+| Task quality | | | | | Same evaluation |
+| Energy/token | | | | | |
+| Run-to-run variance | | | | | |
+
+A WeightSwarm prebuilt quant only wins the speed claim if it beats the strongest valid upstream reference on a declared metric without violating the quality/resource constraints. If it only improves quality at the same speed, that is still valuable but it is a different claim.
+
+## 39. Competitive strategy: absorb, orchestrate, specialize
+
+### 39.1 Do not rebuild the whole runtime stack first
+
+A WeightSwarm-native all-in-one inference engine is an expensive diversion unless the integration seams of current runtimes block a measurable optimization. Start by integrating with the best runtime per tier and measuring whether the planner adds value.
+
+### 39.2 Where WeightSwarm can be uniquely strong
+
+- One asset graph for upstream model, variants, adapters, drafts, expert packs and local imported models.
+- A method selector across multiple speculative decoding families.
+- A joint quant/backend/kernel/workload profile rather than a quant ladder alone.
+- ExpertPack delivery from local disk, LAN and WAN through one canonical integrity graph.
+- Precision refinement artifacts that can be stored in different tiers and fetched only when justified.
+- Performance profiles tied to exact hardware/software/workload combinations, with cohort priors and local validation.
+- Workflow orchestration across models and adapters, not just one inference process.
+
+### 39.3 Where it should rely on existing systems
+
+- Best local attention/GEMM/MoE kernels.
+- Existing CUDA/Metal/ROCm graph execution and compilation.
+- Strong existing inference schedulers and runtime kernels.
+- Mature quantization implementations when they are fastest and quality-valid.
+- Runtime-owned KV/prefix cache implementation through a connector.
+
+### 39.4 When to build custom kernels or runtime components
+
+Build only when a measured profile identifies a repeatable gap, such as:
+
+- ExpertPack miss delivery cannot overlap with compute sufficiently;
+- a WeightSwarm-specific refinement representation needs fused decode;
+- a common quant format lacks an efficient backend kernel on a supported hardware tier;
+- tensor layout conversion or CPU/GPU staging consumes a measured fraction of TPOT;
+- speculative method coordination across E2 and E3 yields a repeatable advantage not available through runtime APIs.
+
+Each custom component needs a baseline, an ablation, correctness/quality tests and a maintenance budget.
+
+## 40. New acceleration lever matrix — additions to original rows 1–70
+
+The original matrix remains unchanged. The rows below capture newly surfaced methods and the state-of-the-art expansion described in this addendum. Rows 71–120 extend the original 1–70 matrix. Effects are research opportunities or measured only when explicitly stated; none are WeightSwarm field results.
+
+Legend: **Loc** = can benefit an already-local model; **Cat** = needs catalog/execution artifact; **Tel** = benefits from population telemetry; **Bw** = needs WAN/LAN bandwidth; **Scope** = R resident, O oversubscribed, P prefill/TTFT, K KV/prefix, W workflow. **Status**: A = adopt/integrate, B = benchmark, C = research prototype, D = longer-term.
+
+| # | Lever | Owner / engine | Loc | Cat | Tel | Bw | Scope | Potential benefit | Status / key condition |
+|---:|---|---|---|---|---|---|---|---|---|
+| 71 | Balanced multi-objective execution profiles | WSEP | ✓ | — | optional | — | R/O/P/K/W | Choose a stable Pareto point per user goal | A; preserve profiles and guardrails |
+| 72 | Joint model–quant–backend–kernel planner | WSEP/E1/E4 | ✓ | ✓ | ✓ | — | R/O | Avoid incompatible or locally suboptimal combinations | A; bounded candidate search |
+| 73 | Prebuilt Q4-vs-Q4 tournament | E1/benchmark | ✓ | ✓ | — | — | R/O | Find whether WeightSwarm packs beat strongest upstream packs | A; same model/hardware/runtime/quality controls |
+| 74 | Effective-BPE and same-memory-budget quant search | E1b/quantizer | ✓ | ✓ | — | — | R/O | Better quality-speed trade-off at actual bytes | A; report metadata/overhead |
+| 75 | Workload-calibrated quantization | Quantization pipeline | ✓ | ✓ | optional | — | R | Improve task quality at same effective BPE | B; avoid calibration leakage/overfit |
+| 76 | Quantization–kernel co-design | E4/quantizer | ✓ | ✓ | ✓ | — | R/O | Faster native execution, lower unpack/dequant cost | B; hardware-specific |
+| 77 | Backend-specific prepacked quant artifacts | Artifact builder | ✓ | ✓ | — | — | R/O | Avoid startup conversion and bad layouts | A; per-runtime/backend variants |
+| 78 | Hardware-native W4A8/W4A16/FP8/FP4 dispatch | E4 | ✓ | ✓ | ✓ | — | R | Use fastest valid matrix engine path | A; exact compatibility matrix |
+| 79 | Per-layer/per-tensor/per-expert sensitivity allocation | E1b | ✓ | ✓ | ✓ | — | R/O | Keep sensitive tensors high precision, compress others | B; existing methods are baselines |
+| 80 | Nested base-plus-refinement weights | E1c / MoE precision controller | ✓ | ✓ | optional | ✓ | O/P | Keep executable base resident, fetch only precision upgrades | C; APRO-MoE-inspired, quality-gated |
+| 81 | Residual/refinement bitplane artifacts | Quant storage | ✓ | ✓ | — | ✓ | O/P | Incrementally improve precision without full pack refetch | C; kernel and numerical validation required |
+| 82 | Complete contiguous `(layer, expert)` ExecutionPack | W2/ExpertPack | ✓ | ✓ | — | ✓ | O/P | Reduce scattered reads and assembly overhead | A; direct competitor to SGLang Expert Pack |
+| 83 | Aligned direct I/O into pinned host buffers | W2/streaming | ✓ | optional | — | local/LAN/WAN | O | Remove page-cache-to-pinned copy where supported | A; platform-specific and fallback required |
+| 84 | Expert-pack H2D ring buffers and asynchronous staging | W2/streaming | ✓ | ✓ | — | — | O | Overlap SSD reads and H2D transfers | A; memory-slot budget |
+| 85 | Cross-layer/next-layer expert delivery overlap | E3 | ✓ | — | optional | ✓ | O/P | Hide expert-miss latency behind preceding compute | B; prove overlap and critical path |
+| 86 | Confidence/cost-aware expert prefetch | E3 | ✓ | — | ✓ | ✓ | O/P | Reduce misses without flooding cache/network | A/B; net savings must exceed predictor cost |
+| 87 | Domain-specific routing tables/prototypes | E3 | ✓ | — | ✓ | optional | O | Improve route priors for task domains | B; overhead and privacy controlled |
+| 88 | Cross-request expert demand union | E3/scheduler | ✓ | — | ✓ | optional | O/W | Fetch once for many active requests | B; cache-key/model precision identity |
+| 89 | Demand-weighted hot expert replication | ws-core | — | ✓ | ✓ | ✓ | O | Reduce regional/WAN miss tail | B; preserve rare-object redundancy |
+| 90 | Per-expert adaptive precision | E1c/E3 | ✓ | ✓ | optional | ✓ | O | Reduce miss bytes while preserving high-impact experts | C; explicit approximate mode |
+| 91 | MTP-native speculative method | E2 | ✓ | ✓ | ✓ | — | R | Reduce autoregressive steps for compatible targets | A; target-native only |
+| 92 | DFlash/DFlash2 block-diffusion drafting | E2 | ✓ | ✓ | ✓ | — | R | Parallel block drafting with target context conditioning | B; compatible target/drafter pairs |
+| 93 | DSpark-style confidence-adaptive verification | E2/runtime | ✓ | ✓ | ✓ | — | R | Allocate verification work by request confidence | A/B; calibration per load shape |
+| 94 | DSpine / newer speculative method portfolio | E2 | ✓ | ✓ | ✓ | — | R | Method diversity across architectures and workloads | B; compare current supported implementations |
+| 95 | N-gram and suffix speculation | E2 | ✓ | — | local stats | — | R | Low-overhead gains on repetition-heavy workloads | A; no draft weights needed |
+| 96 | Dynamic speculative method selection | E2/WSEP | ✓ | ✓ | ✓ | — | R/W | Avoid negative draft overhead at high load or low acceptance | A/B; per-request cost model |
+| 97 | Target hidden-state/KV feature interface for draft and route predictor | E2/E3 | ✓ | ✓ | — | — | R/O | Better draft acceptance and route lookahead | C; model/runtime-specific |
+| 98 | CUDA graph / piecewise graph warm-up cache | E4/E5 | ✓ | optional | — | — | R | Lower launch overhead and cold-start compilation | A/B; capture memory cost |
+| 99 | Runtime kernel auto-tuning and persisted dispatch | E4 | ✓ | optional | ✓ | — | R/O | Select fastest valid kernels for each exact stack | B; bounded safe search |
+| 100 | Prefill/decode-specific kernel and scheduling profiles | E4/E6 | ✓ | — | ✓ | — | R/P | Reduce phase interference and optimize each regime | A/B; distinct workload metrics |
+| 101 | Fused sampling/logits/grammar processing | E4/runtime adapter | ✓ | — | optional | — | R | Reduce CPU/GPU sync and per-token overhead | B; semantic equivalence required |
+| 102 | Local KV/prefix-cache bridge | ws-kv-bridge | ✓ | — | local opt-in | LAN opt-in | K/P/W | Reduce repeated prefill and TTFT | A/B; separate security boundary |
+| 103 | Hierarchical KV residency and adaptive prefix eviction | ws-kv-bridge | ✓ | — | optional | local/LAN | K/P/W | Increase useful prefix reuse under memory budget | B; invalidate stale prefixes correctly |
+| 104 | Per-layer K/V mixed-precision quantization | ws-kv-bridge | ✓ | — | optional | — | K/P | Reduce KV size without unnecessary conversion cost | B; kernel-native read path required |
+| 105 | CPU matrix-engine-aware KV layout (TileKV class) | CPU backend/KV bridge | ✓ | — | — | — | K/R | Improve prefix-cache read cost on AMX-class CPUs | B; CPU-only comparison |
+| 106 | Multi-instance/local-workgroup KV residency | ws-kv-bridge | ✓ | — | local opt-in | LAN | K/W | Share cache capacity in a trusted group | C; private LAN only, no public KV swarm |
+| 107 | Model cascade / specialist router | WSEP/workflow | ✓ | optional | local telemetry | — | W | Use smaller models when task quality permits | C; report task quality and escalation rate |
+| 108 | Context compaction and prompt reuse | WSEP/runtime integration | ✓ | — | local | — | P/K/W | Reduce input tokens and prefill work | B; preserve required information |
+| 109 | CPU BitNet-specific execution | E4 | ✓ | ✓ | — | — | R/W | Fast/efficient path for compatible ternary models | B; model-family-specific, not generic quant |
+| 110 | Architecture-specific attention/SSM/MLA/sparse dispatch | E4 | ✓ | ✓ | ✓ | — | R/P | Avoid applying dense-attention kernels to different architectures | A/B; kernel support matrix |
+| 111 | Topology-aware local multi-GPU placement | E4/E6 | ✓ | — | local profiles | — | R/O | Reduce PCIe/NVLink/NUMA transfer and idle time | B; topology-specific |
+| 112 | Execution Capsules | WSEP/catalog | ✓ | ✓ | ✓ | optional | R/O/W | Distribute measured recipes with model/quant/execution artifacts | B; local validation and trust required |
+| 113 | Precision-refinement cache admission | E1c/E3 | ✓ | ✓ | optional | ✓ | O | Keep useful residuals and avoid repeated upgrades | C; value-per-byte policy |
+| 114 | Per-request speculative confidence calibration | E2 | ✓ | optional | local opt-in | — | R | Reduce unnecessary verify work | A/B; per-request feedback |
+| 115 | Cache-aware batch admission and SLO scheduler | E6 | ✓ | optional | local profiles | — | R/O/W | Improve goodput and protect interactive latency | A/B; fairness and SLO controls |
+| 116 | Hardware-supported structured sparsity (N:M/2:4) | E4/quantizer | ✓ | ✓ | — | — | R | Skip supported matrix operations or reduce memory traffic | C; model/hardware/kernel compatibility and quality required |
+| 117 | Activation sparsity / conditional compute | E4/runtime | ✓ | optional | local | — | R/P | Avoid work on inactive components where semantics permit | C; irregularity overhead and quality must be measured |
+| 118 | Architecture-specific sparse/MLA/SSM attention dispatch | E4 | ✓ | ✓ | ✓ | — | R/P/K | Use the correct attention/state-space execution path | B; exact architecture support required |
+| 119 | Quant source-lineage and no-double-quant guard | Quant pipeline | ✓ | ✓ | — | — | R/O | Prevent avoidable quality loss in generated packs | A; hash and provenance enforcement |
+| 120 | Quant artifact kernel-fit validator | E1/E4 | ✓ | ✓ | ✓ | — | R/O | Reject smaller formats that execute slower on the target backend | A; measured kernel profile required |
+
+## 41. Priority order: what to build and test first
+
+The highest-value work should be sequenced so WeightSwarm gets real wins before taking on every research problem.
+
+### Priority 0 — establish competitive truth
+
+1. Build reproducible benchmark harness for resident dense, MoE offload and model acquisition.
+2. Compare best existing runtimes and kernels on representative hardware.
+3. Run the prebuilt Q4-vs-Q4 tournament.
+4. Capture exact VRAM/RAM, cache, power, driver and quality data.
+5. Publish baseline profiles and uncertainty intervals.
+
+**Exit criterion:** WeightSwarm can say exactly which configurations it improves and which it does not.
+
+### Priority 1 — execution-aware quant artifacts
+
+1. Build WeightSwarm quantization pipeline with calibration provenance and reproducible manifests.
+2. Generate backend-specific prepacked artifacts.
+3. Test importance-matrix/per-layer mixed precision against strongest prebuilt Q4.
+4. Build quant/kernel compatibility profiles and runtime dispatch.
+5. Add nested refinement representation for a MoE-only research prototype.
+
+**Exit criterion:** At least one prebuilt WeightSwarm pack demonstrates a repeatable quality-matched or memory-matched advantage over an upstream quant, or the data proves the existing quant should simply be preferred.
+
+### Priority 2 — ExpertPack execution path
+
+1. Add complete contiguous expert ExecutionPack sidecars.
+2. Add aligned direct-I/O path where supported and fallback path elsewhere.
+3. Add pinned staging-buffer ring and asynchronous H2D pipeline.
+4. Implement local SSD expert cache with byte-aware cost admission.
+5. Reproduce SGLang SSD Expert Pack baselines before adding WAN behavior.
+
+**Exit criterion:** WeightSwarm local ExpertPack equals or beats the best applicable local SSD expert path on declared metrics without quality regression. If it does not, retain SGLang integration rather than duplicate a slower path.
+
+### Priority 3 — MoE predictor and adaptive precision
+
+1. Implement current exact route telemetry and predictor interface.
+2. Test APEX-style confidence prefetch and DoMoE-style domain tables.
+3. Test route-union prefetch for batch and concurrent requests.
+4. Prototype base-plus-refinement expert precision.
+5. Add regional/LAN/WAN expert source placement after local SSD baseline is strong.
+
+**Exit criterion:** lower p95/p99 miss stalls and better goodput than best local baseline with explicit accuracy/quality accounting.
+
+### Priority 4 — speculation portfolio
+
+1. Detect target-native MTP.
+2. Add compatible EAGLE and draft-model profiles.
+3. Integrate DFlash/DSpark or current runtime-supported equivalents where available.
+4. Add n-gram/suffix methods.
+5. Add cost-based adaptive verification and per-request selector.
+6. Include draft training/finetuning as optional supply-chain work only after inference pair tests justify it.
+
+**Exit criterion:** WSEP selects a method that improves the requested profile over no speculation and over the runtime's own best default, without harming aggregate throughput outside declared trade-offs.
+
+### Priority 5 — runtime warm state and workflow optimization
+
+1. Kernel/backend auto-selection.
+2. CUDA/compile graph warm-up and bounded graph cache.
+3. Joint model/draft/adapter/graph/KV memory planner.
+4. Workflow resident sets and staged handover.
+5. Optional local KV bridge with private local caching.
+6. Model cascade and context compaction experiments.
+
+**Exit criterion:** measurable reduction in total workflow time and/or goodput while meeting task-quality and fairness requirements.
+
+## 42. Revised answer: can WeightSwarm beat and supersede what is available?
+
+### 42.1 Can it make a fully local, fully resident dense model decode faster?
+
+**Yes, on selected models and hardware, but not because it streams weights.** The strongest plausible levers are:
+
+- choose the best speculative method for the target and concurrency (MTP, EAGLE, DFlash, DSpark, n-gram/suffix, etc.);
+- select the best quant artifact and kernel/backend for equal quality or memory;
+- fuse and tune attention/GEMM/sampling kernels;
+- warm graph/compile state;
+- jointly budget target weights, KV, draft, workspaces and concurrency;
+- reduce synchronization and host/device copies;
+- optimize CPU, GPU and NUMA placement;
+- use prefix/KV reuse for repeated contexts.
+
+A fully resident dense model with no useful speculative method and already-optimal kernels may have little headroom. WeightSwarm cannot guarantee a further speedup in that case.
+
+### 42.2 Can its prebuilt quant be faster than a prebuilt quant already available today?
+
+**Potentially, yes. This must become one of the most important WeightSwarm experiments.** It needs to beat the best comparable prebuilt artifact, not a locally derived quant or a poorly configured runtime.
+
+Three outcomes are possible:
+
+1. WeightSwarm pack is faster and quality-matched: genuine speed win.
+2. WeightSwarm pack preserves more quality at equal speed/memory: genuine quality-density win, but not a raw speed win.
+3. Upstream pack is faster or just as fast with better quality: WeightSwarm should adopt/distribute that pack and focus elsewhere.
+
+A new Q4 label is not a breakthrough. A hardware-aware pack plus kernel and execution profile that beats the best supported upstream Q4 on measured quality-speed-resource trade-offs would be.
+
+### 42.3 Can it beat SGLang's SSD Expert Pack for MoE?
+
+**Possibly, but not by assuming that a swarm is inherently faster than NVMe.** The required first step is to match or improve its local expert pack, direct-I/O and GPU cache path. The next potential differentiators are predictive cross-layer overlap, cross-request demand aggregation, adaptive precision refinements, local/LAN cache federation and WAN expert sourcing. If local SSD is the faster source, the planner should use local SSD; the swarm is a capacity/availability tier and a source-selection option, not a mandatory bottleneck.
+
+### 42.4 Can it beat current serving systems overall?
+
+It can plausibly beat **selected end-to-end workloads** by choosing better combinations of existing methods and making model assets and execution profiles available together. It cannot honestly claim it has superseded vLLM, SGLang, TensorRT-LLM, llama.cpp, FlashInfer, MLX or specialized backends until reproducible benchmark results establish that for named models and hardware.
+
+The strategic path is to **orchestrate, absorb and selectively specialize**. A system that picks the best existing backend and improves the whole workflow can be more useful than a system that replaces every backend with an inferior in-house implementation.
+
+### 42.5 What would count as superseding the field?
+
+WeightSwarm should make narrowly scoped, falsifiable claims such as:
+
+- “On model X, GPU Y, backend Z, our prebuilt mixed-Q4 pack delivers N% higher decode throughput than the best public Q4 at equal task quality and memory.”
+- “On model X with expert pool larger than VRAM, our ExpertPack pipeline improves p95 TPOT and aggregate goodput over SGLang SSD Expert Pack under the same SSD/GPU/hardware budget.”
+- “At concurrency C, our planner selects a speculation profile that raises per-user TPOT or aggregate goodput over the runtime's best default without breaching the selected SLO.”
+- “For workflow W, profile P reduces median task completion time while preserving pass rate.”
+
+Only after several such results can WeightSwarm claim category-level superiority. Even then, the claim must name the boundary conditions.
+
+## 43. New research and reference register
+
+The following current sources informed this addendum. Their results are attributed to the authors and should be reproduced before becoming WeightSwarm claims.
+
+### S1 — SGLang SSD Expert Pack (Aug 29, 2026)
+[Running DeepSeek-V4-Flash and Kimi-K3 on Consumer Hardware with SSD Expert Pack](https://staging.lmsys.org/blog/2026-08-29-sglang-ssd-expert-pack) — expert-oriented storage, direct I/O, pinned staging, GPU expert cache, experimental setup, performance results and limitations.
+
+### S2 — SGLang Expert Pack implementation
+[SGLang `expert_pack.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/moe/expert_pack.py) — implementation details for direct-I/O capability, cache, staging slots and instrumentation.
+
+### S3 — APRO-MoE (Dec 10, 2026)
+[APRO-MoE: Adaptive Precision Offloading for Efficient SSD-backed MoE Serving](https://arxiv.org/abs/2612.16084) — nested executable low-precision bases with on-demand refinement reads; reported model/workload-specific results.
+
+### S4 — APEX (Aug 12, 2026)
+[APEX: Adaptive Expert Prefetching for Memory-Efficient Edge MoE Inference](https://arxiv.org/abs/2608.11688) — confidence-aware prefetching, overlap accuracy and correctness-preserving/stall-free modes.
+
+### S5 — DoMoE (IJCAI 2026)
+[DoMoE: Domain-Aware Semantic Expert Prediction for Efficient MoE Inference Under Expert Offloading](https://ijcai.org/proceedings/2026/657) — domain-specific routing tables and prediction-overhead trade-offs.
+
+### S6 — llama.cpp quantization and importance matrix
+[llama.cpp quantize README](https://github.com/ggml-org/llama.cpp/blob/master/tools/quantize/README.md) and [importance matrix README](https://github.com/ggml-org/llama.cpp/blob/master/tools/imatrix/README.md) — tensor overrides, target bits-per-weight, calibration and importance-aware quantization.
+
+### S7 — Hugging Face quantization selection
+[Transformers quantization method selection](https://huggingface.co/docs/transformers/quantization/selecting) — supported quantization method families and compatibility considerations.
+
+### S8 — NVIDIA ModelOpt AutoQuantize
+[AutoQuantize: A Fast Automatic Mixed-Precision Assignment](https://nvidia.github.io/Model-Optimizer/announcements/20260824-autoquantize.html) — per-layer format search under an effective-bit budget.
+
+### S9 — NVIDIA Nemotron 3 Ultra NVFP4 checkpoint (Jun 26, 2026)
+[Creating the NVIDIA Nemotron 3 Ultra NVFP4 Checkpoint with NVIDIA Model Optimizer](https://developer.nvidia.com/blog/creating-the-nvidia-nemotron-3-ultra-nvfp4-checkpoint-with-nvidia-model-optimizer/) — model-specific mixed-precision design, per-layer format assignment and quantization calibration. Reported size/quality metrics belong to that model and recipe.
+
+### S10 — vLLM speculative decoding documentation
+[vLLM speculative decoding](https://docs.vllm.ai/en/stable/features/speculative_decoding/) — current method portfolio and qualitative method selection by workload.
+
+### S11 — DFlash (ICML/PMLR 2026)
+[DFlash: Block Diffusion for Flash Speculative Decoding](https://proceedings.mlr.press/v306/chen26bv.html) — parallel block drafting with target-context conditioning and paper-reported acceleration.
+
+### S12 — DFlash and Spec V2 deployment discussion (Jun 15, 2026)
+[LMSYS: The next generation of speculative decoding: DFlash and Spec V2](https://www.lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/) — target KV injection, acceptance-length discussion and task-specific measurements.
+
+### S13 — vLLM adaptive verification (current documentation)
+[vLLM adaptive verification](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/) — cost-profiled, per-request verification budget and online acceptance/confidence estimation.
+
+### S14 — FlashInfer release stream (Dec 16, 2026)
+[FlashInfer release highlights](https://flashinfer.ai/releases/) — current attention, sparse attention, MLA, MoE, all-reduce and low-bit accelerator-specific kernel work.
+
+### S15 — SGLang HiCache (Sep 10, 2025)
+[SGLang HiCache](https://www.lmsys.org/blog/2025-09-10-sglang-hicache/) — hierarchical KV cache and prefix reuse baseline class.
+
+### S16 — TileKV (Dec 7, 2026)
+[Rearchitecting the KV Cache for On-CPU LLM Serving](https://arxiv.org/abs/2612.12029) — CPU matrix-engine-friendly KV layout and read-cost-aware execution.
+
+### S17 — CoRE and APP (Dec 10, 2026)
+[Coordinated KV Cache Residency and Adaptive Prefix Eviction for Agentic LLM Serving](https://arxiv.org/abs/2612.16206) — multi-instance KV residency and adaptive prefix eviction for agentic workloads.
+
+### S18 — NVIDIA AutoQuant KV (Oct 8, 2026)
+[AutoQuant KV documentation](https://nvidia.github.io/Model-Optimizer/announcements/20261008-autoquant-kv.html) — layer-wise mixed-precision KV cache quantization under a quality/bit budget.
+
+### S19 — KVCC (Dec 10, 2026)
+[KV Cache Optimization Compiler](https://arxiv.org/abs/2612.16243) — integration of multiple KV cache optimization methods through a plugin/DSL/compile-time approach.
+
+### S20 — Microsoft BitNet
+[BitNet.cpp](https://github.com/microsoft/BitNet) — specialized inference for compatible ternary/1.58-bit models; not a generic no-loss conversion for arbitrary models.
+
+### S21 — vLLM benchmarking metrics
+[vLLM benchmarking documentation](https://docs.vllm.ai/en/latest/benchmarking/cli/) — benchmark controls, metrics and reporting considerations.
+
+### S22 — TensorRT-LLM quantization and graph execution
+[TensorRT-LLM quantization](https://nvidia.github.io/TensorRT-LLM/latest/features/quantization.html) and [piecewise CUDA graphs](https://nvidia.github.io/TensorRT-LLM/features/torch_compile_and_piecewise_cuda_graph.html) — hardware/format compatibility and graph-capture trade-offs.
+
+### S23 — MoE-APEX (ASPLOS 2026)
+[MoE-APEX: An Efficient MoE Inference System with Adaptive Precision Expert Offloading](https://doi.org/10.1145/3779212.3790187) — dynamic expert loading, adaptive precision prefetch and cost-aware expert cache. Its speedup range is from the authors' evaluated edge devices and offloading baselines.
+
+### S24 — SGLang v1.0 (Dec 4, 2026)
+[SGLang v1.0 release overview](https://www.lmsys.org/blog/2026-12-04-sglang-v1) — contemporary serving stack features including hierarchical KV caching, adaptive speculation, low-latency execution, sparse-attention memory and low-bit kernels.
+
+---
+
+## 44. Final Revision 2 conclusion
+
+The previous review's core thesis remains correct, but its priority map is now sharper.
+
+**WeightSwarm should not try to win by inventing another generic quant format, another speculative decoder, or another cache in isolation.** It should win by coordinating the best model representation, backend/kernel, speculative method, expert precision, memory placement, cache policy, and workload schedule for each profile—and by making those assets and measurements shareable through one verified graph.
+
+The most important near-term breakthroughs to test are:
+
+1. **Prebuilt quant vs prebuilt quant:** a fair same-source, same-hardware, quality-aware contest between top upstream Q4 and WeightSwarm execution-aware packs.
+2. **ExpertPack plus direct I/O:** a first-class complete-expert format with aligned pinned staging and verified multi-tier sources.
+3. **Nested adaptive precision:** executable base experts plus selective refinement payloads, inspired by APRO-MoE and related adaptive-precision work.
+4. **Speculation portfolio with adaptive verification:** MTP, EAGLE, DFlash, DSpark, n-gram, suffix and compatible future methods selected by online costs and profile.
+5. **Execution Planner:** a profile-driven, multi-objective control loop that jointly selects quant, backend, kernel, speculation, cache, placement, graph state and schedule.
+6. **Optional private KV bridge:** exploit local prefix/KV reuse for agentic and long-context workflows without moving private conversation state into the public swarm.
+7. **Hard competitive benchmarking:** compare against the best available runtime and specialized path, not an intentionally weak baseline.
+
+**Can WeightSwarm beat what is available today?** It can plausibly beat selected systems on selected models, hardware and workloads. The most credible route is coordinated system-level optimization, not a universal claim that one WeightSwarm runtime is faster everywhere. It can supersede the *way users acquire, prepare and coordinate* model assets before it supersedes every inference engine. To supersede inference performance, it must publish reproducible victories over the best applicable baselines in the resident dense, MoE expert-offload, and workflow categories.
+
+**Can its prebuilt quant beat another prebuilt quant?** Yes, that is a concrete and testable target. The winning result may be a faster Q4, a quality-superior Q4 at the same speed, a lower-bit pack at the same quality, or a backend-native mixed format that beats a nominal Q4. WeightSwarm should keep the strongest upstream artifact whenever it wins. The optimizer's job is to choose the fastest valid artifact—not to prefer its own quantization output.
+
+The design should now be judged by measured useful work delivered per unit time, memory, energy and quality loss—not by the number of mechanisms in the matrix.
