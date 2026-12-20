@@ -4033,3 +4033,1757 @@ The full competitive goal is now explicit.
 **How much faster?** The best credible answer is field-specific: large reported multipliers exist against particular weaker baselines in speculation, MoE offload, adaptive precision and shared-prefill settings. Against already optimized specialists, the sensible initial target is often 5–30% additional improvement, with higher stretch goals for highly wasteful MoE or repetitive multi-model workloads. These targets must be validated through direct matched experiments.
 
 The system should be considered successful not when its acceleration matrix is longest, but when it repeatedly delivers more correct useful work per second, with better latency, quality, memory use or energy, against the strongest relevant competitor—and publishes enough evidence for another team to reproduce the result.
+
+---
+
+# Revision 4 Addendum — Lever-First Model-Family Specialization and the WeightSwarm Engine Foundry
+
+**Revision:** 4.0 additive continuation  
+**Date:** December 20, 2026  
+**Relationship to prior revisions:** This addendum extends Revision 3. It does not replace, rewrite, compress, or supersede any prior section. All material in Revision 3 remains intact.  
+**New architectural thesis:** WeightSwarm first inventories the full acceleration space, then uses that inventory to design specialized model-family execution systems. The backend is the realization of the research—not the starting point that limits the research.
+
+## Revision 4 preservation and scope statement
+
+This revision is cumulative. The complete Revision 3 file is preserved byte-for-byte before this addendum. Sections 1–62, the prior acceleration-lever matrix, prior research notes, competitive findings, numerical ranges, qualifications, and prior conclusions remain present. The following sections add the model-family specialization direction and connect it to the existing 120-lever optimization inventory.
+
+The purpose of this revision is not to replace the 120 acceleration levers with a backend design. It is the opposite: the 120-lever inventory remains the research foundation. The new specialized-backend architecture is designed around the opportunities, constraints, dependencies, conflicts, and synergies discovered by that earlier work.
+
+The central sequence is:
+
+1. Discover and classify acceleration levers across the entire system.
+2. Record each lever's prerequisites, applicable model structures, hardware requirements, quality constraints, performance metric, costs, and interactions.
+3. Build a model execution blueprint from the actual checkpoint architecture and tensor graph.
+4. Select a model-family implementation and a checkpoint/hardware-specific ModelCore.
+5. Generate or assemble specialized execution targets for prefill, decode, verification, offload, batching, and other workload states.
+6. Apply the applicable acceleration levers jointly, including cross-layer and cross-system combinations that generic backends may not expose.
+7. Search candidate implementations using controlled compilation, autotuning, code generation, agent-assisted optimization, and benchmark feedback.
+8. Validate correctness, output quality, memory safety, compatibility, reproducibility, and performance.
+9. Package validated implementations as signed, content-addressed execution capsules.
+10. Let the WeightSwarm Execution Planner select the best validated engine and runtime target for the user's actual hardware, model, workload, quality target, and resource budget.
+11. Collect privacy-preserving performance evidence and feed it back into future optimization campaigns.
+
+This order is a deliberate design principle. WeightSwarm must not let the constraints of an existing general-purpose backend define which acceleration possibilities are considered. The lever inventory precedes backend specialization and remains the source of candidate opportunities.
+
+---
+
+## 63. Why the lever-first research sequence matters
+
+### 63.1 The original research order is intentional
+
+WeightSwarm did not begin by selecting an inference backend and asking which optimizations that backend exposes. The project first identified a broad acceleration space across:
+
+- Model representation and quantization.
+- Tensor and expert storage layouts.
+- Model loading and materialization.
+- Local and distributed data movement.
+- GPU, CPU, RAM, VRAM, unified memory, and NVMe placement.
+- Dense-model kernels and operator fusion.
+- Attention and KV/state handling.
+- MoE routing, expert prediction, and expert residency.
+- Speculative decoding and verification.
+- Multi-request scheduling and batching.
+- Multi-model workflows and model transitions.
+- Population telemetry and performance profiles.
+- Cache admission, replacement, and cross-tier locality.
+- Runtime orchestration and hardware-aware configuration.
+
+The 120-lever inventory is therefore a system-level research map. It describes what might be optimized before committing to a particular implementation structure.
+
+The family-specialization proposal follows from that map. The new question is no longer merely, "Which existing backend should WeightSwarm select?" It becomes:
+
+> Given this model's actual computational structure, this checkpoint's representation, this hardware topology, this workload and its constraints, which subset and combination of the known acceleration levers can be realized most effectively—and what specialized execution engine should implement them?
+
+### 63.2 Backend-first design can hide opportunities
+
+A backend-first design usually inherits decisions already embedded in its abstractions:
+
+- Fixed layer boundaries.
+- Shared generic operator implementations.
+- Predefined attention or MoE interfaces.
+- Fixed memory ownership and lifetime rules.
+- Generic scheduler decisions.
+- A limited set of supported quantization layouts.
+- A fixed model-loading pathway.
+- A constrained set of kernel fusion boundaries.
+- A fixed relationship between prefill, decode, draft, and verification.
+
+These abstractions are valuable for compatibility and maintainability. They can also prevent optimizations that cross those boundaries.
+
+A specialization system should preserve the stable interfaces needed by the overall platform while allowing its inner model execution graph to be restructured for the particular model and deployment.
+
+### 63.3 The lever inventory is not a feature checklist
+
+The 120 levers must not be interpreted as 120 independent runtime switches. Each lever should be represented as an optimization capability with:
+
+- Applicability conditions.
+- Required architecture features.
+- Required runtime signals.
+- Required artifacts.
+- Required hardware features.
+- Memory and compute costs.
+- Expected benefit metric.
+- Quality and correctness constraints.
+- Warm-up and compilation costs.
+- Interaction with other levers.
+- Conflicts and exclusions.
+- Measurement evidence and confidence.
+- A fallback when unavailable or unprofitable.
+
+Some levers are mutually reinforcing; others compete for the same memory, compute, bandwidth, register file, cache capacity, or latency budget. The planner must reason about combinations rather than sum their individual headline gains.
+
+### 63.4 New principle: discover broadly, specialize selectively
+
+The research process should remain comprehensive. The implementation process should be selective.
+
+Every relevant optimization is eligible for investigation. Only optimizations that are applicable, measurable, maintainable, and worthwhile for a defined model/hardware/workload region should enter a production execution capsule.
+
+This preserves the ambition of the complete research inventory without creating an unmaintainable requirement to implement all 120 levers for every model.
+
+---
+
+## 64. New architectural pillar: WeightSwarm Specialized Engine Foundry
+
+### 64.1 Name and role
+
+Introduce the **WeightSwarm Specialized Engine Foundry (WSEF)** as the offline system that constructs, optimizes, validates, and publishes specialized execution implementations.
+
+WSEF is not another inference server and does not replace the WeightSwarm Execution Planner (WSEP). WSEF builds candidates and verified artifacts. WSEP chooses among those artifacts at runtime.
+
+WSEF owns:
+
+- Model architecture analysis.
+- Model Execution Blueprint generation.
+- Family and ModelCore creation.
+- Kernel and graph candidate generation.
+- Quantization/packing co-design.
+- Workload-specific target construction.
+- Hardware-specific autotuning.
+- Agent-assisted optimization campaigns.
+- Correctness and quality verification.
+- Performance tournaments and Pareto selection.
+- Execution capsule construction and signing.
+- Optimization history and regression tracking.
+
+### 64.2 The full system relationship
+
+| System | Responsibility | When it operates |
+|---|---|---|
+| WeightSwarm Network | Distributes model weights, variants, adapters, expert packs, drafts, and execution assets | Continuous, background and on demand |
+| WeightSwarm Storage | Content addressing, chunking, fragments, caches, replication, repair, and data integrity | Continuous |
+| WeightSwarm Inference | Runtime-side inference acceleration and orchestration | Runtime |
+| WeightSwarm Execution Planner (WSEP) | Chooses execution capsule, ModelCore, target, configuration, and live policy | Load time and runtime |
+| Quantization Tournament | Generates and compares quality-valid model representations | Offline / background |
+| Expert Execution Engine | Coordinates expert prediction, residency, precision, staging, and execution | Offline and runtime |
+| Speculative Portfolio | Discovers and selects compatible draft/proposal/verification strategies | Offline and runtime |
+| Workflow and Context Engine | Coordinates model sets, adapters, shared context, KV/prefix reuse, and transitions | Runtime |
+| WeightSwarm Specialized Engine Foundry (WSEF) | Creates specialized model-family and model-core implementations | Offline / scheduled optimization |
+| Performance Intelligence | Stores and analyzes benchmark profiles and population measurements | Continuous, privacy-controlled |
+| Execution Capsule Registry | Stores signed, versioned, content-addressed specialized implementations | Distribution and lookup |
+
+### 64.3 The foundational principle
+
+**The Foundry builds; the Registry distributes; Performance Intelligence measures; the Planner selects; the runtime executes.**
+
+No one component should absorb all responsibilities.
+
+---
+
+## 65. The specialization hierarchy: Family → ModelCore → Target → Ops
+
+### 65.1 Why this hierarchy is appropriate
+
+A useful external precedent is NVIDIA TensorRT-LLM Modeling V2. Its December 2026 design separates model-specific modeling code from a shared serving runtime and describes the hierarchy **Family → ModelCore → Target**. It routes a checkpoint, GPU, parallel layout, and arguments to a ModelCore at load time, then routes runtime steps such as prefill or decode to a Target. It deliberately allows each ModelCore to own its weight representation, forward path, and specialized kernels, while retaining common serving infrastructure. See Research Reference S34.
+
+WeightSwarm should adopt the architectural lesson, not blindly copy a particular implementation.
+
+### 65.2 Family
+
+A **Family** represents a computational architecture or a closely related set of architectures that can share a coherent execution blueprint and optimization knowledge.
+
+A family owns:
+
+- Architecture recognition and routing rules.
+- Reusable architectural semantics.
+- Known operator patterns.
+- Model-specific graph transformations.
+- Family-level weight semantics.
+- Family-level reference tests.
+- Shared optimization knowledge where it genuinely applies.
+- ModelCore discovery and compatibility rules.
+
+Family classification must be based on the actual computation, not only the marketing model name or publisher.
+
+### 65.3 ModelCore
+
+A **ModelCore** is an executable specialization for a particular combination of:
+
+- Model family.
+- Exact checkpoint or compatible checkpoint lineage.
+- Weight representation and quantization.
+- Hardware architecture and capability.
+- Parallel topology and sharding.
+- Relevant runtime and compiler capabilities.
+- Deployment objective where it changes persistent layout or compiled structure.
+
+A ModelCore owns:
+
+- Its weight mapping, transformation, packing, and sharding.
+- Derived dimensions and communication groups.
+- Its specialized forward path.
+- Its compatible Targets.
+- Its family- or checkpoint-specific kernels.
+- Its compiled artifacts and graph captures where applicable.
+- Its correctness and benchmark certifications.
+
+Factors that change the persistent weight format, packing, sharding, or model state generally belong at ModelCore selection time.
+
+### 65.4 Target
+
+A **Target** is a specialized execution path for a runtime step or workload mode using the ModelCore's resident or staged weights.
+
+Targets can include:
+
+- Prefill.
+- Decode.
+- Chunked prefill.
+- Long-context prefill.
+- Speculative draft.
+- Speculative verification.
+- Tree verification.
+- MTP execution.
+- MoE routing and expert dispatch.
+- Expert prefetch and staging.
+- High-throughput batched decode.
+- Low-latency interactive decode.
+- CPU fallback or CPU/GPU hybrid steps.
+- Encoder or multimodal subgraph execution.
+
+Runtime signals such as token count, context length, batch shape, number of active contexts, and cache occupancy can select a Target without changing the underlying ModelCore weights.
+
+### 65.5 Ops and kernels
+
+An **Op** is the smallest unit with a defined computation contract and reference implementation. It may wrap:
+
+- A vendor library call.
+- A hand-written kernel.
+- A generated kernel.
+- A fused operation.
+- A multi-kernel sequence where fusion is not profitable.
+- A communication primitive.
+- A runtime-specialized operation.
+
+Ops must expose supported configuration cells, architecture requirements, numerical tolerances, and validated shapes.
+
+### 65.6 Thin contracts, unconstrained internals
+
+The interface between Family, ModelCore, Target, and the runtime should be thin. It must define ownership, semantics, routing, and lifecycle, but it should not dictate the internal implementation of the forward pass.
+
+Rigid base classes and mandatory layer abstractions can prevent cross-layer fusion, unusual scheduling, or family-specific execution structures. Specialization code should be allowed to express the optimal graph, while contracts preserve integration and testability.
+
+### 65.7 Do not over-share too early
+
+Code belongs at the smallest scope that covers all its actual users:
+
+1. ModelCore-local implementation first.
+2. Promote to Family scope when multiple ModelCores in that family genuinely share it.
+3. Promote to a shared operator/catalog scope only when multiple families benefit and the semantics are truly common.
+
+Do not force all models through a premature universal attention, MoE, or quantization abstraction. Do not copy sibling ModelCore code sideways. Promote shared fixes deliberately and validate every affected implementation.
+
+---
+
+## 66. Model Execution Blueprint (MEB)
+
+### 66.1 Purpose
+
+Introduce the **Model Execution Blueprint (MEB)**: a normalized, inspectable, machine-readable description of how a specific checkpoint computes and how its weights, state, and operators relate.
+
+The MEB is the input to the Foundry. It is not the runtime itself and should not force the generated backend to follow a generic layer structure.
+
+### 66.2 Blueprint inputs
+
+The MEB builder examines:
+
+- Model configuration and architecture identifiers.
+- Checkpoint tensor names, shapes, dtypes, and layouts.
+- Tokenizer and vocabulary metadata where relevant.
+- Model source/config semantics.
+- Attention variants and head dimensions.
+- Normalization and activation operations.
+- Position encoding and context mechanisms.
+- Dense and routed feed-forward paths.
+- Expert counts, top-k routing, shared experts, and router semantics.
+- Linear/recurrent state mechanisms.
+- Vision, audio, video, or other modality components.
+- Draft heads, MTP components, or compatible speculative metadata.
+- Existing quantization and calibration metadata.
+- Hardware and compiler capabilities.
+- Observed runtime traces and representative tensor shapes when available.
+
+The builder must distinguish verified metadata from inferred properties. Unknown or unsupported semantics must block unsafe code generation rather than be guessed.
+
+### 66.3 Blueprint contents
+
+A blueprint should represent:
+
+1. **Architecture graph:** operators, data dependencies, branches, loops, and state transitions.
+2. **Tensor graph:** weights, activations, shapes, dtypes, quantization, layout, and aliasing.
+3. **Execution phases:** load, prefill, decode, draft, verify, routing, expert dispatch, and modality-specific phases.
+4. **State model:** KV tensors, recurrent state, caches, temporary buffers, and persistent buffers.
+5. **Parallel structure:** tensor, pipeline, expert, attention, data, or sequence parallel dimensions.
+6. **Data movement:** host/device transfers, inter-GPU collectives, disk reads, network fetches, and staging dependencies.
+7. **Optimization constraints:** numerical semantics, ordering constraints, precision requirements, and unsupported transformations.
+8. **Hardware hints:** alignment, matrix tile candidates, memory footprints, occupancy estimates, and supported instruction paths.
+9. **Lever applicability:** which of the existing 120 levers apply, with reasons and prerequisites.
+10. **Benchmark coverage:** required workload shapes and quality tests.
+
+### 66.4 Architecture fingerprint
+
+Create a stable architecture fingerprint from normalized structural properties, not only the model name. It can identify candidate family reuse across checkpoints that share computational structure.
+
+The fingerprint must not imply that two models are interchangeable. It only indicates that they may share architectural analysis or optimization techniques. Weight mapping, numerical semantics, tokenizer, attention details, or routing differences can still require separate ModelCores.
+
+### 66.5 Static analysis plus measured profiling
+
+The Foundry should combine:
+
+- Static architecture inspection.
+- Checkpoint tensor inspection.
+- Existing graph/compiler metadata.
+- Runtime traces.
+- Hardware microbenchmarks.
+- Representative end-to-end profiling.
+
+Static analysis suggests possible optimizations. Profiling determines which bottlenecks dominate. Neither should be treated as sufficient alone.
+
+---
+
+## 67. Computational family taxonomy and compositional architecture
+
+### 67.1 Families should describe compute structure
+
+The initial family inventory should include at least the following categories. These categories are not mutually exclusive labels; hybrid models can compose multiple architecture capabilities.
+
+| Family / architectural class | Typical structures | Specialization opportunities |
+|---|---|---|
+| Dense decoder Transformer | Dense attention and MLP/FFN blocks | GEMM, attention, fusion, quantization, KV, speculation, memory scheduling |
+| GQA/MQA Transformer | Grouped-query or multi-query attention | KV footprint, attention kernels, head mapping, bandwidth and cache layout |
+| MLA / latent-attention Transformer | Compressed or latent KV representations and specialized attention projections | Latent-state layout, absorbed projections, cache bandwidth, attention fusion |
+| Dense long-context Transformer | Full attention or long-context variants | Flash/paged attention, context tiling, chunking, KV placement, prefix reuse |
+| Sliding-window / hybrid-attention Transformer | Full, sliding-window, compressed, or sparse attention across layers | Per-layer dispatch, heterogeneous cache policies and attention-specific targets |
+| Sparse-attention Transformer | Block-, token-, or pattern-sparse attention | Sparse indexing, block selection, locality, dynamic sparsity and fused kernels |
+| MoE Transformer | Routed experts, shared experts, router, dispatch/combination | ExpertPack, routing prediction, expert residency, adaptive precision, communication overlap |
+| Hybrid MoE + sparse/MLA attention | MoE combined with nonstandard attention | Joint expert/attention scheduling and combined memory planning |
+| Linear/recurrent attention | State-space, gated linear attention, DeltaNet/Mamba-like components | Recurrent-state kernels, scan/chunk execution, state cache and streaming |
+| Hybrid linear/recurrent + standard attention | Different attention mechanisms at different layers | Per-layer target specialization and transitions between state forms |
+| Hybrid MoE + linear/recurrent | Expert routing combined with recurrent or linear-attention blocks | Expert/state co-scheduling, per-layer memory plans and asynchronous pipelines |
+| Encoder-only Transformer | Bidirectional attention, pooling, embedding heads | Throughput batching, sequence packing, fused pooling and memory reuse |
+| Encoder-decoder / seq2seq | Separate encoder and decoder graphs | Encoder output caching, cross-attention, prefill/decode separation and batch coordination |
+| Reranker / cross-encoder | Pairwise or listwise scoring | Candidate batching, sequence packing, fused scoring and throughput targets |
+| Embedding models | Encoder or decoder-derived embedding heads | High-throughput batching, pooling, quantized GEMM and vectorization |
+| Vision-language models | Vision encoder, projector/resampler, language model | Vision token processing, image/video patch layouts, multimodal cache and pipeline overlap |
+| Audio/speech models | Audio encoders, codec/token components, streaming decoders | Chunked audio, low-latency streaming, codec kernels, stateful execution |
+| Video / spatiotemporal models | Spatial-temporal tokenization and multimodal sequences | Frame batching, temporal cache, patch/sequence scheduling and memory movement |
+| Diffusion / flow / generative image-video models | Iterative denoising or flow-matching graph, often with attention and large activation reuse | Step fusion, scheduler specialization, attention kernels, activation memory and repeated-weight reuse |
+| Time-series and structured generation models | Temporal encoders, stateful or structured decoders | Sequence kernels, rolling state, batch layouts and task-specific heads |
+
+### 67.2 Treat architecture as compositional capabilities
+
+A single enum is insufficient. A useful classification should compose facets such as:
+
+- Attention type: MHA, GQA, MQA, MLA, sliding-window, sparse, linear, hybrid.
+- Feed-forward type: dense, gated, expert-routed, shared-expert, hybrid.
+- State type: KV, latent KV, recurrent state, external memory, mixed.
+- Modality: text, image, audio, video, spatial/action, mixed.
+- Parallel structure: tensor, pipeline, expert, context, sequence, data.
+- Draft capability: none, MTP, draft model, draft head, tree proposal, other.
+- Weight layout: dense, packed low-bit, mixed precision, expert-contiguous, custom.
+
+This representation allows a family backend to compose optimized modules without pretending all models of a broad category are identical.
+
+### 67.3 Model families are not company families
+
+Models from different publishers may share enough architectural structure to reuse an optimization. Models from one publisher may need completely different execution strategies. The family boundary follows semantics and compute structure, not branding.
+
+### 67.4 Model family and checkpoint versioning
+
+An architecture update can change tensor mapping, normalization, routing, rotary semantics, attention, or state behavior. The family registry must version structural contracts and refuse to route incompatible checkpoints to an older ModelCore.
+
+---
+
+## 68. Target specialization by workload phase
+
+### 68.1 One model, multiple execution targets
+
+A model should not be assumed to have one optimal execution graph. Its best path changes with phase, batch shape, prompt length, concurrency, memory pressure, and objective.
+
+At minimum, consider separate Targets for:
+
+- Model loading and weight transformation.
+- Warm-up and graph capture.
+- Short-prompt prefill.
+- Long-prompt prefill.
+- Chunked prefill.
+- Decode at batch one.
+- Decode at small interactive batch.
+- High-concurrency decode.
+- Speculative draft.
+- Speculative verification.
+- Tree verification.
+- MTP execution.
+- MoE routing.
+- Expert fetch and staging.
+- Expert execution.
+- CPU fallback.
+- GPU/CPU hybrid execution.
+- Multimodal encoder stages.
+- Embedding and reranking batches.
+
+### 68.2 Load-time versus per-step decisions
+
+A useful rule follows the weight-state boundary:
+
+- If a decision changes weight packing, quantization, sharding, persistent state layout, communication groups, or compiled assumptions tied to the weight representation, select it when choosing the ModelCore.
+- If a decision changes only how the same ModelCore weights are executed for a particular step, select a Target at runtime.
+
+A Target can still have multiple candidate kernels or schedules, but it must obey the ModelCore's weight and state invariants.
+
+### 68.3 Low latency versus high throughput
+
+A low-latency ModelCore may favor:
+
+- Fewer ranks or a different tensor-parallel layout.
+- Aggressive fusion.
+- Small-batch kernels.
+- Fewer synchronization points.
+- Persistent or specialized decode graphs.
+- Different KV format where quality and compatibility permit.
+
+A high-throughput ModelCore may favor:
+
+- More parallel instances.
+- Expert parallelism.
+- Larger batch shapes.
+- Attention data parallelism.
+- Better KV capacity.
+- More aggressive request packing.
+- Different communication topology.
+
+They may use different weight layouts and therefore need separate ModelCores rather than a single configuration flag.
+
+### 68.4 Target validity regions
+
+Every Target must define the region where it is expected to lead:
+
+- Batch size and number of active sequences.
+- Prompt length and decode length.
+- Context length.
+- Number of tokens per step.
+- Concurrency and request mix.
+- KV occupancy.
+- Memory headroom.
+- Hardware and driver range.
+- Parallel topology.
+- Quality and precision constraints.
+
+Outside that region, the generic or alternate Target may be faster. Routing must be able to choose the fallback.
+
+---
+
+## 69. Mapping the 120 acceleration levers into specialized engines
+
+### 69.1 The lever registry
+
+The existing 120-lever inventory remains the master research catalogue. WSEF adds an explicit **Lever Registry** so each lever can be reasoned about by a family backend and the global planner.
+
+Each lever record should include:
+
+| Field | Description |
+|---|---|
+| Lever ID | Stable identifier linking to the existing acceleration matrix |
+| Mechanism | What is changed or avoided |
+| Layer | Artifact, kernel, graph, memory, network, runtime, workflow, telemetry, or orchestration |
+| Applicability | Architecture and workload conditions under which it is relevant |
+| Inputs | Required model metadata, router signals, runtime data, or profiles |
+| Dependencies | Other levers, interfaces, hardware features, or artifacts required |
+| Conflicts | Levers that compete for memory, compute, layout, or scheduling resources |
+| Quality constraints | Numerical, semantic, output, or determinism constraints |
+| Cost | Compilation, warm-up, memory, compute, network, energy, and maintenance overhead |
+| Primary metric | TTFT, TPOT/ITL, decode throughput, prefill throughput, aggregate throughput, stalls, memory, quality, energy, or workflow completion |
+| Evidence | Literature, microbenchmark, family benchmark, field measurement, or hypothesis |
+| Confidence | Verified, reproduced, promising, speculative, or rejected |
+| Fallback | Safe alternative if unavailable, invalid, or unprofitable |
+| Owner | Family, ModelCore, Target, shared runtime, WSEF, WSEP, or network subsystem |
+
+### 69.2 Applicability matrix
+
+For each Model Execution Blueprint, the Foundry creates a mapping:
+
+`ModelCore × Hardware × Workload × Lever → applicable / inapplicable / unknown`
+
+Unknown is a valid state. It triggers analysis or testing, not automatic activation.
+
+### 69.3 Lever interaction graph
+
+Build a graph where:
+
+- Nodes are levers or groups of levers.
+- Positive edges indicate measured or hypothesized synergy.
+- Negative edges indicate resource competition or incompatibility.
+- Conditional edges indicate that an interaction depends on workload or hardware.
+- Evidence metadata records whether the edge is measured or inferred.
+
+Examples of positive interactions:
+
+- Quant layout + matching low-bit GEMM kernel.
+- Expert popularity priors + cross-layer router prediction.
+- Draft-token lookahead + MoE expert prefetch.
+- Direct I/O + contiguous ExpertPack layout + pinned buffers.
+- Prefill/decode phase split + separate Targets and graph captures.
+- Speculation + adaptive verification + task-class acceptance profiles.
+- KV reuse + workflow-level context identity + model-family compatibility.
+- Family-specific weight packing + multi-GPU sharding.
+
+Examples of conflicts:
+
+- Over-fusion + register pressure or occupancy loss.
+- Large speculative trees + verification memory and compute cost.
+- Excessive prefetch + cache pollution or network contention.
+- More batch throughput + higher per-request latency.
+- Higher weight precision + reduced KV or activation headroom.
+- Multiple pinned ModelCores + memory fragmentation or eviction pressure.
+- Additional parallelism + communication/synchronization overhead.
+
+### 69.4 Specialization should expose cross-boundary combinations
+
+The family backend must be able to combine levers that are normally owned by separate systems. The Foundry should not stop at optimizing kernels, then separately optimizing caching, then separately optimizing quantization.
+
+It should evaluate the full path:
+
+`representation → weight access → memory staging → operator graph → communication → scheduler → output`
+
+A model-family backend can be faster precisely because it sees and co-optimizes this path.
+
+### 69.5 Not every lever belongs in every backend
+
+The same 120-lever inventory is shared as research knowledge, but the Family and ModelCore decide which subset applies. A dense Transformer will not activate expert routing. A model without a compatible draft will not use that speculative path. An architecture without a KV cache may use a different state strategy. The planner must not force irrelevant features into a backend merely to claim completeness.
+
+---
+
+## 70. Kernel-graph and cross-layer specialization
+
+### 70.1 Explicit execution graph
+
+A specialized Target should expose an execution graph whose nodes represent kernel operations, communication, staging, synchronization, and state transitions. Edges represent actual data and ordering dependencies.
+
+This graph must be expressive enough to represent:
+
+- Multiple kernels fused into one implementation.
+- One operation split into multiple kernels when this improves parallelism or resource use.
+- Asynchronous copies.
+- Compute/communication overlap.
+- Inter-GPU collectives.
+- Conditional expert paths.
+- Speculative branches and verification.
+- Per-layer dispatch.
+- Persistent state updates.
+- Dynamic but bounded target choices.
+
+### 70.2 Fusion is a search decision, not a rule
+
+The Foundry should test:
+
+- Operator fusion.
+- Multi-operator fusion.
+- Cross-layer fusion.
+- Attention-plus-projection combinations.
+- Normalization/quantization/projection combinations.
+- MoE routing/dispatch/combination fusion.
+- Speculative proposal/verification integration.
+- Fusion with asynchronous staging where semantically safe.
+
+It must also test the unfused alternatives. Fusion can increase register pressure, shared-memory consumption, instruction count, code size, or reduce occupancy. A larger fused kernel may be slower.
+
+### 70.3 Fine-grained synchronization
+
+Where data dependencies permit, begin downstream work when the required tile, expert, block, or partial result is ready rather than waiting for an entire upstream operator. This is especially relevant to:
+
+- Attention and projection pipelines.
+- MoE expert fetch and dispatch.
+- Multi-GPU sharding and collectives.
+- Prefill/decode boundaries.
+- Overlapped H2D and compute.
+
+All synchronization transformations must preserve semantics and satisfy race and memory-safety checks.
+
+### 70.4 Compute/communication overlap
+
+The engine graph must be able to coordinate:
+
+- GPU compute with peer-to-peer GPU transfers.
+- GPU compute with CPU work.
+- GPU compute with NVMe reads.
+- GPU compute with LAN/WAN staging.
+- Expert execution with future-expert fetch.
+- Draft generation with target verification preparation.
+- One request's prefill with another request's decode.
+
+Overlap only helps when the hidden operation would otherwise occupy the critical path and resources do not contend destructively.
+
+### 70.5 Kernel candidates and hardware search
+
+The Foundry may explore:
+
+- Vendor libraries and tuned primitives.
+- Hand-written CUDA/C++ kernels.
+- Triton-style or other kernel DSLs.
+- CUTLASS-like template kernels.
+- ROCm/HIP implementations.
+- Metal/MLX-oriented paths for Apple hardware.
+- CPU SIMD and AMX-style paths.
+- Compiler-generated kernels and graph transformations.
+
+The choice is per family and hardware. The engine must not require all backends to use the same kernel language or compiler.
+
+### 70.6 Hardware-specific tuning dimensions
+
+Potential search dimensions include:
+
+- Tile sizes and matrix shapes.
+- Warp and thread-block allocation.
+- CTA scheduling.
+- Shared-memory usage and swizzling.
+- Register count and occupancy.
+- Vectorization and memory coalescing.
+- Split-K and reduction strategies.
+- Persistent kernels.
+- Warp-specialized pipelines.
+- Asynchronous copy mechanisms.
+- Tensor-memory and matrix-instruction use where supported.
+- Kernel launch count.
+- Graph capture boundaries.
+- Stream scheduling.
+- Interconnect-aware partitioning.
+
+The tuning search must be constrained by correctness, resource limits, and representative end-to-end benchmarks.
+
+---
+
+## 71. WSEF optimization factory and agent-assisted engine generation
+
+### 71.1 Evidence and design inspiration: μSmith
+
+The December 1, 2026 μSmith paper, *An Agentic Factory for the Fastest Specialized LLM Serving Engines*, is a direct research precedent for model/hardware/workload-specific inference engine generation. Its system represents each serving step as an explicit graph of kernels compiled from source. Coding agents can decide how kernels are implemented, which operations are fused, and how operations overlap.
+
+The paper reports experiments across six models on NVIDIA GB300 where specialized engines exceeded the best published vLLM, SGLang, and TensorRT-LLM results along the evaluated Pareto frontier. It reports up to 16.0× throughput per GPU at equal per-user speed and up to 1.70× single-user speed. It also reports a DeepSeek-V4.1-Flash A100 deployment whose throughput per GPU reached up to 1.72× the best published vLLM result on a newer H100. These are the paper's selected configurations and comparison conditions—not universal or directly transferable WeightSwarm results. See Research Reference S35.
+
+The essential lesson is that general-purpose modularity can leave performance on the table, and coding agents plus an explicit kernel graph can make deep specialization economically more practical.
+
+### 71.2 Foundry pipeline
+
+The proposed WSEF pipeline:
+
+```text
+Model/checkpoint intake
+        │
+        ▼
+Architecture and tensor inspection
+        │
+        ▼
+Model Execution Blueprint (MEB)
+        │
+        ▼
+Family classification and capability decomposition
+        │
+        ▼
+ModelCore candidate definition
+        │
+        ▼
+Workload and hardware target matrix
+        │
+        ▼
+Lever applicability + interaction analysis
+        │
+        ▼
+Baseline profiling and bottleneck diagnosis
+        │
+        ▼
+Candidate execution graph generation
+        │
+        ▼
+Kernel / quant / layout / schedule search
+        │
+        ▼
+Agent-assisted implementation and optimization
+        │
+        ▼
+Correctness, quality, safety and compatibility gates
+        │
+        ▼
+End-to-end performance tournament
+        │
+        ▼
+Pareto selection and fallback retention
+        │
+        ▼
+Execution capsule build, sign and publish
+```
+
+### 71.3 Agent roles
+
+Agents may assist different engineering tasks, but their output must remain constrained by explicit contracts and benchmark gates.
+
+| Agent role | Responsibility |
+|---|---|
+| Foundry coordinator | Plans campaigns, chooses targets, allocates budgets and manages candidate lineage |
+| Architecture analyst | Inspects checkpoint/model semantics and builds the MEB |
+| Kernel engineer | Proposes or implements operator kernels |
+| Graph engineer | Explores fusion, splitting, dependency changes and overlap |
+| Memory engineer | Optimizes layouts, buffers, cache policy, copies and residency |
+| Quantization engineer | Generates candidate precision and packing configurations |
+| Parallelism engineer | Explores tensor/expert/pipeline/context parallel layouts and collectives |
+| Speculation engineer | Integrates and tunes draft, proposal, tree and verification paths |
+| MoE engineer | Optimizes routing, expert prediction, dispatch, residency and precision |
+| Runtime engineer | Integrates Targets with scheduler, KV manager, request lifecycle and APIs |
+| Verification agent | Checks operator semantics, numerical results, memory safety and output quality |
+| Benchmark controller | Runs reproducible experiments and determines whether candidate improvements are real |
+| Security/release validator | Verifies provenance, build reproducibility, permissions and capsule integrity |
+
+### 71.4 Agents must not write directly into production
+
+The safe flow is candidate branch → static checks → unit/reference comparison → targeted numerical tests → full-model correctness → task-quality evaluation → performance evaluation → signed release. A candidate that fails a gate cannot be selected by WSEP.
+
+### 71.5 Optimization memory and experiment lineage
+
+Every campaign should preserve:
+
+- Baseline source and exact revision.
+- Candidate source and patch.
+- Compiler and dependency versions.
+- Hardware and driver identifiers.
+- Benchmark inputs and seeds.
+- Kernel configurations.
+- Measured results and variance.
+- Correctness and quality results.
+- Failed hypotheses and reasons.
+- Compute budget consumed.
+- Candidate parent/child relationships.
+
+This prevents rediscovery of failed ideas and makes performance claims reproducible.
+
+### 71.6 Search-budget allocation
+
+The Foundry should prioritize expected value, not merely novelty. Campaign priority should incorporate:
+
+- Model popularity and network demand.
+- Current gap to strongest comparable baseline.
+- Expected frequency of the workload.
+- Estimated bottleneck and optimization headroom.
+- Number of users/hardware classes benefiting.
+- Compilation and benchmark cost.
+- Runtime maintenance cost.
+- Expected artifact lifetime.
+- Confidence in the candidate improvement.
+
+A rare model with a huge theoretical speedup may be a lower priority than a modest improvement used by many users.
+
+### 71.7 Avoid combinatorial explosion
+
+A naïve cross-product of families, checkpoints, GPUs, precisions, parallel layouts, contexts, batch sizes, and objectives can create thousands of configurations. WSEF must prune this search using architecture rules, analytical cost models, representative shape sets, hardware capability checks, and measured workload distributions.
+
+The target is not an engine for every possible combination. It is a validated set of engines that covers the valuable regions of the deployment space.
+
+---
+
+## 72. Specialized backend routing and runtime behavior
+
+### 72.1 Two-level routing
+
+Adopt two principal decisions:
+
+**Load-time route:** Select a ModelCore using architecture, checkpoint, quantization/weight format, hardware, parallel layout, memory budget, and deployment objective.
+
+**Per-step route:** Select a Target using phase, batch shape, token count, context length, concurrency, cache state, and runtime signals.
+
+This avoids trying to switch a persistent weight layout during a step while allowing runtime scheduling to adapt to changing workload conditions.
+
+### 72.2 Multi-dimensional route key
+
+A route candidate can be indexed by:
+
+- Architecture family and version.
+- Checkpoint identity and compatibility range.
+- Weight/quantization representation.
+- Hardware model, compute capability, memory size and bandwidth.
+- Driver, compiler and runtime compatibility.
+- GPU/CPU topology and interconnect.
+- Parallel layout.
+- Context length and prompt distribution.
+- Batch and concurrency range.
+- Target service objective (low latency, throughput, long context, memory constrained, etc.).
+- Draft/speculative compatibility.
+- KV/state format.
+
+Not all fields need to be hard-coded into a unique engine identity. The routing policy should decide which factors truly require a distinct ModelCore and which can be handled by a Target or runtime setting.
+
+### 72.3 Runtime route decision
+
+At each step, the planner should consider:
+
+- Is this prefill, decode, draft, verify, routing, or multimodal processing?
+- What is the batch and token shape?
+- What is the current KV/state occupancy?
+- What memory is available?
+- Are expert weights resident?
+- Is a fetch already in flight?
+- Is the next operation compute-bound, memory-bound, communication-bound, or latency-bound?
+- Which Target has a valid certification for this region?
+
+Runtime decisions should be lightweight and bounded. The planner should not run an expensive general-purpose search on every token.
+
+### 72.4 Fallback and graceful compatibility
+
+If no specialized ModelCore matches, WeightSwarm should use an existing supported backend or generic path. If no specialized Target is valid for a particular step, it should dispatch to a safe fallback. Unsupported configurations must fail clearly rather than silently using an unverified kernel.
+
+A specialized backend should only be selected when its exact compatibility and validation envelope match the deployment.
+
+---
+
+## 73. Family-specific acceleration opportunities
+
+### 73.1 Dense Transformer family
+
+Specialization priorities:
+
+- Hardware-specific QKV and output projection layout.
+- GEMM tiling and weight packing.
+- Attention variant selection.
+- RMSNorm/RoPE/activation fusion.
+- Quantization and kernel co-design.
+- Weight-only versus weight/activation quantization.
+- KV cache format and page/block size.
+- CUDA graph and launch overhead reduction.
+- Speculative decoding integration and verification fusion.
+- Prefill/decode target split.
+- Batch-size-specific targets.
+- Memory placement and persistent buffers.
+
+Goal: improve resident dense inference without depending on the network. If the runtime already saturates the device, parity may be the only realistic result unless the specialized engine reduces work or improves a bottleneck.
+
+### 73.2 GQA/MQA family
+
+Specialization priorities:
+
+- Grouped-query head mapping.
+- KV storage and reuse.
+- Attention kernel shape for query/key head counts.
+- Cache layout, block size and memory coalescing.
+- Query-to-KV group reuse.
+- Quantized KV compatibility.
+- Short versus long context targets.
+- Tensor-parallel partition choices.
+
+### 73.3 MLA / latent-attention family
+
+Specialization priorities:
+
+- Latent KV representation and storage.
+- Projection fusion and absorbed projections.
+- Latent-state bandwidth reduction.
+- Attention computation over compressed states.
+- Per-layer latent memory planning.
+- Quantized latent storage and quality validation.
+- Context-length-specific kernels and graph targets.
+
+### 73.4 MoE family
+
+Specialization priorities:
+
+- Router and top-k selection.
+- Expert token permutation and dispatch.
+- ExpertPack physical layout.
+- Contiguous expert weights and direct I/O.
+- Pinned staging buffers.
+- GPU expert cache and hot-set pinning.
+- RAM/NVMe/LAN/WAN multi-tier placement.
+- Local and population routing priors.
+- Cross-layer router prediction.
+- Draft-token expert lookahead.
+- Cross-request expert demand aggregation.
+- Expert replication and popularity-aware placement.
+- Adaptive expert precision and refinement blocks.
+- Fused expert GEMM and grouped GEMM.
+- Expert parallelism and token communication.
+- Cache admission/eviction by expected reuse and fetch cost.
+- Decode and prefill-specific expert policies.
+
+The family backend should consume the strongest known techniques from SGLang Expert Pack, APRO-MoE and related work, then test whether WeightSwarm's cross-tier coordination adds further value. It must not assume that WAN access can replace local memory bandwidth.
+
+### 73.5 Hybrid attention / recurrent family
+
+Specialization priorities:
+
+- Separate kernels for different attention/state mechanisms.
+- Per-layer Target dispatch.
+- State layout and update fusion.
+- Scan/chunk processing where appropriate.
+- Attention/recurrent boundary scheduling.
+- State cache management.
+- Mixed execution graphs that overlap independent layer work.
+- Correct state semantics across chunk and request boundaries.
+
+A generic attention backend is insufficient for architectures that mix attention with linear/recurrent blocks.
+
+### 73.6 Multimodal and vision-language family
+
+Specialization priorities:
+
+- Vision encoder and language model subgraphs.
+- Image/video patch and token processing.
+- Projector/resampler execution.
+- Modality-specific batching.
+- Encoder output caching when safe.
+- Cross-modal attention.
+- Pipeline overlap between modality encoders and language prefill.
+- Memory planning for large image/video inputs.
+- Temporal/frame chunking.
+
+### 73.7 Audio/speech family
+
+Specialization priorities:
+
+- Streaming chunk size and latency.
+- Audio encoder/decoder kernels.
+- Codec and token pipeline.
+- State management for streaming.
+- CPU/GPU staging.
+- Batch scheduling across audio segments.
+- End-to-end real-time latency and audio quality.
+
+### 73.8 Embedding and reranker families
+
+Specialization priorities:
+
+- High-throughput batching.
+- Sequence length bucketing and packing.
+- Fused normalization and pooling.
+- Candidate pair packing for cross-encoders.
+- Matrix operations and CPU/GPU selection.
+- Quantized score quality.
+- Cache and model residency for retrieval workflows.
+
+### 73.9 Diffusion and other iterative generative families
+
+If these model categories remain within WeightSwarm's asset scope, they deserve distinct execution families. Their repeated denoising/flow steps and activation patterns differ from autoregressive token generation. Candidate optimizations include step graph capture, repeated-weight residency, attention specialization, activation-memory reuse, scheduler fusion, and pipeline scheduling. Do not force autoregressive LLM targets onto these models.
+
+---
+
+## 74. Cross-family reuse without flattening specialization
+
+### 74.1 Shared runtime, not shared everything
+
+WeightSwarm should share stable infrastructure where it has a real common contract:
+
+- Request lifecycle and API.
+- Sampling and output streaming.
+- Memory allocator interfaces.
+- KV/state manager interfaces where semantics match.
+- Scheduler and metrics infrastructure.
+- Logging and tracing.
+- Device discovery.
+- Artifact verification and loading lifecycle.
+- Benchmark harnesses.
+- Security and capsule verification.
+
+Model-specific computation should remain free to specialize.
+
+### 74.2 Operator/catalog promotion
+
+A kernel may begin as a ModelCore-local implementation. If another ModelCore in the same family needs it with the same semantics, it may be promoted to Family scope. If another family needs the exact same operation and contract, it may be promoted to a shared op catalog.
+
+Promotion requires:
+
+- Equivalent mathematical semantics.
+- Equivalent supported shape/precision contract.
+- Independent correctness certification.
+- Performance evidence that shared use remains appropriate.
+- No loss of model-specific optimization opportunity.
+
+### 74.3 Similar shape does not mean identical semantics
+
+Two operations with similar tensor shapes may differ in numerical semantics, masking, state updates, rounding, quantization, or ordering. Sharing by shape alone is unsafe.
+
+### 74.4 Shared kernel catalog with certified cells
+
+A reusable op should include:
+
+- Callable implementation.
+- Reference implementation.
+- Supported shapes/configuration cells.
+- Hardware architectures tested.
+- Dtypes/quantization support.
+- Numerical tolerances.
+- Determinism requirements where applicable.
+- Performance profile.
+- Version and compiler identity.
+
+A kernel change must rerun the tests of all ModelCores using the op.
+
+---
+
+## 75. Execution capsules: distributing validated ways to execute models
+
+### 75.1 New asset category
+
+WeightSwarm should extend its catalog beyond model weights to include **execution capsules**: signed, versioned, content-addressed bundles containing a validated specialized implementation and its compatibility metadata.
+
+An execution capsule may include:
+
+- MEB reference and architecture fingerprint.
+- Family and ModelCore identity.
+- Checkpoint and weight representation identity.
+- Target implementations.
+- Kernel binaries or source/build recipes where appropriate.
+- Compiled execution graphs or graph recipes.
+- Weight mapping and transformation definitions.
+- Quantization/packing configuration.
+- Parallel layout and topology constraints.
+- Draft/speculative compatibility.
+- KV/state format and constraints.
+- Memory requirements.
+- Required runtime/driver/compiler capabilities.
+- Benchmark profiles and measured validity regions.
+- Correctness/quality certification.
+- Build provenance and signatures.
+- Fallback identifiers.
+
+### 75.2 Distribution and portability
+
+The capsule registry should support different portability classes:
+
+1. **Portable recipe:** A reproducible source/configuration package that must be compiled locally.
+2. **Architecture-specific binary:** Compiled for a defined instruction set or GPU architecture.
+3. **Device-family binary:** Valid for a declared set of compatible devices and runtime versions.
+4. **Exact deployment capsule:** Valid only for a specific checkpoint, hardware architecture, parallel layout, and runtime envelope.
+
+A precompiled capsule must never be assumed portable beyond its declared envelope.
+
+### 75.3 Security
+
+Execution capsules can contain executable code. They require stricter controls than model weights:
+
+- Publisher and builder signatures.
+- Reproducible or attestable builds where feasible.
+- Content-addressed identity.
+- Dependency and compiler provenance.
+- Capability restrictions and sandboxing during build/test.
+- Static and dynamic validation.
+- No arbitrary code execution from an untrusted peer during normal inference.
+- Explicit trust policy for community-submitted capsules.
+- Revocation and compatibility withdrawal.
+- Rollback to a known-good capsule.
+
+Model weights and executable code must remain distinct asset classes with distinct trust policies.
+
+### 75.4 Local compilation remains available
+
+If no compatible capsule exists, the client can compile a validated family backend locally, use a generic backend, or request an offline Foundry campaign. Cold compilation time must be measured and surfaced rather than hidden.
+
+### 75.5 Capsule variants and cache economy
+
+Content addressing allows identical kernel binaries, graph recipes, or metadata to deduplicate. However, only truly identical artifacts deduplicate. Hardware-specific binaries should not be described as one universal object.
+
+---
+
+## 76. Quantization and specialized backend co-design
+
+### 76.1 Quantization must be co-designed with execution
+
+The quantization tournament from earlier revisions becomes an input to family ModelCore generation. A quantization artifact cannot be judged only by nominal bit width or file size.
+
+The Foundry must evaluate:
+
+- Effective bits per weight.
+- Per-tensor/per-channel/per-group precision.
+- Outlier representation.
+- Scale/zero-point layout.
+- Group size and alignment.
+- Packing and unpacking cost.
+- Kernel support and instruction availability.
+- Memory coalescing.
+- Dequantization fusion.
+- Activation precision.
+- Accumulator precision.
+- KV/state precision.
+- Output quality and task-specific regressions.
+- Peak memory and cache residency.
+
+### 76.2 Prebuilt quant versus prebuilt quant remains a primary tournament
+
+WeightSwarm-generated Q4 must be compared against the strongest upstream Q4 artifact under controlled conditions. Do the same for Q5, Q6, FP8, FP4, NVFP4, MXFP4, and other supported formats.
+
+Comparison modes:
+
+1. Same nominal format and same backend.
+2. Same effective bits per weight.
+3. Same peak memory.
+4. Equivalent output quality.
+5. Best hardware-native execution for each artifact.
+6. End-to-end execution with the same prompt, output, batch, and concurrency.
+
+A WeightSwarm artifact wins only in the categories it actually improves. If an upstream artifact is faster or higher-quality at equivalent constraints, the planner must recommend it.
+
+### 76.3 ModelCore may own a transformed weight representation
+
+A ModelCore can map the published checkpoint into an execution-oriented layout:
+
+- Reorder tensors.
+- Fuse or pre-pack weight blocks.
+- Transform quantization group organization.
+- Shard for a selected topology.
+- Precompute scales or auxiliary metadata.
+- Build expert-contiguous blocks.
+- Create hardware-specific representations.
+
+Such transformations must preserve checkpoint provenance and be fully described in the capsule.
+
+### 76.4 Adaptive precision is a runtime/family contract
+
+For MoE and other selectively executed structures, adaptive precision may keep a low-precision executable base resident and acquire refinement information for selected components. The Family/ModelCore must define mathematically correct reconstruction or correction semantics. Precision refinement must not be treated as arbitrary mid-session replacement of tensors where it changes output semantics unpredictably.
+
+### 76.5 Derived versus fetched quantization
+
+The planner still compares:
+
+- Already-resident published artifact.
+- Published artifact available from local cache.
+- Published artifact available from LAN.
+- Published artifact available from WAN.
+- Locally derived representation.
+- Locally compiled/packed representation.
+
+It uses measured time-to-ready, quality, compute contention, output reuse, storage cost, and source reliability. Derivation is not universally faster.
+
+---
+
+## 77. How family specialization amplifies existing WeightSwarm levers
+
+This section connects the new Foundry to the existing engines and preserves their original ownership. The following are examples of family-aware application, not a reassignment of the prior lever IDs.
+
+| Existing lever group | Family-specific realization |
+|---|---|
+| E1 quant-ladder resident optimizer | Each ModelCore advertises weight layouts, memory footprints, and kernels; WSEP chooses among compatible cores |
+| E1b derived quantization | Foundry generates architecture-aware packed variants and calibration profiles |
+| E2 speculative portfolio | Family declares compatible MTP/draft/head structures; Targets integrate draft and verification where beneficial |
+| E3 expert prediction | MoE family exposes router signals and expert execution graph; priors become inputs to prediction and prefetch |
+| W1 parallel materialization | ModelCore weight mapping determines fetch order, placement, shard and tensor priority |
+| W2 family-delta swaps | Family-aware manifests and tensor mappings accelerate compatible checkpoint transitions |
+| W3 predictive orchestration | Workflow planner prepares compatible ModelCores, Targets, adapters, graphs and weights |
+| ExpertPack | Family-specific contiguous expert storage and dispatch format |
+| Adaptive precision | Family-specific refinement semantics and per-expert precision plans |
+| KV/prefix bridge | Attention/state family defines valid cache identity, layout, reuse and conversion semantics |
+| Kernel/backend optimization | Target-specific graph and kernel candidates |
+| Memory planning | ModelCore owns persistent weight/state layout; Target describes phase-specific working set |
+| Multi-request scheduling | Family exposes cost profiles and batch compatibility |
+| LAN/WAN cache | Family-specific asset access hints and data deadlines |
+| Telemetry/performance profiles | Benchmarks indexed by ModelCore, Target, hardware, workload and capsule version |
+
+### 77.1 Cross-layer example: hybrid MoE decode
+
+A specialized hybrid MoE Target may:
+
+1. Use the family-specific router implementation.
+2. Consult local router history and population priors.
+3. Predict likely expert use and confidence.
+4. Ask ExpertPack for the required precision tier.
+5. Check VRAM, RAM, NVMe and LAN residency.
+6. Fetch or refine only the required blocks.
+7. Stage data using direct I/O and asynchronous transfers where supported.
+8. Execute experts with the best certified quantized kernel.
+9. Overlap future expert preparation with current compute.
+10. Feed actual routing and miss measurements back to the advisor.
+
+The important point is that the family-specific Target can coordinate E3, ExpertPack, adaptive precision, cache policy, data movement, kernel selection and scheduling as a single execution plan.
+
+### 77.2 Cross-layer example: resident dense decode
+
+A specialized dense Target may:
+
+1. Select a ModelCore whose packed weights match the hardware.
+2. Use a quantization with equivalent quality and efficient native kernels.
+3. Choose a compatible attention and KV format.
+4. Select MTP or another draft strategy if it improves net throughput.
+5. Fuse operations where the measured register/occupancy trade-off is favorable.
+6. Capture stable prefill/decode graphs.
+7. Use low-overhead sampling and output handling.
+8. Adapt Target selection to batch and sequence shape.
+
+This is how the family engine applies resident-model levers that do not depend on swarm data delivery.
+
+### 77.3 Cross-layer example: multi-model agent workflow
+
+A workflow-level optimizer may:
+
+1. Predict the next model and adapter.
+2. Select compatible specialized ModelCores.
+3. Pin the resident set under an aggregate memory budget.
+4. Reuse compatible context/KV state where semantics permit.
+5. Prepare drafts and verification assets.
+6. Fetch missing capsule or weight blocks in the background.
+7. Schedule prefill and decode across models.
+8. Avoid evicting assets needed by the next likely stage.
+9. Measure completed successful tasks per hour, not merely individual model tokens/s.
+
+---
+
+## 78. Performance objectives for specialized engines
+
+### 78.1 Keep comparisons distinct
+
+Every result must specify whether it compares:
+
+- Generic backend against specialized backend.
+- Existing best specialized backend against WeightSwarm specialized backend.
+- One user against one user.
+- Aggregate throughput at equal per-user latency/SLO.
+- Cold-start versus warm steady state.
+- Same numerical representation versus equal quality.
+- One model versus an entire multi-model workflow.
+
+A throughput multiplier cannot be presented as a single-user decode multiplier.
+
+### 78.2 μSmith reference point
+
+μSmith's reported up-to-1.70× single-user speed and up-to-16× throughput per GPU at equal per-user speed demonstrate a specialization opportunity on its tested models and hardware. The 16× result is an aggregate throughput result, not a single-request token-rate result. WeightSwarm should reproduce relevant methodology on its own target families and hardware before making any comparative claim.
+
+### 78.3 Proposed WeightSwarm objectives
+
+These are research targets for the incremental benefit of WeightSwarm's specialized engine over a strong, matched baseline. They are not measured results or guarantees.
+
+| Field | Initial objective | Ambitious objective | Conditions |
+|---|---:|---:|---|
+| Single-user decode | 1.10–1.25× | 1.50–1.70× | Specialized model/hardware path with identifiable headroom; compare same quality and output settings |
+| Prefill throughput | 1.15–1.30× | ≥1.50× | Long/batched prompts and a measurable prefill bottleneck |
+| Aggregate throughput | 1.20–1.50× | 2–4× | Same per-user SLO/interactivity and workload mix; high headroom or specialized execution |
+| MoE expert execution | 1.20–1.40× | 1.50–2× | Matched offload baseline, memory limits, expert locality and precision quality |
+| Long-context execution | 1.15–1.30× | 1.50× | Long-context architecture where attention/KV/memory are limiting |
+| Quantized execution | 1.05–1.20× | 1.30× | Equivalent quality and memory, measured on the same hardware/backend comparison conditions |
+| Family-specific multi-model workflows | 1.20–1.50× | 2× | Repeated context, transitions, shared residency and scheduling opportunities |
+
+Targets must be narrowed or abandoned where the baseline is already near a hardware roofline and no work can be removed or better overlapped.
+
+### 78.4 No multiplier stacking
+
+Do not multiply individual literature gains or engineering targets to estimate a combined WeightSwarm result. Kernel fusion, quantization, speculation, batching, expert caching and scheduling can overlap or compete for resources. The final combined system must be benchmarked end-to-end.
+
+### 78.5 Per-family Pareto frontiers
+
+Maintain a Pareto frontier for every valuable family/hardware/workload region over at least:
+
+- Single-user decode latency/throughput.
+- TTFT and prefill throughput.
+- Aggregate throughput at a defined SLO.
+- Peak VRAM/RAM and storage footprint.
+- Model quality and task success.
+- Energy per token or per completed task where measurable.
+- Load/transition time.
+
+A single “fastest” artifact is not enough. WSEP should choose among Pareto-optimal capsules based on the user's profile.
+
+---
+
+## 79. Correctness, numerical validation, and certification
+
+### 79.1 Operator-level references
+
+Every specialized Op must have a reference implementation or an independently validated reference path. Inputs, shapes, layouts, dtypes, and supported hardware configurations must be explicit.
+
+### 79.2 Certification cells
+
+Each Op and Target should declare certified cells, such as:
+
+- Hardware architecture.
+- Compiler and driver range.
+- Input shapes and sequence lengths.
+- Batch and concurrency range.
+- Weight and activation dtypes.
+- KV/state formats.
+- Parallel topology.
+- Numerical tolerance.
+
+A runtime router must not send an unsupported shape/configuration to a specialized path.
+
+### 79.3 Validation layers
+
+1. Static analysis and type/shape checks.
+2. Operator comparison against reference.
+3. Numerical tolerance and determinism tests where required.
+4. Memory safety, bounds and concurrency checks.
+5. Layer/subgraph comparisons.
+6. Full-model output and logit comparisons.
+7. Task-quality benchmark.
+8. Speculative correctness and distributional behavior checks.
+9. Long-running stability and resource-leak tests.
+10. End-to-end serving performance tests.
+
+### 79.4 Quality is part of the performance contract
+
+A candidate is not faster in the relevant sense if it achieves higher token rate by silently degrading answers, changing the model, changing task difficulty, truncating outputs, or lowering quality beyond the defined tolerance.
+
+Every quantization and approximate optimization must specify its quality envelope.
+
+### 79.5 Runtime self-protection
+
+If an optimization produces an unexpected numerical result, memory fault, unsupported input, or a performance regression, the runtime should be able to switch to a certified fallback and report the failure for future Foundry analysis.
+
+---
+
+## 80. Benchmarking and measurement methodology for the Foundry
+
+### 80.1 Baseline hierarchy
+
+For every specialized engine, compare against:
+
+1. A reliable generic/reference implementation.
+2. The strongest applicable current general-purpose runtime.
+3. The strongest applicable existing model-specific backend.
+4. The strongest applicable quantization/kernel combination.
+5. The strongest applicable speculative or MoE method.
+6. The best published result under a genuinely comparable hardware/workload setup, when available.
+
+The most important comparison is the strongest directly reproducible matched baseline, not a loosely comparable headline from another paper.
+
+### 80.2 Workload suite
+
+Each family needs representative workloads covering:
+
+- Short prompt / short output.
+- Short prompt / long output.
+- Long prompt / short output.
+- Long prompt / long output.
+- Low concurrency.
+- High concurrency.
+- Mixed request lengths.
+- Interactive/streaming.
+- Batch processing.
+- Speculative decoding.
+- Memory constrained.
+- Cache cold and cache warm.
+- Repeated context and new context.
+- Model transitions and multi-model workflows.
+- Representative task-quality tests.
+
+### 80.3 Metrics
+
+Capture at least:
+
+- TTFT.
+- Inter-token latency (ITL) and/or TPOT, with definitions recorded.
+- End-to-end request latency.
+- p50, p95 and p99.
+- Prompt/prefill tokens per second.
+- Decode tokens per second.
+- Aggregate output tokens per second.
+- Completed requests per second.
+- Workload/task completion rate.
+- GPU utilization and occupancy.
+- Memory bandwidth and utilization where available.
+- Kernel launch and synchronization overhead.
+- CPU utilization and wait time.
+- VRAM/RAM/NVMe usage.
+- KV/state cache occupancy and hit/reuse rates.
+- Expert cache hits, misses and fetch stalls.
+- H2D/D2H and peer transfer volume.
+- Network bytes and effective goodput.
+- Energy per token/task where measurable.
+- Quality/task-success metrics.
+
+### 80.4 Test fairness
+
+Control:
+
+- Exact checkpoint and tokenizer hashes.
+- Exact prompt and output set.
+- Sampling configuration.
+- Output length or stopping criteria.
+- Precision and effective BPE where applicable.
+- Quality threshold.
+- Batch and concurrency.
+- Context length.
+- Warm-up and graph-capture policy.
+- Hardware clocks/power mode where practical.
+- Driver/compiler/runtime versions.
+- Number of repetitions and confidence intervals.
+
+### 80.5 Ablations
+
+For every winning specialization, run ablations that isolate the contribution of:
+
+- Model-family code.
+- ModelCore weight layout.
+- Target split.
+- Kernel choice.
+- Fusion and synchronization.
+- Quantization.
+- Speculation.
+- Memory and cache policy.
+- Expert prediction.
+- Communication and overlap.
+- Scheduler.
+- Execution capsule precompilation.
+
+This establishes whether a performance gain comes from specialization or from an unrelated configuration difference.
+
+### 80.6 Reproducibility package
+
+Publish the model, hardware, software, configuration, test set, quality results, baseline source revisions, raw measurements, confidence intervals, and benchmark scripts for every public claim.
+
+---
+
+## 81. Family-specific research priorities and implementation order
+
+### 81.1 First three specialized families
+
+The first Foundry prototypes should cover different bottleneck classes.
+
+**A. Dense Transformer**
+
+Purpose: establish the resident-model baseline and test quantization, kernel, attention, speculative, graph, and memory optimization without depending on WeightSwarm network delivery.
+
+**B. DeepSeek-style sparse-attention + MoE**
+
+Purpose: test family-specific attention, expert dispatch, ExpertPack, adaptive precision, direct I/O, routing prediction, and multi-tier residency together.
+
+**C. Qwen-style hybrid attention + linear/recurrent blocks, including MoE variants where appropriate**
+
+Purpose: test per-layer heterogeneity, recurrent-state management, hybrid attention, expert execution and Target routing.
+
+The exact checkpoint must be inspected. A product line or model family name is not proof that all versions share the same execution structure.
+
+### 81.2 Subsequent families
+
+After the first three:
+
+- GQA/MQA and long-context variants.
+- MLA/latent attention.
+- Encoder/embedding/reranker.
+- Vision-language and multimodal.
+- Audio/speech.
+- Video/spatiotemporal generation.
+- Diffusion/flow-based generative models where included in scope.
+
+### 81.3 Implementation phases
+
+| Phase | Work | Exit criterion |
+|---|---|---|
+| F0 — Blueprint | MEB schema, family taxonomy, lever applicability schema, benchmark contract | Accurately describe and validate selected checkpoints |
+| F1 — Dense ModelCore | One dense family, one hardware target, prefill/decode Targets | Match strong backend and demonstrate a reproducible improvement or explain parity |
+| F2 — Foundry prototype | Candidate graph/kernel generation, autotune, experiment database, validation gates | Automatically generate and validate a candidate that beats the baseline on a defined cell |
+| F3 — Quant tournament integration | Generate and evaluate hardware-specific representations | Publish quality-valid quantization winner with full provenance |
+| F4 — MoE ModelCore | ExpertPack and family-specific routing/dispatch | Reproduce leading offload baseline and identify a matched improvement |
+| F5 — Adaptive precision | Low-precision resident bases and refinement semantics | Quality-valid improvement under fixed memory budget |
+| F6 — Hybrid family | Mixed attention/state/expert Targets | Correct per-layer specialized execution with measured gains |
+| F7 — Execution capsule registry | Sign, distribute, validate and load capsules | Safe deployment on a second machine with compatible hardware |
+| F8 — Performance Intelligence | Cohort profiles, opt-in telemetry, benchmark aggregation | Population profiles predict held-out local results better than generic defaults |
+| F9 — Multi-family expansion | Additional families and backends | Shared infrastructure remains stable while family code remains independently maintainable |
+
+### 81.4 Avoid premature broad coverage
+
+Do not start with dozens of families. Build a Foundry that can prove the process on a few strategically different families, then expand. The architecture must be general enough to support later families without requiring every family to use the same internal implementation.
+
+---
+
+## 82. Code organization and ownership model
+
+### 82.1 Proposed repository layout
+
+```text
+weightswarm/
+├── crates/
+│   ├── ws-core/                 # storage, DHT, identity, reciprocity
+│   ├── ws-stream/               # fetch, cache tiers, prefetch, transfer
+│   ├── ws-provider/             # weight-provider contract
+│   ├── ws-infer/                # runtime orchestration and WSEP
+│   ├── ws-model-ir/             # MEB schema and architecture representation
+│   ├── ws-lever-registry/       # 120-lever metadata and interaction graph
+│   ├── ws-capsule/              # capsule schema, signing, loading, verification
+│   └── ws-telemetry/            # local metrics and opt-in aggregates
+├── inference/
+│   ├── planner/                 # load-time and per-step routing
+│   ├── quant/                   # quantization selection interfaces
+│   ├── speculation/             # draft/verify portfolio interfaces
+│   ├── memory/                  # residency, allocators and cache policy
+│   ├── workflow/                # multi-model and context orchestration
+│   ├── kv-bridge/               # optional KV/prefix subsystem
+│   └── runtime-adapters/        # llama.cpp, vLLM, SGLang, TensorRT, MLX, etc.
+├── families/
+│   ├── dense_transformer/
+│   │   ├── shared/
+│   │   └── model_cores/
+│   ├── moe_transformer/
+│   │   ├── shared/
+│   │   └── model_cores/
+│   ├── mla_sparse_attention/
+│   ├── hybrid_linear_attention/
+│   ├── multimodal/
+│   ├── audio_speech/
+│   └── embedding_reranking/
+├── catalog/
+│   ├── ops/                     # only genuinely shared, certified ops
+│   ├── kernels/
+│   ├── weight_layouts/
+│   └── quant_formats/
+├── foundry/
+│   ├── analyzer/                # MEB extraction and architecture fingerprinting
+│   ├── generator/               # candidate ModelCore/Target/graph generation
+│   ├── autotune/                # hardware and kernel search
+│   ├── agents/                  # constrained optimization agents
+│   ├── verification/            # correctness, quality, safety gates
+│   ├── tournaments/             # baseline/candidate benchmark comparison
+│   ├── experiment_db/           # lineage and measurements
+│   └── capsule_builder/         # packaging and signing
+├── registry/
+│   ├── model_manifests/
+│   ├── execution_capsules/
+│   └── benchmark_profiles/
+└── sim/
+    ├── workload_sim/            # queue, batch and workflow simulation
+    └── cost_models/             # compute/memory/network cost estimates
+```
+
+This is a conceptual layout, not a mandate to create every directory immediately. Crate and language boundaries should follow performance and ownership needs.
+
+### 82.2 Ownership scopes
+
+| Scope | Owns | Change validation |
+|---|---|---|
+| ModelCore | Checkpoint/weight/hardware/topology-specific execution | ModelCore certification suite |
+| Family | Shared architecture semantics and family-level tools | All ModelCores depending on the family |
+| Shared op catalog | Truly reusable operator semantics and implementations | All ModelCores using the op |
+| Runtime core | Scheduler, API, common state and serving lifecycle | Runtime regression suite |
+| Foundry | Generation, search, validation, packaging | Foundry campaign tests and capsule certification |
+
+### 82.3 Change isolation
+
+An optimization for one ModelCore should not force every model through a new generic hook. Conversely, a shared fix should remain shared when it truly applies. The goal is deliberate scope, not code duplication for its own sake.
+
+### 82.4 Retirement policy
+
+Retire a ModelCore, Target, kernel, or capsule when it no longer leads in any valuable region, is no longer supported, or imposes unacceptable maintenance/security cost. Preserve its provenance and benchmark history, but do not keep every historical implementation active indefinitely.
+
+---
+
+## 83. Engineering risks and controls
+
+| Risk | Why it matters | Control |
+|---|---|---|
+| Model taxonomy mistakes | Wrong family route can produce incorrect execution | Blueprint validation, exact checkpoint identification and fallback |
+| Combinatorial growth | Too many ModelCores and Targets become unmaintainable | Search pruning, demand scoring, validity regions and retirement |
+| Agent-generated defects | Agents can introduce incorrect math, races, memory faults or regressions | Thin contracts, reference ops, staged tests and signed releases |
+| Overfitting to benchmark | Specialized engine may win one shape and lose real workloads | Workload suite, Pareto frontier and field profile validation |
+| Kernel over-fusion | Register pressure and occupancy can worsen | Compare fused and unfused candidates, collect hardware counters |
+| Compilation overhead | Specialized path may take too long to build/warm | Prebuilt capsules, compile cache, fallback and cold-start metrics |
+| Hardware drift | Driver/compiler updates can invalidate assumptions | Compatibility envelope, certification and rollback |
+| Executable capsule compromise | Malicious code is more dangerous than malicious weights | Signatures, provenance, sandboxed build, trusted publisher policies |
+| Numerical divergence | Fused/reordered/low-precision paths can alter results | Reference comparison, error bounds and task-quality gates |
+| Shared abstraction pressure | A generic interface can suppress breakthrough optimizations | Thin contracts and freedom inside ModelCore/Target |
+| Excessive code divergence | Model-specific code can become difficult to port | Family/catalog promotion, CODEOWNERS, agent-assisted porting and retirement |
+| Weak telemetry | Population profiles may not generalize | Hardware/workload segmentation, minimum cohorts and confidence estimates |
+| Incorrect performance claims | Different metrics/baselines can be conflated | Benchmark provenance and explicit comparison type |
+
+### 83.1 Do not over-generalize the runtime contract
+
+A shared runtime is still useful for request lifecycle, API, scheduling infrastructure, KV management interfaces, and distribution. But the modeling code must be able to specialize across traditional layer boundaries. Keep the contract thin enough that it does not prevent cross-layer fusion, speculative execution inside the forward path, or unusual graph scheduling.
+
+### 83.2 Do not create a new engine for every artifact by default
+
+A new quantized checkpoint might reuse an existing ModelCore if its weight mapping, kernel compatibility and runtime semantics fit. A distinct ModelCore is justified when the representation or execution structure materially differs. The Foundry should decide based on actual requirements.
+
+---
+
+## 84. New performance intelligence for specialized backends
+
+### 84.1 Profile key
+
+Performance profiles should be keyed by:
+
+`Family × ModelCore × Target × Capsule × Hardware × Runtime × Workload Cell`
+
+A vague profile such as "this GPU runs this quant at 34 tok/s" is insufficient without the exact checkpoint, context, output, concurrency, backend, precision, and hardware conditions.
+
+### 84.2 Profile contents
+
+- TTFT and prefill throughput.
+- TPOT/ITL and decode throughput.
+- Aggregate throughput at a declared SLO.
+- p50/p95/p99.
+- Peak memory and memory-bandwidth indicators.
+- Cache and expert hit rates.
+- Fetch/staging stalls.
+- Kernel and synchronization breakdown.
+- Energy where available.
+- Quality and task-success metrics.
+- Confidence intervals and sample counts.
+
+### 84.3 Local data dominates population priors
+
+Population measurements provide initial estimates, but the local machine's measured performance should override them as evidence accumulates. Profiles must account for hardware revision, cooling/power mode, driver, runtime, workload and concurrency.
+
+### 84.4 Learn the specialization frontier
+
+The system should identify not only which artifact is fastest, but where each Target is best. For example:
+
+- Target A leads for batch 1 and short prompts.
+- Target B leads for long prefill.
+- Target C leads for high concurrency.
+- Target D leads when KV is near capacity.
+- Target E leads when experts are oversubscribed.
+
+WSEP routes to the appropriate region rather than picking one global winner.
+
+---
+
+## 85. Competitive interpretation and what the new research does—and does not—prove
+
+### 85.1 What μSmith demonstrates
+
+It demonstrates that agent-assisted, deeply specialized serving engines can beat published general-purpose serving results on selected models and hardware, including the stated single-user and aggregate-throughput results. It supports the feasibility of an Engine Foundry concept.
+
+It does not prove that WeightSwarm will achieve the same results, that every model benefits equally, or that a specialized engine always beats a mature model-specific production backend.
+
+### 85.2 What TensorRT-LLM Modeling V2 demonstrates
+
+It independently validates the architectural decomposition of Family → ModelCore → Target, with model-specific code isolated above a shared runtime and per-step Target selection. It shows how a production inference stack can support multiple specialized implementations for the same model and different deployment objectives.
+
+It does not make WeightSwarm's lever-first research redundant. WeightSwarm's distinctive research process is to derive which specialization capabilities matter from the broader acceleration inventory before designing the specialized execution system.
+
+### 85.3 What NVIDIA's DeepSeek-V4 results demonstrate
+
+NVIDIA's published DeepSeek-V4 Blackwell optimization progression reports a peak measured output throughput change from 984 to 1,618 tokens/s/GPU (+64.5%) across milestones. The source explicitly notes that the maximizing configuration changes across sweeps, so this is a system-evolution summary rather than a strict single-configuration waterfall. It demonstrates the value of model-specific and agentic-workload optimization across top-k, compression, MoE, fused operations, attention overlap and runtime refinements. It is not a direct WeightSwarm comparison.
+
+### 85.4 What TensorRT Edge-LLM speculative comparisons demonstrate
+
+The published Jetson AGX Thor comparison covers multiple speculative methods—MTP, EAGLE-3/4, DFlash/DFlash2, LiLiCorr, DSpark, JetSpec, Domino and tree verification—on Qwen models. On Qwen3-8B at batch 1, NVFP4, reported speedups versus vanilla NVFP4 vary by dataset: approximately 2.94–5.55× on HumanEval, 2.36–3.27× on MT-Bench, and 2.47–3.34× on SPEED-Bench in the cited table. The best method changes with the task and acceptance length. These are gains over the vanilla baseline in that benchmark, not incremental gains over the strongest speculative method.
+
+### 85.5 What the combined findings justify
+
+They justify building a Foundry that can:
+
+- Represent a serving step as an explicit kernel/communication graph.
+- Generate specialized implementations for a model, hardware and workload.
+- Route one model to multiple ModelCores at load time.
+- Route one ModelCore to different Targets at runtime.
+- Apply the existing acceleration-lever inventory in combinations.
+- Benchmark the complete result against matched strong baselines.
+- Distribute validated specializations as execution assets.
+
+They do not justify promising a universal multiplier or assuming that all levers compose positively.
+
+---
+
+## 86. Research references added in Revision 4
+
+The following sources are added to the existing research register. The source-specific claims are intentionally scoped to the exact evaluations described.
+
+### S34 — NVIDIA TensorRT-LLM Modeling V2
+
+NVIDIA, *Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era*. December 2026 documentation. Describes model-specific Family code, checkpoint/GPU/parallel-layout-specific ModelCores, per-step Targets such as PrefillTarget and DecodeTarget, two-level routing, thin contracts, reference ops, certification cells, and shared runtime infrastructure.  
+https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html
+
+### S35 — μSmith
+
+Yaoyao Ding et al., *μSmith: An Agentic Factory for the Fastest Specialized LLM Serving Engines*, arXiv:2612.02898, December 1, 2026. Describes an agentic factory for model/hardware/workload-specific serving engines using explicit kernel graphs. Reports results across six models on NVIDIA GB300: up to 16× throughput per GPU at equal per-user speed and up to 1.70× single-user speed; also reports a DeepSeek-V4.1-Flash A100 result up to 1.72× the throughput per GPU of the best published vLLM result on a newer H100 in the evaluated setting.  
+https://arxiv.org/abs/2612.02898
+
+### S36 — NVIDIA DeepSeek-V4 on Blackwell model-specific and agentic workload optimizations
+
+NVIDIA TensorRT-LLM, *DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM*. Reports a progression from 984 to 1,618 peak output tokens/s/GPU (+64.5%) across optimization milestones, while explaining that the best configuration changes during the sweep. Discusses hybrid attention, Compressor, mHC, MoE, parallelism, cache management, attention overlap and runtime optimizations.  
+https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.md
+
+### S37 — TensorRT Edge-LLM speculative decoding method comparison
+
+NVIDIA TensorRT Edge-LLM, *Speculative Decoding Method Comparison on Jetson AGX Thor*. Compares MTP, EAGLE-3/4, DFlash/DFlash2, LiLiCorr, DSpark, JetSpec, Domino and DDTree on specified Qwen models, Jetson AGX Thor, batch 1, NVFP4. Reports task-dependent results and acceptance/verification costs.  
+https://nvidia.github.io/TensorRT-Edge-LLM/latest/user_guide/tech_blogs/speculative-decoding-method-comparison.html
+
+### Research evidence qualification
+
+A prior discussion mentioned a count of "714 optimizations" and a "57–87%" contribution for kernel/inter-kernel optimization in relation to μSmith. Those exact figures were not confirmed from the accessible primary-source abstract and source lines inspected for this revision. Do not treat either as a verified paper statistic or reuse them in performance claims without confirming the paper's full text and exact definition. The verified high-level results listed under S35 are supported by the primary abstract.
+
+---
+
+## 87. Revised architectural thesis and final design decision
+
+WeightSwarm's research order is deliberate and should remain unchanged:
+
+**First identify the full acceleration space. Then design specialized execution systems capable of exploiting that space.**
+
+The 120-lever inventory remains the source of candidate mechanisms and their relationships. Model-family specialization is the architecture that lets the system apply those mechanisms deeply, including across boundaries that generic backends may keep separate.
+
+The resulting architecture is:
+
+```text
+                 WEIGHTSWARM ASSET NETWORK
+       weights · quants · experts · drafts · capsules
+                          │
+                          ▼
+               PERFORMANCE INTELLIGENCE
+                          │
+                          ▼
+                WEIGHTSWARM EXECUTION PLANNER
+                          │
+              ┌───────────┴────────────┐
+              │                       │
+              ▼                       ▼
+        EXISTING BACKENDS       SPECIALIZED ENGINE FOUNDRY
+      vLLM / SGLang / TRT /     MEB + lever graph + agents
+      llama.cpp / MLX / etc.              │
+              │                           ▼
+              │                  FAMILY → MODELCORE
+              │                           │
+              │                           ▼
+              │                         TARGETS
+              │                           │
+              │                           ▼
+              │                    KERNEL/EXECUTION GRAPHS
+              │                           │
+              │                           ▼
+              │                   VERIFIED EXECUTION CAPSULES
+              │                           │
+              └──────────────┬────────────┘
+                             ▼
+                     LOCAL INFERENCE RUNTIME
+                             │
+                             ▼
+                       LOCAL HARDWARE
+```
+
+### 87.1 What this means in practice
+
+- WeightSwarm does not need to replace every existing inference backend.
+- Existing backends remain compatibility paths and competitive baselines.
+- Family-specific implementations are built where measured specialization justifies them.
+- ModelCore routing chooses the best persistent weight representation and deployment specialization.
+- Target routing chooses the best execution graph for the current phase and workload.
+- The 120 levers inform candidate generation and combination search.
+- Execution capsules distribute reproducible, validated implementations.
+- Network assets and local assets feed the same inference planner.
+- Population telemetry informs future campaigns but never overrides local evidence.
+
+### 87.2 The competitive objective
+
+The goal is not one universal backend that claims to be fastest at everything. It is a system that can discover, produce, distribute and select the best validated execution approach for each meaningful model/hardware/workload region.
+
+WeightSwarm can use another backend when it is best, specialize beyond it where there is headroom, and retire its own implementation when it no longer leads. The measure of success is correct useful work per second, at the required quality and latency, under explicit memory, energy, hardware and network constraints.
+
+### 87.3 Final decision
+
+**Add the WeightSwarm Specialized Engine Foundry as a major architectural pillar. Preserve the lever-first research methodology. Build model-family backends as outputs of that research, not as containers that constrain it.**
+
+The next proof point is a Foundry prototype that takes one selected model family and hardware target, builds a Model Execution Blueprint, maps applicable existing levers, generates or assembles at least two execution candidates, validates them, and demonstrates a reproducible improvement—or a defensible parity result—against the strongest matched baseline.
+
+That proof will establish whether WeightSwarm can turn its comprehensive acceleration research into a repeatable engine-generation capability.
+
+---
+
+*End of Revision 4 additive continuation. Revision 3 content preceding this point is preserved unchanged.*
