@@ -6,11 +6,12 @@
 
 | | |
 |---|---|
-| **Version** | 2.0 — Finalized Design |
+| **Version** | 2.1 — Finalized Design |
 | **Date** | December 2026 |
 | **Status** | Private conceptual design; architecture complete and finalized |
 | **Implementation language** | Rust, with an optional Rattle experimental track (see [Section 13](#13-implementation-language-decision-rust-vs-rattle)) |
-| **Deliverable of this document** | The complete, self-contained technical record of the entire system: everything from v1.0, the final review, the two absorption layers, the language decision, and the naming decision — nothing omitted |
+| **Companion document** | *WeightSwarm Inference Layer — Technical Design v1.0* — lives at `inference/DESIGN.md` in the repository; specifies the runtime-side component that converts swarm assets into speed on every user tier (see [Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference), [Section 15.6](#15-performance-and-operational-characteristics)) |
+| **Deliverable of this document** | The complete, self-contained technical record of the entire system: everything from v1.0, the final review, the two absorption layers, the language decision, the naming decision, and the v2.1 speedup analysis across user tiers — nothing omitted |
 
 ---
 
@@ -24,7 +25,8 @@ This document is the single source of truth for the project. It supersedes the v
 |---|---|---|
 | 1.0 | December 2026 | Original finalized design: vision, scope, compression stack, storage architecture, streaming + direct inference layer, reciprocity, bootstrap, client design, performance characteristics, security notes, summary |
 | 1.0 addendum | December 2026 | Clarified scope: only the *weights* are decentralized; inference stays fully local. Added the ultra-fast feeding engineering layer. Added the related-work landscape ("what exists, what does not") and confirmation that no equivalent end-to-end system has shipped |
-| **2.0 (this document)** | December 2026 | Final review and consolidation. New in v2.0: (1) **Absorption Layer I** — analysis of local SSD/NVMe weight streaming and the techniques WeightSwarm absorbs from it ([Section 7](#7-absorption-layer-i-local-ssd-and-nvme-weight-streaming)); (2) **Absorption Layer II** — analysis of cluster/datacenter P2P weight transfer and the techniques absorbed ([Section 8](#8-absorption-layer-ii-cluster-and-datacenter-p2p-weight-transfer)); (3) the **interop doctrine** — what WeightSwarm replaces, what it feeds, what it absorbs ([Section 9](#9-interop-doctrine-replaces-feeds-absorbs)); (4) the **implementation language decision — Rust vs. Rattle**, including web-verified facts about Anthropic's Rattle release ([Section 13](#13-implementation-language-decision-rust-vs-rattle)); (5) the **naming review and final decision** — ModelSwarm is a real existing project, so the system is renamed WeightSwarm ([Section 14](#14-naming-review-and-final-decision)); (6) quantitative **feasibility arithmetic** and target metrics ([Section 15](#15-performance-and-operational-characteristics)); (7) an expanded **threat model** ([Section 16](#16-security-integrity-and-legal-notes)); (8) the **completeness audit matrix** answering "have we captured everything / have we taken all into account" ([Section 17](#17-completeness-audit-final-review-matrix)); (9) the **implementation roadmap** for the remaining engineering layer ([Section 18](#18-implementation-roadmap)); (10) gaps found during final review and closed in this document: NAT traversal and transport, curation governance, manifest signing, versioning and garbage collection, fragment repair and scrubbing, privacy of fetch patterns, and success metrics |
+| 2.0 | December 2026 | Final review and consolidation. New in v2.0: (1) **Absorption Layer I** — analysis of local SSD/NVMe weight streaming and the techniques WeightSwarm absorbs from it ([Section 7](#7-absorption-layer-i-local-ssd-and-nvme-weight-streaming)); (2) **Absorption Layer II** — analysis of cluster/datacenter P2P weight transfer and the techniques absorbed ([Section 8](#8-absorption-layer-ii-cluster-and-datacenter-p2p-weight-transfer)); (3) the **interop doctrine** — what WeightSwarm replaces, what it feeds, what it absorbs ([Section 9](#9-interop-doctrine-replaces-feeds-absorbs)); (4) the **implementation language decision — Rust vs. Rattle**, including web-verified facts about Anthropic's Rattle release ([Section 13](#13-implementation-language-decision-rust-vs-rattle)); (5) the **naming review and final decision** — ModelSwarm is a real existing project, so the system is renamed WeightSwarm ([Section 14](#14-naming-review-and-final-decision)); (6) quantitative **feasibility arithmetic** and target metrics ([Section 15](#15-performance-and-operational-characteristics)); (7) an expanded **threat model** ([Section 16](#16-security-integrity-and-legal-notes)); (8) the **completeness audit matrix** answering "have we captured everything / have we taken all into account" ([Section 17](#17-completeness-audit-final-review-matrix)); (9) the **implementation roadmap** for the remaining engineering layer ([Section 18](#18-implementation-roadmap)); (10) gaps found during final review and closed in this document: NAT traversal and transport, curation governance, manifest signing, versioning and garbage collection, fragment repair and scrubbing, privacy of fetch patterns, and success metrics |
+| **2.1 (this document)** | December 2026 | Final follow-up on the speedup question: *can the design feed inference in a way that speeds up all user types, not just the catalog?* New: **Section 6.9** — the swarm as a measurement network (the speedup externality: anonymized expert-popularity, speculative-acceptance, and config-performance aggregates); **Section 15.6** — speedup analysis by user tier, mechanism-labeled and honest; refined hard-limits statement ([Section 15.4](#15-performance-and-operational-characteristics)); speculative-pair target added ([Section 15.5](#15-performance-and-operational-characteristics)); inference-layer component added to the client architecture ([Section 12.1](#12-client-design)); audit rows ([Section 17](#17-completeness-audit-final-review-matrix)); summary bullet ([Section 19](#19-summary-of-the-complete-system)); and the companion **WeightSwarm Inference Layer design** (`inference/DESIGN.md` in-repo), specifying the three speedup engines — E1 quant-ladder resident-config optimizer, E2 speculative-decoding auto-pairs, E3 MoE expert prefetch on swarm popularity priors — plus session orchestration, tier playbooks, telemetry/privacy, the C ABI, and the repo layout |
 
 ### 0.2 How to read this document
 
@@ -231,6 +233,7 @@ This is the primary user-facing capability.
 - Two integration depths (v2.0, explicit):
   - **File-compatibility mode** (transition): the client exposes a sparse-file/VFS view that mmap-style loaders can read; runtimes work unmodified.
   - **Native mode** (target): the runtime's tensor loader calls the weight-provider API directly, enabling prefetch hints, priority, and zero-copy handoff ([Section 6](#6-ultra-fast-feeding-for-high-performance-local-inference)).
+- The full native-mode design — session orchestration, the three speedup engines (quant-ladder resident-config optimizer, speculative-decoding auto-pairs, MoE expert prefetch on swarm popularity priors), per-tier playbooks, and the C ABI/PyO3/VFS surfaces — is specified in the companion inference-layer design (`inference/DESIGN.md` in-repo; see [Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference) and [Section 15.6](#15-performance-and-operational-characteristics)).
 
 ### 5.3 Instant model swapping
 
@@ -318,6 +321,16 @@ flowchart LR
 ### 6.8 With these measures
 
 A well-connected peer on a good network can feed high-end local inference at rates that keep modern GPUs saturated for popular models and quantized packs. Cold or very large dense models still show initial streaming cost; the design accepts that trade-off in exchange for zero full-model local storage and instant swapping.
+
+### 6.9 The swarm as a measurement network (v2.1 — the speedup externality)
+
+The v2.1 final question — *can this feed inference in a way that speeds up all user types, low and high end?* — is answered by an asset the v1.0/v2.0 sections did not name explicitly: **the swarm is not only a storage layer; it is a measurement network.** Three aggregate telemetry streams, collected k-anonymized and opt-out (privacy contract in [Section 16.1](#16-security-integrity-and-legal-notes); mechanism in the companion inference design, §10):
+
+- **Expert-popularity histograms** per (model, task-class, quant) — MoE routing is measurably concentrated ([Section 6.3](#6-ultra-fast-feeding-for-high-performance-local-inference)); the aggregate gives every new peer the Zipf head on day one, before its first token, instead of a cold session of learning it alone. This is the warm-start prior for the E3 prefetch engine.
+- **Speculative-decoding acceptance rates** per (target, draft/head, quant, task-class) — keeps the pair picker current; draft models and draft heads are ordinary catalog objects (high-utility small models, [Section 2.1](#2-scope-definition-models-worth-having); quantization packs as first-class objects, [Section 3](#3-compression-and-data-reduction-stack)).
+- **Config performance profiles** (TTFT, tok/s, stall rate per variant × hardware class × link class) — turns the E1 resident-config optimizer's recommendations into population-measured advice instead of rules of thumb.
+
+No isolated local-only setup can have any of these — they are network externalities that compound with cohort size (the waitlist launch seeds them; [Section 11](#11-bootstrap-and-launch)). Local measurement always overrides the prior once a session produces its own data: a swarm prior is a cold-start gift, not a controller. The engines that consume these assets — E1/E2/E3 plus the wall-clock engines (parallel materialization, delta swaps, predictive orchestration) — are specified in the companion **WeightSwarm Inference Layer** design (`inference/DESIGN.md`), with the per-tier speedup analysis in [Section 15.6](#15-performance-and-operational-characteristics).
 
 ---
 
@@ -467,6 +480,7 @@ Lightweight background process with:
 | Streaming provider | fetch engine, prefetch, cache hierarchy, zero-copy paths | io_uring on Linux; pinned staging buffers; reference-counted buffers |
 | FFI surface | runtime integration | C ABI for llama.cpp/exllama (C/C++); PyO3 for transformers/vLLM (Python); optional VFS/FUSE file-compatibility mode |
 | Control surface | config, budgets, stats, priority seeder mode | local-only IPC/API; no cloud account |
+| Inference layer (`inference/`) | session orchestration, E1 resident-config solver, E2 speculative-pair attach, E3 prefetch advisor, VFS shim | Rust crate `ws-infer` + bindings (C ABI/PyO3); specified in the companion inference-layer design (`inference/DESIGN.md`) |
 
 - **Single static binary** distribution for the daemon; plugins ship per-runtime.
 - RAM footprint target: a few hundred MB worst case with large L2; tens of MB idle.
@@ -587,6 +601,7 @@ Honest reading (consistent with the v1.0 "hard limits" honesty): for models that
 - Extreme simultaneous peer churn can temporarily reduce availability of rarer objects (mitigated by erasure margins and repair, never eliminated).
 - Pure zero-local-storage mode trades convenience for higher latency and bandwidth use.
 - Per-token network-fed decode of cache-exceeding MoE models is mathematically bounded ([Section 15.2](#15-performance-and-operational-characteristics)).
+- Fully resident dense-model decode is hardware-bound; the feed never touches the hot loop. For resident workloads, tok/s speedup comes from the inference layer's speculative-decoding pairs (E2), not from the feed; acquisition (materialization, swaps) and oversubscribed-model stalls (E1/E3) are where the feed itself accelerates — quantified by tier in [Section 15.6](#15-performance-and-operational-characteristics).
 
 ### 15.5 Target metrics (success criteria, engineering layer)
 
@@ -600,6 +615,19 @@ Honest reading (consistent with the v1.0 "hard limits" honesty): for models that
 | Fragment availability margin | ≥ k+20% placements live per object (rolling) |
 | Time-to-repair after churn storm | ≤ 24 h for Tier A/B |
 | Client idle overhead | ≤ tens of MB RAM, ≤ 1% CPU |
+| Speculative-pair tok/s uplift (where pairs exist) | 2× median target over plain decode (literature: 2–3× typical, up to 6.5× reported) |
+
+### 15.6 Speedup analysis by user tier (v2.1)
+
+The v2.1 final question: *can the design feed inference in a way that speeds up all user types, low and high end — beyond the catalog?* The honest answer has two halves: **what the feed itself accelerates** (acquisition/materialization, oversubscribed-model stalls, swaps) and **what the inference layer's engines accelerate** (resident-model tok/s via speculative pairs, resident-config optimality, prefetch priors) — with the swarm's measurement-network aggregates ([Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference)) supplying what no local-only setup can have. Full mechanism detail, tier playbooks, and the measurement plan live in the companion inference-layer design; the summary matrix:
+
+| Tier | What speeds up | Engine | Effect (label) |
+|---|---|---|---|
+| Low-end (4–16 GB RAM, iGPU / ≤8 GB VRAM) | Run 30–70B-class models **at all**; MoE oversubscribed stall reduction; zero-latency multi-model workflows | E1 quant ladder + E3 expert streaming; E3 priors; W3 pinned set | new capability [T]; 1.2–3× fewer stalls vs naive offload [E] |
+| Mid-tier (8–16 GB VRAM, 500 Mbps–1 Gbps) | Resident-optimal quant guaranteed; **tok/s on resident models**; acquisition; fine-tune iteration | E1; **E2 speculative pairs**; W1; W2 | E2: 2–3× typical, up to 6.5× reported [L]; W1: 5–10× vs single source [E] |
+| High-end (multi-GPU, 1–10 Gbps) | Speculative speedups on already-fast models; giant-MoE oversubscribed decode; swap idle-window; pipelined multi-GPU load | E2; E3 + E2 routing lookahead; companion §7.2; W1 | 2–3× [L]; minutes → seconds swap [E] |
+
+Labels: [L] literature-range (EAGLE-class 2–3× typical, up to 6.5× reported; Medusa-class ~2–2.8× — deployment-reported, not our field data), [E] engineering estimate (Phase 2 measures), [T] design target. What does **not** speed up: fully resident dense models without an available speculative pair decode at hardware rate; network-fed per-token decode stays bounded ([Section 15.2](#15-performance-and-operational-characteristics)); KV cache is untouched (out of scope).
 
 ---
 
@@ -661,6 +689,9 @@ The final review question: *"Have we captured everything? Have we taken all into
 | Performance expectations and hard limits | [Section 15](#15-performance-and-operational-characteristics) | Design-complete; arithmetic added in v2.0 |
 | Security/legal | [Section 16](#16-security-integrity-and-legal-notes) | Design-complete; threat model expanded |
 | Related-work landscape ("nothing equivalent exists") | [Appendix A](#appendix-a-related-work-landscape-and-verification-status) | Preserved + web-verified annotations |
+| **Speedup on all user types (v2.1 final question)** | [Section 15.6](#15-performance-and-operational-characteristics); [Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference); companion inference design §3–§4 | **Closed in v2.1: three engines + wall-clock engines, mechanism-labeled** |
+| Inference-layer component, API, repo layout | [Section 12.1](#12-client-design); [Section 5.2](#5-live-streaming-and-direct-inference-layer); companion `inference/DESIGN.md` | Closed in v2.1 (companion design) |
+| Swarm telemetry + privacy contract (expert popularity, acceptance rates, perf profiles) | [Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference); [Section 16.1](#16-security-integrity-and-legal-notes); companion §10 | Closed in v2.1 |
 
 ### 17.2 Gaps found by the final review (not in v1.0) and closed in this document
 
@@ -675,6 +706,8 @@ The final review question: *"Have we captured everything? Have we taken all into
 | Takedown/right-to-remove honesty | [Section 16.2](#16-security-integrity-and-legal-notes) |
 | Quantitative targets and feasibility arithmetic | [Section 15](#15-performance-and-operational-characteristics) |
 | Roadmap with exit criteria | [Section 18](#18-implementation-roadmap) |
+| Speedup levers per user tier + measurement-network externality | [Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference), [Section 15.6](#15-performance-and-operational-characteristics) (v2.1) |
+| Inference layer as a separate repo component (`inference/`) | [Section 12.1](#12-client-design) + companion inference-layer design (v2.1) |
 
 ### 17.3 What remains (engineering, not conceptual — as concluded in the review)
 
@@ -714,6 +747,7 @@ WeightSwarm (formerly Open Model Swarm / OMS) combines:
 - **Absorption, not interoperation, with the neighboring systems** ([Sections 7](#7-absorption-layer-i-local-ssd-and-nvme-weight-streaming)–[9](#9-interop-doctrine-replaces-feeds-absorbs)): the tiered-paging mechanics of local NVMe streaming runtimes and the load-time engineering of datacenter P2P loaders are built into the WeightSwarm client natively, while the systems themselves are replaced by the tier they used to serve.
 - **Rust implementation**, with Rattle tracked as an experimental path for formally verifying the trust-critical hot paths ([Section 13](#13-implementation-language-decision-rust-vs-rattle)).
 - **A verified-clear name**: WeightSwarm — the original name collided with the existing ModelSwarm project ([Section 14](#14-naming-review-and-final-decision)).
+- **An inference layer that converts swarm assets into speed on every tier** (companion design, `inference/DESIGN.md`): the quant-ladder resident-config optimizer (E1), speculative-decoding auto-pairs (E2 — the one engine that speeds up fully resident models, 2–3× typical literature range), and MoE expert prefetch on swarm popularity priors (E3), fed by the swarm's role as a measurement network ([Section 6.9](#6-ultra-fast-feeding-for-high-performance-local-inference); per-tier analysis in [Section 15.6](#15-performance-and-operational-characteristics)).
 
 **The result**: a collective, live network in which no individual peer is required to store any full model of their choice; inference connects directly to the swarm; models are swapped on demand; the storage burden is distributed; participation is required for access; and every worthwhile open model is available to every contributor without anyone ever holding a complete copy.
 
@@ -824,6 +858,14 @@ Web-verified sources used in this final review (accessed December 2026):
 - ModelHive — https://modelhive.ai
 - OpenFlock — openflock.net and unrelated app/store listings
 - WeightSwarm — no software product found in December 2026 searches (only unrelated academic "weight swarm" optimization-literature noise)
+
+**Speculative decoding and MoE routing (v2.1 speedup grounding):**
+- AWS ML blog (Mar 2026) — "P-EAGLE: Faster LLM Inference with Parallel Speculative Decoding in vLLM" — states "EAGLE achieves 2–3× speedups over standard autoregressive decoding" — https://aws.amazon.com/blogs/machine-learning/p-eagle-faster-llm-inference-with-parallel-speculative-decoding-in-vllm
+- EAGLE-3 paper (arXiv 2503.01840) — "EAGLE-3 achieves a speedup ratio up to 6.5x" — https://arxiv.org/html/2503.01840v1
+- Red Hat Developers (Jul 2025) — "Fly Eagle(3) fly: Faster inference with vLLM & speculative decoding" — up to 2.5× — https://developers.redhat.com/articles/2025/07/01/fly-eagle3-fly-faster-inference-vllm-speculative-decoding
+- AWS ML blog — "Achieve ~2x speed-up in LLM inference with Medusa-1 on Amazon SageMaker AI" (Medusa-2 reported 2.8×) — https://aws.amazon.com/blogs/machine-learning/achieve-2x-speed-up-in-llm-inference-with-medusa-1-on-amazon-sagemaker-ai
+- FasterDecoding/Medusa (GitHub) — "approximately a 2x speed increase" — https://github.com/FasterDecoding/Medusa
+- MoE routing imbalance (hot experts): "Load Balancing An Imbalanced Mixture-of-Experts" (OpenReview) and "From Score Distributions to Balance: Plug-and-Play Mixture-of-Experts Routing" (arXiv 2510.03293) — https://openreview.net/pdf/df3572b2350d8ecc1bd0af62d2120617234b8408.pdf — https://arxiv.org/html/2510.03293v1
 
 **Ecosystem trend:**
 - toknow.ai — "BitTorrent for AI: Model Weights Are Now Moving as Torrents" — https://toknow.ai/posts/bittorrent-for-ai-p2p-model-weights
