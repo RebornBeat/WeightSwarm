@@ -4,11 +4,13 @@
 
 | | |
 |---|---|
-| **Version** | 1.0 — Finalized Design |
+| **Version** | 1.1 — Finalized Design |
 | **Date** | December 2026 |
 | **In-repo location** | This document lives at `inference/DESIGN.md` in the WeightSwarm repository |
-| **Companion document** | *WeightSwarm — Full Technical Documentation v2.1* (the "main doc"): network, storage, compression, reciprocity. This document covers the `inference/` component only |
+| **Companion document** | *WeightSwarm — Full Technical Documentation v2.2* (the "main doc"): network, storage, compression, reciprocity. This document covers the `inference/` component only |
 | **Status** | Private conceptual design; specifies the component that turns the main doc's weight-provider into an acceleration layer |
+
+**Version history:** **1.0** (December 2026) — initial finalized design: engines E1–E3 and W1–W3, tier analysis, integration modes, C ABI, telemetry/privacy, playbooks, measurement plan. **1.1** (December 2026) — final full-possibility review: **local-model import mode** for inference-only users (§6.3 Mode C); **prefill-chasing prefetch and generate-ahead decode** mechanics in E3, research-grounded (§3.3); **derived-quantization variants** in E1 (E1b, §3.1); LoRA/adapter hot-swap clarification in W2 (§3.5); sharpened LAN shared-L3 cache (§3.6); import tier row (§4); honest limits 7–8 and OQ-7/OQ-8 (§12, §14); the exhaustive **acceleration-lever matrix** (Appendix A) and **research grounding** for E3 (Appendix B).
 
 ---
 
@@ -28,6 +30,8 @@
 - [12. Honest Limits](#12-honest-limits)
 - [13. Roadmap Tie-In](#13-roadmap-tie-in)
 - [14. Open Questions](#14-open-questions)
+- [Appendix A. The Complete Acceleration Lever Matrix](#appendix-a-the-complete-acceleration-lever-matrix)
+- [Appendix B. Research Grounding](#appendix-b-research-grounding)
 
 ---
 
@@ -50,6 +54,8 @@ The honest answer, established in the main doc and refined here:
 
 Plus three wall-clock engines that compound at the human level: **W1** parallel multi-peer materialization, **W2** family-delta swaps, **W3** predictive orchestration (negative load time).
 
+And the whole stack applies **even to users who never adopt swarm distribution**: locally-held models import into the same content-addressed machinery (§6.3 Mode C), gaining the advisor, the solver, and — each opt-in — the swarm complements, while the importer's existing library earns seeding credit.
+
 ### 1.2 The one-sentence thesis
 
 > The swarm is not only a storage layer; it is a **measurement network**. The inference layer uses the catalog (E1, E2, W1–W3) and the population telemetry (E3) to make every user's inference faster than the same hardware running alone — low-end users gain workloads they could not run at all, mid-tier users gain resident-optimal configs and speculative pairs, and high-end users gain full-rate load, instant swaps, and speculative speedups on models that were already fast.
@@ -65,6 +71,7 @@ Unchanged scope discipline from the main doc:
 - **Not a new inference engine (v1).** Phase 1–2 integrates into existing runtimes (llama.cpp first, then vLLM/transformers/exllama). A swarm-native runtime fork is a Phase 4 option, not a prerequisite.
 - **No mid-session fidelity swapping as a promised feature.** Upgrading a model's quantization mid-generation risks output incoherence at the boundary; the v1 fidelity-upgrade path is a session restart (open question OQ-2 tracks continuous variants).
 - **No speedup claims without labels.** Every figure in this document is marked *literature-range*, *estimate*, or *target* until Phase 2 measures it.
+- **Local-model import never uploads user files.** Import decomposes a locally-held model inside the client's own cache graph (§6.3); nothing leaves the machine unless the user opts into seeding chunks that already exist in the swarm.
 
 ---
 
@@ -80,6 +87,7 @@ The optimizer computes, **without downloading anything** (manifests are tiny —
 - for each available variant (Q2…Q8 GGUF-class packs, per-tensor mixed-precision layouts, FP8/BF16 where exposed): does it fit resident?
 - pick max fidelity that fits; if nothing fits (dense) → recommend the largest model class that fits, or MoE expert-streaming mode (§8);
 - mixed precision: per-tensor quant mixes (attention/embeddings higher, MLP lower) sized to the budget boundary.
+- **derived variants (v1.1, E1b)**: where the family's canonical object is high-precision (FP16/BF16/Q8), the client can *derive* the target pack locally — quantization is cheap compute (dtype conversion plus per-block scale search), so one canonical artifact yields any point on the ladder at minutes of CPU/GPU time instead of a per-variant download. The solver weighs *fetch-published-pack* vs *derive-from-cached-canonical* vs *already-resident* per session; derivation wins when the exact bit-width needed is not published or when the canonical pack is already pinned (e.g., after a fidelity-escalation session). Derived packs stay cache-local by default (not re-published), preserving the catalog's storage economy.
 
 **Why the swarm is required for this:** a local-only user has the variants their disk happens to hold — usually one. The swarm holds the full ladder as first-class objects (main doc §3, layer 4), and switching variant is a manifest pointer change (main doc §5.3), not a re-download. The optimizer can also *escalate fidelity* per session when the cache already holds the bigger pack.
 
@@ -104,6 +112,10 @@ MoE routing is measurably imbalanced (hot-expert concentration is established li
 
 1. **The Zipf head is shared across users.** For a given (model, task-class), most tokens route through a small hot set of experts. The swarm aggregates anonymized expert-popularity histograms (§10) — every new user gets the prior **on day one, before their first token**, instead of learning it over a cold session.
 2. **Local routing stats take over mid-session.** The prior warms L2/L3 with the head; the live router's actual choices refine the prefetch set as the session runs.
+3. **Prediction chases the cursor — the prefill asymmetry (v1.1).** Router decisions depend on hidden states, so future routing cannot be known before preceding tokens compute; it does not need to be. Three mechanics make chasing the cursor sufficient:
+   - **Prefill is compute-heavy per token** (batched matmuls across the whole prompt), so per-token wall time is milliseconds-to-tens-of-milliseconds and the streaming tier has *more slack to keep up during prefill than during decode*. As each layer's routing is decided token-by-token, the advisor stages that layer's next-likely experts while prefill still crunches earlier positions — the prefetch pipeline chases the prefill cursor instead of racing it. ProMoE reports exactly this effect: hidden-state-driven prefetch averages **2.20× prefill / 2.07× decode** (up to 3.21× / 5.02×) over existing offloading solutions, and attributes the larger prefill gains to longer per-token computation giving the prefetcher more time (Appendix B).
+   - **Cross-layer lookahead**: layer L's hidden states predict layer L+1's expert choices (Pre-gated MoE; Fate; AdapMoE adds adaptive cache allocation) — a runtime-side signal that combines with the swarm prior, each covering the other's blind spot.
+   - **Decode hides latency by batching**: decode is fast per token, so on oversubscribed MoE the advisor requests *generate-ahead* (draft/verify batches of N tokens, or serving the next request while misses resolve) where the runtime allows — per-token misses become amortized ones. Not a repeal of the main doc §15.2 bound; a latency-hiding schedule on top of it.
 
 Effect: for oversubscribed MoE (weights bigger than VRAM+RAM — the low-end jackpot and the high-end giant-MoE case), stall rate drops vs naive offload. *Estimate: 1.2–3× fewer stalls vs blind mmap offload (design estimate; Phase 2 benchmark).* Never presented as a network-fed decode replacement — the bound math of main doc §15.2 stands; this engine *reduces how often that bound is hit*.
 
@@ -113,11 +125,11 @@ Multi-peer aggregate bandwidth routinely beats a single throttled HTTPS origin (
 
 ### 3.5 W2 — Family-delta swaps (wall-clock)
 
-Sibling fine-tunes differ by deltas (main doc §3, layer 1). Swapping fine-tune→fine-tune within a family fetches only differing chunks — seconds, vs re-acquiring tens of GB.
+Sibling fine-tunes differ by deltas (main doc §3, layer 1). Swapping fine-tune→fine-tune within a family fetches only differing chunks — seconds, vs re-acquiring tens of GB. **LoRA/adapter swaps are the fast path**: adapters are additive by construction and tiny (MB-scale), so mid-session attach/detach is semantically clean — a workflow can hold one base resident and hot-swap task adapters per request. This is deliberately unlike mid-session *fidelity* swaps (OQ-2): adapters change the model's task, not its numerical identity, so boundary incoherence is not the risk it is for quant swaps.
 
 ### 3.6 W3 — Predictive orchestration / negative load time (wall-clock)
 
-The orchestrator (§7) learns the user's workflow rhythm (locally; never exported) and pre-materializes the *next* model before the user asks. Multi-model sessions (router → coder → verifier; target + draft) become a pinned resident *set* with priority lanes. LAN peers share cache via the LAN fast path (main doc §8.3). Net effect: load time paid while you are still typing — "negative load time" is the honest upper bound of this engine.
+The orchestrator (§7) learns the user's workflow rhythm (locally; never exported) and pre-materializes the *next* model before the user asks. Multi-model sessions (router → coder → verifier; target + draft) become a pinned resident *set* with priority lanes. LAN peers share cache via the LAN fast path (main doc §8.3): two machines in one household present a **shared L3** — a miss on machine A is served from B's disk at LAN wire speed before it ever touches the WAN swarm, effectively enlarging both caches by the other's hot sets. Net effect: load time paid while you are still typing — "negative load time" is the honest upper bound of this engine.
 
 ---
 
@@ -141,6 +153,7 @@ The direct answer to the design review's question, mechanism by mechanism. Statu
 | | | Swap idle-window (GPU idle during model change) | §7 swap pipeline | minutes → seconds | [E] |
 | | | Multi-GPU pipelined load | W1 + §9.2 | both cards fed concurrently, ordered by placement | [E] |
 | | | Catalog breadth on bounded disk | all | every worthwhile model, no 40–200 GB files | [T] |
+| **Import-only** (locally-held model, §6.3) | any of the above, model already on disk | Supervised local streaming (advisor prefetch vs blind readahead); derived variants; optional complements — pairs, priors, sibling deltas | E1b + E3 live stats; optional E2, E3 priors, W2 | advisor beats blind offload [E]; complements as rows above | [E] |
 
 **What does NOT speed up (same honesty as the main doc):** a fully resident dense model without any available speculative pair decodes at hardware rate — no network, cache, or prefetch changes that. Cold first-materialization on slow links is bounded by link math (main doc §15.2). KV cache pressure is untouched (out of scope). Estimates above are unlabeled nowhere: every row carries its label.
 
@@ -238,7 +251,19 @@ void         ws_route_stats(ws_session, const ws_layer*, const ws_expert_id[],
 - `ws_tensor_acquire` never blocks the compute thread: the advisor guarantees arrival ahead of the cursor; on a miss it returns a wait handle (correctness never compromised — the runtime falls back to its own wait/poll).
 - `ws_route_stats` is the E3 live-feedback channel: runtimes that expose router decisions (llama.cpp MoE backends can) feed the advisor; those that cannot rely on priors + prompt shape.
 
-### 6.3 Runtime notes
+### 6.3 Mode C — local-model import (inference-only users, v1.1)
+
+The final review's last gap: *users who already hold models locally and do not use WeightSwarm for distribution — can the inference layer break their local models down and speed them up too?* Yes — by importing them into the same machinery:
+
+1. **Ingest without uploading**: the import path runs the ingestion pipeline's local half — tensor decomposition → content-defined chunking → hash registration (main doc §3.1) — producing a private manifest inside the client's cache graph. Nothing is uploaded; the file's bytes never leave the machine by default.
+2. **Break-down yields the machinery**: once the model is a content-addressed graph, the advisor prefetches its expert groups by hash, the E1 solver reasons about its tensors, the swap pipeline pointer-swaps it like any swarm object, and E1b derived variants can be generated from it. The user's runtime gains *supervised streaming off its own disk* — advisor-driven, priority-laned, zero-copy — instead of the runtime's blind mmap readahead.
+3. **Swarm complements, each opt-in**: (a) **E2 pairs** — draft heads for the imported model are small catalog downloads; (b) **E3 priors** — expert-popularity aggregates apply to any model they cover; (c) **W2 deltas** — sibling fine-tunes of the imported model arrive as deltas; (d) **fidelity escalation** — a higher-precision pack can be fetched later.
+4. **Imported chunks earn seeding credit**: content addressing is exact, so an imported popular pack's chunks dedupe against the swarm's fragments — the importer already holds live fragments of a catalog object and can seed them, earning contribution standing from day one. *An existing local library becomes the initial contribution* — import is also the onboarding ramp.
+5. **Pure-local mode stays supported**: with networking off, the client remains a cache manager and advisor over the local graph — E1b derivation, E3 live routing stats, the swap pipeline, and W3 orchestration all work; what is lost is exactly the network externalities (ladder breadth, pairs, priors, aggregate bandwidth). The design degrades to a very good local cache manager, not to nothing.
+
+Honest limits: import dedup is artifact-exact (a locally re-quantized copy shares little with a published pack — §12.7); derived-variant generation costs minutes of compute; and the imported file remains the user's storage burden — import accelerates *use*, it does not reclaim disk (that is the catalog's job).
+
+### 6.4 Runtime notes
 
 - **llama.cpp / GGUF runtimes**: deepest fit — mmap backend replaced by provider calls (`llama-mmap.cpp` pattern is already the seam; main doc §7.2), per-tensor quant mixes already supported, MoE offload hooks exist (verified landscape, main doc Appendix A).
 - **vLLM**: weight-loader plugin + speculative config wired through `ws_attach_speculator` (vLLM already speaks EAGLE-class speculation natively — the provider just delivers the pair weights).
@@ -288,6 +313,7 @@ What the layer does automatically on a 4–16 GB RAM machine:
 3. **Dense-too-big fallback**: materialize-once into L3 (one-time link-bound cost, main doc §15.2), then run like local NVMe streaming — with the advisor's prefetch replacing blind OS readahead.
 4. **Small-model multi-tool workflows** (router + coder + draft): pinned resident set, instant pointer swaps (W3).
 5. **Fidelity escalation** per session when cache holds a better pack (session-restart upgrade, not mid-stream).
+6. **Locally-held models** import into the same flow (§6.3): a 40 GB pack already on disk becomes the L3 tier on day one, advisor-prefetched instead of blind-readahead, with E3 priors and E2 pairs arriving as small swarm complements.
 
 ---
 
@@ -318,7 +344,7 @@ No content, no prompts, no completions, no identities, no per-user vectors. Coho
 
 ### 10.2 Consumption
 
-The config optimizer and prefetch advisor query aggregates as *priors*, never as decisions: local measurement always overrides swarm prior once available. A swarm prior is a cold-start gift, not a controller.
+The config optimizer and prefetch advisor query aggregates as *priors*, never as decisions: local measurement always overrides swarm prior once available. A swarm prior is a cold-start gift, not a controller. The concrete shape of the gift (illustrative): *"on your GPU class, variant Q4_K_M + EAGLE head X measured 34 tok/s median across the cohort"* — the config-profile aggregate in action: population-scale benchmark telemetry no isolated local user can produce.
 
 ---
 
@@ -351,6 +377,8 @@ The config optimizer and prefetch advisor query aggregates as *priors*, never as
 4. **KV cache pressure is untouched** — out of scope by design (weights only).
 5. **Speculative pairs add draft-side compute** — on very slow hardware without a pair's speedup headroom, the optimizer will decline the pair (acceptance-vs-draft-cost model in the E1 solver).
 6. **Telemetry quality bootstraps slowly**: aggregates are cold at launch; the waitlist cohort (main doc §11) seeds them, and they improve network-wide thereafter — the externality compounds with cohort size.
+7. **Import-mode overlap is artifact-exact (v1.1)**: an imported file dedupes against the swarm only for the identical published artifact (same quantization provenance); a locally re-quantized copy shares little. Seeding credit from import is real but bounded — an onboarding ramp, not a universal rebate.
+8. **Derived quantization costs compute (v1.1)**: deriving a pack locally is minutes of CPU/GPU per materialization and derived packs are cache-locals, not catalog objects; the published ladder stays the fast path where a fitting variant exists.
 
 ---
 
@@ -376,7 +404,57 @@ Maps onto the main doc's phases (§18):
 4. **OQ-4** — Telemetry grain vs k: smallest safe cohort size for acceptance-rate aggregates.
 5. **OQ-5** — KV-cache-shaped prefetch admission (acknowledged out of scope, but the runtime's KV growth informs L2/L3 pressure model).
 6. **OQ-6** — Pair training pipeline as a swarm citizen: community draft-head deltas published through the standard ingestion path (§3.2 objects become a first-class growth surface).
+7. **OQ-7** (v1.1) — Import economics: what fraction of typical local libraries dedupes against the catalog (per-quant provenance mix), and does import-seeding materially change waitlist sizing? (Phase 1 measurement.)
+8. **OQ-8** (v1.1) — Derived-pack sharing: when two LAN peers derive the same pack from the same canonical object, is the derived pack LAN-shareable as a cache object (it is content-addressable), and does that need a local-signature scheme to keep the catalog clean?
 
 ---
 
-*WeightSwarm Inference Layer v1.0 — December 2026. Companion to the WeightSwarm Full Technical Documentation v2.1 (network, storage, compression, reciprocity, performance bounds). Speedup figures are labeled: [L] literature-range (sources in Appendix D of the main doc, v2.1), [E] engineering estimate, [T] design target — no unlabeled claims.*
+## Appendix A. The Complete Acceleration Lever Matrix
+
+The exhaustive answer to *"is everything captured?"* — every acceleration lever this architecture admits, its dependencies, and what exists outside WeightSwarm. A lever counts as captured only if it has an owner (engine, mode, or section) and a label. Column legend: **Loc** = works with a locally-held model and no swarm; **Cat** = needs the swarm catalog; **Tel** = needs swarm telemetry; **Bw** = needs swarm bandwidth; **Scope** = R (resident models), O (oversubscribed models), W (wall-clock/workflow), TTFT (time-to-first-token).
+
+| # | Lever | Owner | Loc | Cat | Tel | Bw | Scope | Effect (label) | Unique to WeightSwarm |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Speculative-decoding auto-pairs | E2 (§3.2) | partial | yes | yes | yes | R | 2–3× typical, up to 6.5× [L] | pair catalog + population acceptance rates |
+| 2 | Quant-ladder resident-config optimizer | E1 (§3.1) | partial | yes | yes | yes | R+O | stall-free resident config [T] | ladder as pointer swaps + measured profiles |
+| 3 | Derived quantization from canonical packs | E1b (§3.1) | yes | yes | — | once | R+O | any bit-width, no per-variant storage [E] | canonical-once, derive-anywhere economy |
+| 4 | Expert-popularity warm-start priors | E3 (§3.3) | — | — | yes | — | O | day-one Zipf head warm [E] | the aggregate itself |
+| 5 | Live cross-layer routing prediction | E3 (§3.3) | yes | — | — | — | O | ProMoE-class gains vs passive offload [L] | not unique — absorbed research mechanism |
+| 6 | Prefill-chasing prefetch (prefill asymmetry) | E3 (§3.3) | yes | — | yes | yes | O/TTFT | prefill avg 2.20× vs offloading [L] | WAN tier + priors chasing the cursor |
+| 7 | Draft-token routing lookahead | E2+E3 (§3.2) | partial | yes | yes | yes | O | shared lookahead pipeline [E] | the synergy wiring |
+| 8 | Generate-ahead / batched decode (miss hiding) | E3 + runtime (§3.3) | yes | — | — | — | O | amortized misses [E] | schedule only — not unique |
+| 9 | MoE expert streaming (shared resident + staged pool) | Mode B (§6.2) | yes | yes | yes | yes | O | new capability class [T] | swarm as the tier below NVMe |
+| 10 | Dense materialize-once + advisor streaming | Mode B (§6.2) | yes | yes | — | yes | O+W | local-NVMe-class after first pass [E] | catalog without the 200 GB file |
+| 11 | Parallel multi-peer materialization | W1 (§3.4) | — | yes | — | yes | W | 5–10× vs single origin [E] | aggregate bandwidth |
+| 12 | Family-delta swaps (fine-tunes) | W2 (§3.5) | — | yes | — | yes | W | seconds vs tens of GB [E] | the dedup graph |
+| 13 | LoRA/adapter hot-swap | W2 (§3.5) | yes | yes | yes | yes | W | per-request task switches [T] | adapter catalog + task-class telemetry |
+| 14 | Predictive orchestration (wake-on-workflow) | W3 (§3.6) | yes | yes | — | yes | W | negative load time [T] | standard mechanism, applied here |
+| 15 | LAN shared-L3 cache | W3 (§3.6, main doc §8.3) | yes | — | — | LAN | W/O | bigger effective cache [E] | LAN fast path + exact content addressing |
+| 16 | Pinned multi-model resident sets | §7 / W3 | yes | yes | yes | yes | W | zero switch latency [T] | set-level E1 solver |
+| 17 | Never-idle swap pipeline | §7.2 | yes | yes | — | yes | W | minutes → seconds idle window [E] | pointer swap + prefetch choreography |
+| 18 | Local-model import (break-down + seeding credit) | Mode C (§6.3) | yes | opt-in | opt-in | opt-in | R+O+W | supervised local streaming [E] | import-as-onboarding ramp |
+| 19 | Config performance profiles (population telemetry) | §10 | — | — | yes | — | R+O | measured advice [T] | the measurement network |
+| 20 | Benchmark compounding with cohort size | §10 / §11 | — | — | yes | — | all | aggregates improve with cohort [T] | network externality |
+
+**Deliberately not levers** (scope and honesty, from §2 and §12): KV-cache reuse across prefixes and quantized KV (runtime's domain — non-goal); mid-session *fidelity* swapping (output-coherence risk; OQ-2 — session restart is the v1 path and LoRA is the safe hot-swap); remote token generation / layer-split inference (scope, main doc §1.3); network-fed steady-state decode above the main doc §15.2 bound (mathematically bounded — E3 only reduces how often it bites).
+
+Reading rule: every lever enumerated in the final review maps to exactly one row here or to the not-lever list; a lever absent from this matrix is absent from the design.
+
+---
+
+## Appendix B. Research Grounding
+
+Verified and cited in the v1.1 review (the MoE offloading/prefetch canon behind E3 — previously implicit):
+
+- **ProMoE** — *ProMoE: Fast MoE-based LLM Serving using Proactive Caching* (arXiv 2410.22134; Song et al., 2024). Predicts expert usage from intermediate hidden states and prefetches proactively; reports average 2.20× (up to 3.21×) prefill and 2.07× (up to 5.02×) decode speedups over existing offloading solutions, attributing larger prefill gains to longer per-token computation — the prefill asymmetry §3.3 relies on. — https://arxiv.org/abs/2410.22134
+- **Pre-gated MoE** — *Pre-gated MoE: An Algorithm-System Co-Design for Fast and Scalable Mixture-of-Expert Inference* (arXiv 2308.12066; Hwang et al., 2023). Pre-computes layer L+1 routing from layer L activations to overlap expert loading with compute. — https://arxiv.org/abs/2308.12066
+- **AdapMoE** — *AdapMoE: Adaptive Sensitivity-based Expert Gating and Management for Efficient MoE Inference* (arXiv 2408.10284; Zhong et al., 2024; ACM MM 2024). Cross-layer expert prefetching plus adaptive cache allocation on edge devices. — https://arxiv.org/abs/2408.10284
+- **PowerInfer-2** — *PowerInfer-2: Fast Large Language Model Inference on a Smartphone* (arXiv 2406.06282; Xue et al., 2024). Serves a 47B-class model on a smartphone at a reported 11.68 tokens/s using neuron-level sparsity and SSD-based weight pipelines — the mobile extreme of the tiered-weights principle (main doc §7 absorption kin). — https://arxiv.org/abs/2406.06282
+- **Mixtral-offloading** — dvmazur/mixtral-offloading (GitHub) and Eliseev & Mazur, *Fast Inference of Mixture-of-Experts Language Models with Offloading* (arXiv 2312.17238). Per-expert LRU offload with HQQ mixed quantization — the passive-offloading baseline class E3 improves on. — https://github.com/dvmazur/mixtral-offloading — https://arxiv.org/abs/2312.17238
+- **2026 continuation** — APEX: *Adaptive Expert Prefetching for Memory-Efficient Edge MoE Inference* (arXiv 2608.11688); DoMoE: *Domain-Aware Semantic Expert Prediction for Efficient MoE Inference Under Expert Offloading* (IJCAI 2026); Fate: cross-layer gate prediction (arXiv 2502.12224); MoE-Beyond: learned expert-activation prediction (arXiv 2508.17137). An active research line converging on exactly the E3 mechanism stack.
+
+Speculative-decoding citations (E2) live in the main doc's Appendix D (EAGLE-3, P-EAGLE, Medusa). All speedup figures from these sources are paper/deployment-reported literature ranges **[L]**, not WeightSwarm field data.
+
+---
+
+*WeightSwarm Inference Layer v1.1 — December 2026. Companion to the WeightSwarm Full Technical Documentation v2.2 (network, storage, compression, reciprocity, performance bounds). Speedup figures are labeled: [L] literature-range (sources here in Appendix B and in Appendix D of the main doc, v2.2), [E] engineering estimate, [T] design target — no unlabeled claims.*
