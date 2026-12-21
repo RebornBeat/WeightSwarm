@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure"]
 
 [workspace.package]
 version = "0.1.0"
@@ -29,6 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ws-core = { path = "crates/ws-core" }
 ws-store = { path = "crates/ws-store" }
 ws-provider = { path = "crates/ws-provider" }
+ws-erasure = { path = "crates/ws-erasure" }
 
 [profile.release]
 lto = "thin"

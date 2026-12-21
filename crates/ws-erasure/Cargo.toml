@@ -1,0 +1,16 @@
+[package]
+name = "ws-erasure"
+description = "Reed-Solomon (GF(2^16)) erasure coding with Merkle-committed, self-verifying fragments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+reed-solomon-erasure = { version = "6", default-features = false }
+serde.workspace = true
+thiserror.workspace = true
+ws-core.workspace = true
+
+[dev-dependencies]
+ws-core = { workspace = true, features = ["testing"] }
