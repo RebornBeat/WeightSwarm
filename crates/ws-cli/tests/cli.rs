@@ -353,3 +353,66 @@ fn mixed_precision_budget_is_respected_and_beats_uniform_q4_on_error() {
     // an impossible budget fails cleanly
     assert!(e.fail(&["quantize", "src", "--budget", "100", "--out", mixed_path.to_str().unwrap()]).starts_with("error:"));
 }
+
+// ───────────────────────────── expert packs ─────────────────────────────
+
+#[test]
+fn expert_packs_are_built_from_hf_and_gguf_layouts_and_verify() {
+    let e = env();
+    // HF layout: one tensor per expert per role
+    let dir = e.work.path().join("moe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tensors = Vec::new();
+    let mut data = std::collections::BTreeMap::new();
+    for l in 0..2 {
+        for x in 0..3 {
+            for (role, rows) in [("gate_proj", 8u64), ("up_proj", 8), ("down_proj", 4)] {
+                let name: &'static str = Box::leak(format!("model.layers.{l}.mlp.experts.{x}.{role}.weight").into_boxed_str());
+                let bytes = random_bytes((rows * 16 * 2) as usize, (l * 100 + x * 10) as u64 + rows);
+                data.insert(name, bytes.clone());
+                tensors.push(StTensor { name, dtype: "F16", shape: vec![rows, 16], data: bytes });
+            }
+        }
+    }
+    tensors.push(StTensor { name: "model.layers.0.self_attn.q_proj.weight", dtype: "F16", shape: vec![4, 4], data: random_bytes(32, 1) });
+    std::fs::write(dir.join("model.safetensors"), safetensors(&tensors, &[])).unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "moe", "--revision", "hf"]);
+    let pack = e.work.path().join("hf.expertpack");
+    let out = e.ok(&["expertpack", "build", "moe@hf", "--out", pack.to_str().unwrap()]);
+    assert!(out.contains("experts     6"), "{out}");
+    assert!(e.ok(&["expertpack", "verify", pack.to_str().unwrap()]).contains("verified    6"));
+    let r = ws_moe::pack::PackReader::open_buffered(&pack).unwrap();
+    let mut buf = r.buffer();
+    let payload = r.read(ws_moe::ExpertKey::new(1, 2), &mut buf).unwrap().to_vec();
+    let parts = r.parts(ws_moe::ExpertKey::new(1, 2), &payload).unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].1, &data["model.layers.1.mlp.experts.2.gate_proj.weight"][..], "bytes survive verbatim, gate first");
+    assert_eq!(parts[2].0.role, ws_moe::naming::Role::Down);
+    assert!(e.ok(&["expertpack", "bench", pack.to_str().unwrap(), "--rounds", "2"]).contains("buffered"));
+
+    // GGUF layout: experts stacked as the outermost axis
+    let gdir = e.work.path().join("gmoe");
+    std::fs::create_dir_all(&gdir).unwrap();
+    let experts = 4u64;
+    let (inner, rows) = (32u64, 3u64);
+    let stacked = random_bytes((inner * rows * experts * 4) as usize, 9);
+    let gt = |name, d: Vec<u8>| GgufTensor { name, ggml_type: 0, dims: vec![inner, rows, experts], data: d };
+    std::fs::write(
+        gdir.join("m.gguf"),
+        gguf(&[gt("blk.0.ffn_gate_exps.weight", stacked.clone()), gt("blk.0.ffn_up_exps.weight", random_bytes(stacked.len(), 10)), gt("blk.0.ffn_down_exps.weight", random_bytes(stacked.len(), 11))], &[("general.architecture", "qwen2moe")], &[], 32),
+    )
+    .unwrap();
+    e.ok(&["import", gdir.to_str().unwrap(), "--name", "gmoe", "--revision", "g"]);
+    let gpack = e.work.path().join("g.expertpack");
+    assert!(e.ok(&["expertpack", "build", "gmoe@g", "--out", gpack.to_str().unwrap()]).contains("experts     4"));
+    let r = ws_moe::pack::PackReader::open_buffered(&gpack).unwrap();
+    let mut buf = r.buffer();
+    let payload = r.read(ws_moe::ExpertKey::new(0, 2), &mut buf).unwrap().to_vec();
+    let slice = (inner * rows * 4) as usize;
+    assert_eq!(&r.parts(ws_moe::ExpertKey::new(0, 2), &payload).unwrap()[0].1[..], &stacked[2 * slice..3 * slice], "expert 2 is the third slice of the stack");
+
+    // a model with no experts is rejected clearly
+    let plain = f16_model(&e);
+    e.ok(&["import", plain.to_str().unwrap(), "--name", "dense", "--revision", "d"]);
+    assert!(e.fail(&["expertpack", "build", "dense@d", "--out", gpack.to_str().unwrap()]).contains("no expert tensors"));
+}

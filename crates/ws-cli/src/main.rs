@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod expertpack;
+
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use ws_core::builder::{ImportOptions, NullSink, import_path};
@@ -111,6 +113,11 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Build, verify and benchmark expert packs (aligned per-expert blocks).
+    Expertpack {
+        #[command(subcommand)]
+        cmd: PackCmd,
+    },
     /// Quantize a stored model into a GGUF artifact and register it as a
     /// variant of its source.
     Quantize {
@@ -183,6 +190,26 @@ enum Cmd {
         /// Sign the plan with this key file.
         #[arg(long)]
         sign: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCmd {
+    /// Build a pack from a stored MoE model.
+    Build {
+        reference: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        align: u64,
+    },
+    /// Check every block's digest.
+    Verify { pack: PathBuf },
+    /// Compare buffered and direct-I/O read throughput.
+    Bench {
+        pack: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
     },
 }
 
@@ -705,6 +732,27 @@ async fn run(cli: Cli) -> Result<()> {
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
         }
+
+        Cmd::Expertpack { cmd } => match cmd {
+            PackCmd::Build { reference, out, align } => {
+                let root = store.resolve(&reference)?;
+                let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+                let started = Instant::now();
+                let (n, bytes) = expertpack::build(&provider, &out, align).await?;
+                println!("experts     {n}");
+                println!("pack        {} ({} incl. {align}-byte alignment padding)", out.display(), human(bytes));
+                println!("time        {:.2}s", started.elapsed().as_secs_f64());
+            }
+            PackCmd::Verify { pack } => {
+                let n = expertpack::verify(&pack)?;
+                println!("verified    {n} expert blocks");
+            }
+            PackCmd::Bench { pack, rounds } => {
+                for r in expertpack::bench(&pack, rounds)? {
+                    println!("{:<9} {:>8.3}s  {:>9.0} MB/s", r.mode, r.seconds, r.mb_per_s);
+                }
+            }
+        },
 
         Cmd::Quantize { reference, format, budget, out, name, revision } => {
             let root = store.resolve(&reference)?;
