@@ -1,0 +1,22 @@
+[package]
+name = "ws-core"
+description = "WeightSwarm core: content addressing, chunking, manifests, model-format parsing, import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Exposes synthetic safetensors/GGUF writers used by tests in dependent crates.
+testing = []
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
