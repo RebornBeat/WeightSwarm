@@ -83,6 +83,15 @@ pub struct Arch {
     pub final_norm_plain: bool,
     /// Logits are multiplied by this before the soft cap.
     pub output_multiplier: Option<f32>,
+    /// `LayerNorm` (mean-centred, optional bias) instead of RMS norm for the layer and final norms (StableLM, OLMo).
+    pub layer_norm: bool,
+    /// Attention and the feed-forward both read the block input and are summed into the residual
+    /// together (GPT-NeoX, StableLM-3B, Cohere); one norm serves both.
+    pub parallel_residual: bool,
+    /// The norms have no learned parameters at all (OLMo): the files carry no norm tensors.
+    pub norm_weightless: bool,
+    /// Query/key/value activations are clamped to ±this after projection (OLMo `clip_qkv`).
+    pub clip_qkv: Option<f32>,
     /// Per-frequency divisors (`rope_freqs.weight` in GGUF files), applied to the global RoPE frequencies.
     pub rope_freq_factors: Option<Vec<f32>>,
 }
@@ -161,7 +170,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, layer_norm: false, parallel_residual: false, norm_weightless: false, clip_qkv: None, rope_freq_factors: None }
     }
 }
 
@@ -297,7 +306,6 @@ impl Config {
                 arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
             }
         } else if matches!(model_type, "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe") {
-            let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
             let layers_n = need("num_hidden_layers")?;
             let (experts, layout, expert_ff, norm_default) = match model_type {
                 "mixtral" => (num("num_local_experts").or(num("num_experts")), MoeLayout::Mixtral, need("intermediate_size")?, true),
@@ -345,12 +353,26 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3" | "olmo" | "stablelm") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
         } else if model_type == "granite" {
             set_granite_multipliers(&mut arch, &v);
+        } else if model_type == "olmo" {
+            arch.layer_norm = true;
+            arch.norm_weightless = true;
+            arch.clip_qkv = v.get("clip_qkv").and_then(|x| x.as_f64()).filter(|x| *x > 0.0).map(|x| x as f32);
+        } else if model_type == "stablelm" {
+            arch.parallel_residual = v.get("use_parallel_residual").and_then(|b| b.as_bool()) == Some(true);
+            if v.get("qk_layernorm").and_then(|b| b.as_bool()) == Some(true) {
+                return Err(Error::Config("StableLM with per-head query/key LayerNorm is not supported".into()));
+            }
+            arch.layer_norm = true;
+            if let Some(p) = v.get("partial_rotary_factor").and_then(|x| x.as_f64()) {
+                let hd = num("head_dim").unwrap_or(dim / heads.max(1));
+                arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
+            }
         }
         if matches!(model_type, "smollm3" | "qwen2" | "qwen3") && v.get("use_sliding_window").and_then(|b| b.as_bool()) == Some(true) {
             // per-layer attention kinds, as written by recent transformers versions
@@ -400,7 +422,7 @@ impl Config {
             kv_heads: num("num_key_value_heads").unwrap_or(heads),
             head_dim: num("head_dim").unwrap_or(dim / heads.max(1)),
             ffn: ffn_width,
-            norm_eps: v.get("rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
+            norm_eps: v.get("rms_norm_eps").or_else(|| v.get("layer_norm_eps")).and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
             rope_theta: v.get("rope_theta").or_else(|| v.pointer("/rope_parameters/rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10_000.0) as f32,
             max_seq: num("max_position_embeddings").unwrap_or(4096),
             rope_interleaved: false,
@@ -451,6 +473,15 @@ impl Config {
     }
 }
 
+/// Granite's four scalar multipliers (embedding, attention scale, residual, logits).
+fn set_granite_multipliers(arch: &mut Arch, v: &serde_json::Value) {
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+    arch.embed_scale = f("embedding_multiplier");
+    arch.attn_scale = f("attention_multiplier");
+    arch.residual_scale = f("residual_multiplier");
+    arch.output_multiplier = f("logits_scaling").filter(|x| *x > 0.0).map(|x| 1.0 / x);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +499,13 @@ mod tests {
         assert_eq!(s.arch.rope_layers, Some(vec![true, true, true, false]));
         assert_eq!(s.arch.sliding_window, Some(64));
         assert!(matches!(&s.arch.local_layers, LocalLayers::List(l) if l == &[false, true, false, true]));
+        let o = cfg(r#""model_type":"olmo","clip_qkv":8.0"#);
+        assert!(o.arch.layer_norm && o.arch.norm_weightless && !o.arch.parallel_residual);
+        assert_eq!(o.arch.clip_qkv, Some(8.0));
+        let st = cfg(r#""model_type":"stablelm","use_parallel_residual":true,"partial_rotary_factor":0.5,"layer_norm_eps":1e-5"#);
+        assert!(st.arch.layer_norm && st.arch.parallel_residual);
+        assert_eq!(st.arch.rotary_dim, Some(2));
+        assert!(Config::from_hf_json(r#"{"model_type":"stablelm","qk_layernorm":true,"vocab_size":10,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":8}"#).is_err());
         // sliding windows stay off unless the config switches them on
         assert_eq!(cfg(r#""model_type":"qwen2","sliding_window":64,"use_sliding_window":false"#).arch.sliding_window, None);
     }
@@ -513,13 +551,4 @@ mod tests {
         let bad = r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":3,"intermediate_size":128}"#;
         assert!(Config::from_hf_json(bad).is_err(), "8 heads cannot share 3 kv heads");
     }
-}
-
-/// Granite's four scalar multipliers (embedding, attention scale, residual, logits).
-fn set_granite_multipliers(arch: &mut Arch, v: &serde_json::Value) {
-    let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
-    arch.embed_scale = f("embedding_multiplier");
-    arch.attn_scale = f("attention_multiplier");
-    arch.residual_scale = f("residual_multiplier");
-    arch.output_multiplier = f("logits_scaling").filter(|x| *x > 0.0).map(|x| 1.0 / x);
 }

@@ -1,6 +1,6 @@
 use crate::kv::KvCache;
 use crate::matrix::Matrix;
-use crate::ops::{dot, gelu, gelu_tanh, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax};
+use crate::ops::{dot, gelu, gelu_tanh, layernorm, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax};
 use crate::config::Activation;
 use crate::{Config, Error, Result};
 use std::sync::Arc;
@@ -67,6 +67,9 @@ pub struct Layer {
     pub wv: Matrix,
     pub wo: Matrix,
     pub ffn_norm: Vec<f32>,
+    /// LayerNorm biases (StableLM); `None` for RMS-norm families.
+    pub attn_norm_bias: Option<Vec<f32>>,
+    pub ffn_norm_bias: Option<Vec<f32>>,
     pub ffn: Ffn,
     /// Norm on the attention output before it joins the residual stream (Gemma 2/3).
     pub post_attn_norm: Option<Vec<f32>>,
@@ -190,6 +193,7 @@ pub struct Model {
     pub embed: Matrix,
     pub source: Box<dyn LayerSource>,
     pub final_norm: Vec<f32>,
+    pub final_norm_bias: Option<Vec<f32>>,
     /// `None` when the embedding matrix is tied to the output.
     pub output: Option<Matrix>,
     pub threads: usize,
@@ -267,7 +271,7 @@ impl Model {
         }
         let freqs_local = rope_freqs(rotary, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
         let rope_mscale = cfg.arch.longrope.as_ref().map_or(1.0, |l| l.attention_factor);
-        Ok(Model { cfg, experts: None, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
+        Ok(Model { cfg, experts: None, embed, source, final_norm, final_norm_bias: None, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
     }
 
     /// Attaches the model's expert store (for memory accounting).
@@ -329,7 +333,7 @@ impl Model {
             let freqs = if local { &self.freqs_local } else { &self.freqs };
             // attention
             for b in 0..bn {
-                rmsnorm(&mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.attn_norm, c.norm_eps);
+                norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.attn_norm, l.attn_norm_bias.as_deref());
             }
             l.wq.matmul(&s.xb[..bn * dim], bn, &mut s.q[..bn * qd], self.threads);
             l.wk.matmul(&s.xb[..bn * dim], bn, &mut s.k[..bn * kvd], self.threads);
@@ -339,6 +343,11 @@ impl Model {
                     for b in 0..bn {
                         buf[b * width..(b + 1) * width].iter_mut().zip(bv).for_each(|(x, y)| *x += y);
                     }
+                }
+            }
+            if let Some(cl) = c.arch.clip_qkv {
+                for buf in [&mut s.q[..bn * qd], &mut s.k[..bn * kvd], &mut s.v[..bn * kvd]] {
+                    buf.iter_mut().for_each(|x| *x = x.clamp(-cl, cl));
                 }
             }
             for (b, (ci, _)) in items.iter().enumerate() {
@@ -422,6 +431,12 @@ impl Model {
                 s.att[..bn * qd].iter_mut().zip(&s.gate[..bn * qd]).for_each(|(a, gv)| *a *= 1.0 / (1.0 + (-gv).exp()));
             }
             l.wo.matmul(&s.att[..bn * qd], bn, &mut s.xb[..bn * dim], self.threads);
+            if c.arch.parallel_residual {
+                // attention and feed-forward both read the block's input: norm it for the feed-forward now
+                for b in 0..bn {
+                    norm(c, &mut s.pnorm[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
+                }
+            }
             for b in 0..bn {
                 let xb = &mut s.xb[b * dim..(b + 1) * dim];
                 if let Some(pn) = &l.post_attn_norm {
@@ -432,8 +447,12 @@ impl Model {
                 s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v * rs);
             }
             // feed-forward
-            for b in 0..bn {
-                rmsnorm(&mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, c.norm_eps);
+            if c.arch.parallel_residual {
+                s.xb[..bn * dim].copy_from_slice(&s.pnorm[..bn * dim]);
+            } else {
+                for b in 0..bn {
+                    norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
+                }
             }
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
@@ -537,7 +556,7 @@ impl Model {
         let bn = rows.len();
         let mut normed = vec![0.0f32; bn * dim];
         for (i, b) in rows.iter().enumerate() {
-            rmsnorm(&mut normed[i * dim..(i + 1) * dim], &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.cfg.norm_eps);
+            norm(&self.cfg, &mut normed[i * dim..(i + 1) * dim], &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.final_norm_bias.as_deref());
         }
         let mut out = vec![0.0; bn * vocab];
         self.output.as_ref().unwrap_or(&self.embed).matmul(&normed, bn, &mut out, self.threads);
@@ -592,7 +611,7 @@ impl Model {
             self.step_batch(&mut [&mut *cache], &items, &mut s, usize::MAX)?;
             for b in 0..chunk.len() {
                 let mut h = vec![0f32; dim];
-                rmsnorm(&mut h, &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.cfg.norm_eps);
+                norm(&self.cfg, &mut h, &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.final_norm_bias.as_deref());
                 out.push(h);
             }
         }
@@ -613,6 +632,15 @@ impl Model {
         self.step_batch(&mut caches, &items, &mut s, usize::MAX)?;
         let rows: Vec<usize> = (0..slots.len()).collect();
         Ok(self.logits_batch(&mut s, &rows))
+    }
+}
+
+/// The layer/final norm of the architecture: RMS norm, or LayerNorm for the families that use it.
+fn norm(c: &Config, out: &mut [f32], x: &[f32], w: &[f32], bias: Option<&[f32]>) {
+    if c.arch.layer_norm {
+        layernorm(out, x, w, bias, c.norm_eps)
+    } else {
+        rmsnorm(out, x, w, c.norm_eps)
     }
 }
 
@@ -645,6 +673,8 @@ struct Scratch {
     row: Vec<f32>,
     row2: Vec<f32>,
     gate: Vec<f32>,
+    /// Parallel-residual blocks: the feed-forward input, normed from the block's input before attention is added.
+    pnorm: Vec<f32>,
 }
 
 impl Scratch {
@@ -662,6 +692,7 @@ impl Scratch {
             row: vec![0.0; c.head_dim],
             row2: vec![0.0; c.dim],
             gate: vec![0.0; if c.arch.gated_attention { batch * c.q_dim() } else { 0 }],
+            pnorm: vec![0.0; if c.arch.parallel_residual { batch * c.dim } else { 0 }],
         }
     }
 }

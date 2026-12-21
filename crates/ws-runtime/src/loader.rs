@@ -173,6 +173,34 @@ async fn read(p: &WeightProvider, name: &str) -> Result<(TensorEntry, bytes::Byt
     Ok((v.info, v.data.to_bytes()))
 }
 
+/// `x.weight` → `x.bias` (and the GGUF-style equivalents).
+fn norm_bias_name(weight: &str) -> String {
+    match weight.strip_suffix(".weight") {
+        Some(stem) => format!("{stem}.bias"),
+        None => format!("{weight}.bias"),
+    }
+}
+
+/// A float vector the checkpoint may or may not contain.
+async fn optional_vector(p: &WeightProvider, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
+    if p.manifest().tensor(name).is_none() {
+        return Ok(None);
+    }
+    let (e, b) = read(p, name).await?;
+    Ok(Some(vector(name, &e, &b, len)?))
+}
+
+/// The final norm's weight (ones for weightless norms) and, for LayerNorm families, its bias.
+async fn load_final_norm(p: &WeightProvider, cfg: &Config, name: &str) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+    if cfg.arch.norm_weightless {
+        return Ok((vec![1.0; cfg.dim], None));
+    }
+    let (e, b) = read(p, name).await?;
+    let w = vector(name, &e, &b, cfg.dim)?;
+    let bias = if cfg.arch.layer_norm { optional_vector(p, &norm_bias_name(name), cfg.dim).await? } else { None };
+    Ok((w, bias))
+}
+
 fn vector(name: &str, e: &TensorEntry, b: &[u8], len: usize) -> Result<Vec<f32>> {
     let v = decode_float(&e.dtype, b).ok_or_else(|| bad(name, format!("unsupported dtype {} for a vector", e.dtype)))?;
     if v.len() != len {
@@ -234,8 +262,7 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     }
     let (e, b) = read(p, n.embed).await?;
     let embed = matrix(n.embed, &e, &b, scheme, q, false)?;
-    let (e, b) = read(p, n.final_norm).await?;
-    let final_norm = vector(n.final_norm, &e, &b, cfg.dim)?;
+    let (final_norm, final_norm_bias) = load_final_norm(p, cfg, n.final_norm).await?;
     let output = if p.manifest().tensor(n.output).is_some() {
         let (e, b) = read(p, n.output).await?;
         Some(matrix(n.output, &e, &b, scheme, q, false)?)
@@ -264,7 +291,8 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     for i in 0..cfg.layers {
         layers.push(load_layer(p, cfg, scheme, q, i, opts.adapter.as_deref(), experts.as_ref()).await?);
     }
-    let model = Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)?;
+    let mut model = Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)?;
+    model.final_norm_bias = final_norm_bias;
     Ok(match experts {
         Some(e) => model.with_experts(e),
         None => model,
@@ -346,7 +374,10 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let (qkv_name, gu_name) = (n.layer(i, n.qkv), n.layer(i, n.gate_up));
     let (fused_qkv, fused_gu) = (!has(&names[1]) && has(&qkv_name), !has(&names[6]) && has(&gu_name));
     let moe_layer = a.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
-    let skipped = |k: usize| (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k));
+    let weightless = a.norm_weightless;
+    // a parallel block has one norm: there is no separate pre-feed-forward tensor
+    let shared_norm = a.parallel_residual;
+    let skipped = |k: usize| (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k));
     let direct: Vec<&String> = names.iter().enumerate().filter(|(k, _)| !skipped(*k)).map(|(_, nm)| nm).collect();
     let (direct_got, extra) = futures::future::try_join(futures::future::try_join_all(direct.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
     let mut direct_got = direct_got.into_iter();
@@ -364,7 +395,7 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     };
     let got: Vec<Option<(TensorEntry, bytes::Bytes)>> = (0..names.len())
         .map(|k| {
-            if moe_layer && (6..=8).contains(&k) {
+            if (moe_layer && (6..=8).contains(&k)) || (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) {
                 None
             } else if fused_qkv && (1..=3).contains(&k) {
                 cut_qkv.next()
@@ -408,13 +439,28 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
         Ok(Some(vector(&spec.0, &e, &b, spec.1)?))
     };
     let (bq, bk, bv) = (bias(&bias_specs[0])?, bias(&bias_specs[1])?, bias(&bias_specs[2])?);
+    // LayerNorm families may carry biases next to the norm weights
+    let norm_bias = |name: &str| norm_bias_name(name);
+    let (attn_norm_bias, ffn_norm_bias) = if a.layer_norm && !weightless {
+        (optional_vector(p, &norm_bias(&names[0]), cfg.dim).await?, optional_vector(p, &norm_bias(&names[if shared_norm { 0 } else { 5 }]), cfg.dim).await?)
+    } else {
+        (None, None)
+    };
     Ok(Layer {
-        attn_norm: vector(&names[0], &part(0)?.0, &part(0)?.1, cfg.dim)?,
+        attn_norm: if weightless { vec![1.0; cfg.dim] } else { vector(&names[0], &part(0)?.0, &part(0)?.1, cfg.dim)? },
+        attn_norm_bias,
+        ffn_norm_bias,
         wq: mat(1)?,
         wk: mat(2)?,
         wv: mat(3)?,
         wo: mat(4)?,
-        ffn_norm: vector(&names[5], &part(5)?.0, &part(5)?.1, cfg.dim)?,
+        ffn_norm: if weightless {
+            vec![1.0; cfg.dim]
+        } else if shared_norm {
+            vector(&names[0], &part(0)?.0, &part(0)?.1, cfg.dim)?
+        } else {
+            vector(&names[5], &part(5)?.0, &part(5)?.1, cfg.dim)?
+        },
         ffn: if moe_layer {
             let src = experts.ok_or_else(|| Error::Config("a mixture-of-experts layer needs an expert source".into()))?;
             Ffn::Moe(load_moe_ffn(p, cfg, scheme, q, i, src.clone()).await?)
@@ -605,8 +651,7 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
     let n = scheme.names();
     let (e, b) = read(p, n.embed).await?;
     let embed = matrix(n.embed, &e, &b, scheme, opts.quantize, false)?;
-    let (e, b) = read(p, n.final_norm).await?;
-    let final_norm = vector(n.final_norm, &e, &b, cfg.dim)?;
+    let (final_norm, final_norm_bias) = load_final_norm(p, cfg, n.final_norm).await?;
     let output = if p.manifest().tensor(n.output).is_some() {
         let (e, b) = read(p, n.output).await?;
         Some(matrix(n.output, &e, &b, scheme, opts.quantize, false)?)
@@ -621,7 +666,7 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
         let fused_gu = p.manifest().tensor(&n.layer(i, n.gate_up)).is_some();
         let moe_layer = cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
         for (k, t) in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down].into_iter().enumerate() {
-            if (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
+            if (cfg.arch.norm_weightless && (k == 0 || k == 5)) || (cfg.arch.parallel_residual && k == 5) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
                 continue;
             }
             let name = n.layer(i, t);
@@ -648,7 +693,8 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
             self.0.resident_bytes()
         }
     }
-    let model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
+    let mut model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
+    model.final_norm_bias = final_norm_bias;
     let model = match experts {
         Some(e) => model.with_experts(e),
         None => model,

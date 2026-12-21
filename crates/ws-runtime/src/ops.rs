@@ -10,6 +10,19 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     }
 }
 
+/// `out = (x − mean) / sqrt(var + eps) · weight + bias` (LayerNorm).
+pub fn layernorm(out: &mut [f32], x: &[f32], weight: &[f32], bias: Option<&[f32]>, eps: f32) {
+    debug_assert!(out.len() == x.len() && x.len() == weight.len());
+    let n = x.len() as f64;
+    let mean = x.iter().map(|v| *v as f64).sum::<f64>() / n;
+    let var = x.iter().map(|v| (*v as f64 - mean) * (*v as f64 - mean)).sum::<f64>() / n;
+    let inv = 1.0 / ((var + eps as f64).sqrt() as f32);
+    let mean = mean as f32;
+    for (i, ((o, v), w)) in out.iter_mut().zip(x).zip(weight).enumerate() {
+        *o = (v - mean) * inv * w + bias.map_or(0.0, |b| b[i]);
+    }
+}
+
 /// RMS normalisation without a learned weight.
 pub fn rmsnorm_plain(out: &mut [f32], x: &[f32], eps: f32) {
     let ss = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
@@ -79,6 +92,19 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layernorm_centres_scales_and_adds_the_bias() {
+        let x = [1.0f32, 2.0, 3.0, 6.0];
+        let mut out = [0.0; 4];
+        layernorm(&mut out, &x, &[1.0; 4], None, 0.0);
+        assert!(out.iter().sum::<f32>().abs() < 1e-5, "zero mean");
+        let var = out.iter().map(|v| v * v).sum::<f32>() / 4.0;
+        assert!((var - 1.0).abs() < 1e-5, "unit variance");
+        let mut shifted = [0.0; 4];
+        layernorm(&mut shifted, &x, &[2.0; 4], Some(&[1.0, 0.0, 0.0, -1.0]), 0.0);
+        assert!((shifted[0] - (2.0 * out[0] + 1.0)).abs() < 1e-5 && (shifted[3] - (2.0 * out[3] - 1.0)).abs() < 1e-5);
+    }
 
     #[test]
     fn rmsnorm_matches_a_hand_computed_case() {

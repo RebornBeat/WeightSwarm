@@ -27,7 +27,11 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 work = tempfile.mkdtemp(prefix="wstiny-")
 try:
-    d = snapshot_download(a.repo, local_dir=os.path.join(work, "model"), revision=a.revision, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
+    if os.path.isdir(a.repo):  # a local checkpoint directory (e.g. a random-init variant saved by the caller)
+        d = os.path.join(work, "model")
+        shutil.copytree(a.repo, d)
+    else:
+        d = snapshot_download(a.repo, local_dir=os.path.join(work, "model"), revision=a.revision, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])
     if not any(f.endswith(".safetensors") for f in os.listdir(d)):
         sys.exit(f"{a.repo}: no safetensors in the repo (only .bin?) — skipped")
     cfg = AutoConfig.from_pretrained(d)

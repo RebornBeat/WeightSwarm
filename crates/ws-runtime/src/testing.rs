@@ -186,6 +186,8 @@ impl TensorSet {
                 wk: m(&n.layer(i, n.k), c.kv_dim(), c.dim, true),
                 wv: m(&n.layer(i, n.v), c.kv_dim(), c.dim, true),
                 wo: m(&n.layer(i, n.o), c.dim, c.q_dim(), true),
+                attn_norm_bias: None,
+                ffn_norm_bias: None,
                 ffn_norm: self.get(&n.layer(i, if c.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm })).to_vec(),
                 post_attn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_attn)).to_vec()),
                 post_ffn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_ffn)).to_vec()),
