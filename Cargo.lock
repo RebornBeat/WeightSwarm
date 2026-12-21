@@ -984,6 +984,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-ffi"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ws-core",
+ "ws-provider",
+ "ws-store",
+]
+
+[[package]]
 name = "ws-provider"
 version = "0.1.0"
 dependencies = [

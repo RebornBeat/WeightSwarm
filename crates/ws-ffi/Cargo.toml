@@ -1,0 +1,22 @@
+[package]
+name = "ws-ffi"
+description = "C ABI for the WeightSwarm weight provider (llama.cpp / exllama / any C-callable runtime)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "weightswarm"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+bytes.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ws-core.workspace = true
+ws-provider.workspace = true
+ws-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
