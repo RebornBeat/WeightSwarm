@@ -54,9 +54,13 @@ ok &= chk.returncode == 0
 gen = model.generate(ids, max_new_tokens=12, do_sample=False)
 want = tok.decode(gen[0][ids.shape[1]:])
 got = run("run", "m", "--prompt", a.prompt, "--max-new", "12", "--temperature", "0", *extra, *tk)
-line = next((l for l in got.stdout.splitlines() if l.startswith(a.prompt)), "")
-same = line == a.prompt + want
-print("greedy :", "identical" if same else f"DIFFERENT\n   hf   {want!r}\n   ours {line[len(a.prompt):]!r}")
+out = got.stdout
+body = out[out.index(a.prompt):] if a.prompt in out else ""
+body = body.split("\n---")[0]
+ours = body[len(a.prompt):]
+# SentencePiece decoders drop the space that follows the prompt, so compare ignoring leading whitespace
+same = ours.strip() == want.strip()
+print("greedy :", "identical" if same else f"DIFFERENT\n   hf   {want!r}\n   ours {ours!r}")
 ok &= same
 
 texts = [a.prompt, "Hello, world!", "  leading spaces and  double  spaces", "def f(x):\n    return x**2  # comment\n", "naïve café — 日本語のテキスト 🙂🚀", "12345 + 67.89 = 12412.89", "line1\nline2\r\nline3\ttabbed", "", " ", "\n\n", "UPPER lower MiXeD camelCaseWord snake_case_word", "https://example.com/a/b?c=d&e=f#g", "<start_of_turn>user\nhi<end_of_turn>\n", "a" * 50, "The quick brown fox jumps over the lazy dog. " * 8, "ß ǆ ﬁ ① ½ ٣ ক", "tabs\t\tand trailing   "]
