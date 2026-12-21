@@ -195,7 +195,7 @@ pub fn diff(old: &Selection, new: &Selection) -> Vec<Change> {
     let mut names: Vec<&str> = old.included.iter().chain(&new.included).map(|e| e.name.as_str()).collect();
     names.sort();
     names.dedup();
-    names.into_iter().filter_map(|n| (tier(old, n) != tier(new, n)).then(|| Change { name: n.to_string(), from: tier(old, n), to: tier(new, n) })).collect()
+    names.into_iter().filter(|n| tier(old, n) != tier(new, n)).map(|n| Change { name: n.to_string(), from: tier(old, n), to: tier(new, n) }).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
