@@ -97,6 +97,11 @@ pub struct Arch {
     pub output_multiplier: Option<f32>,
     /// `LayerNorm` (mean-centred, optional bias) instead of RMS norm for the layer and final norms (StableLM, OLMo).
     pub layer_norm: bool,
+    /// Blocks are post-norm only: attention and the feed-forward read the raw residual stream and their
+    /// outputs are normed before being added (OLMo-2). Needs `post_norms`.
+    pub no_pre_norm: bool,
+    /// Query/key norms span the whole projection (`q_dim` / `kv_dim` weights) instead of each head.
+    pub qk_norm_full: bool,
     /// The feed-forward has no gate: `down(act(up(x)))` (Starcoder2, Phi-2).
     pub plain_mlp: bool,
     /// How this family names its tensors where it differs from the Llama convention.
@@ -186,7 +191,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, layer_norm: false, plain_mlp: false, tensor_style: TensorStyle::Standard, parallel_residual: false, norm_weightless: false, clip_qkv: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, layer_norm: false, no_pre_norm: false, qk_norm_full: false, plain_mlp: false, tensor_style: TensorStyle::Standard, parallel_residual: false, norm_weightless: false, clip_qkv: None, rope_freq_factors: None }
     }
 }
 
@@ -370,7 +375,7 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3" | "olmo" | "stablelm" | "starcoder2" | "phi") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3" | "olmo" | "stablelm" | "starcoder2" | "phi" | "olmo2") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
@@ -394,6 +399,11 @@ impl Config {
                 let hd = num("head_dim").unwrap_or(dim / heads.max(1));
                 arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
             }
+        } else if model_type == "olmo2" {
+            arch.post_norms = true;
+            arch.no_pre_norm = true;
+            arch.qk_norm = true;
+            arch.qk_norm_full = true;
         } else if model_type == "mistral" {
             // Mistral's sliding window applies to every layer
             arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
@@ -545,6 +555,8 @@ mod tests {
         assert!(st.arch.layer_norm && st.arch.parallel_residual);
         assert_eq!(st.arch.rotary_dim, Some(2));
         assert!(Config::from_hf_json(r#"{"model_type":"stablelm","qk_layernorm":true,"vocab_size":10,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":8}"#).is_err());
+        let o2 = cfg(r#""model_type":"olmo2""#);
+        assert!(o2.arch.no_pre_norm && o2.arch.post_norms && o2.arch.qk_norm && o2.arch.qk_norm_full && !o2.arch.layer_norm);
         let sc = cfg(r#""model_type":"starcoder2","sliding_window":128,"norm_epsilon":1e-5"#);
         assert!(sc.arch.layer_norm && sc.arch.plain_mlp && !sc.arch.parallel_residual);
         assert_eq!((sc.arch.tensor_style, sc.arch.sliding_window), (TensorStyle::Starcoder2, Some(128)));

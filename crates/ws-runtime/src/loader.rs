@@ -388,7 +388,8 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let (qkv_name, gu_name) = (n.layer(i, n.qkv), n.layer(i, n.gate_up));
     let (fused_qkv, fused_gu) = (!has(&names[1]) && has(&qkv_name), !has(&names[6]) && has(&gu_name));
     let moe_layer = a.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
-    let weightless = a.norm_weightless;
+    // checkpoints without pre-norm tensors: weightless LayerNorm (OLMo) or post-norm-only blocks (OLMo-2)
+    let weightless = a.norm_weightless || a.no_pre_norm;
     // a parallel block has one norm: there is no separate pre-feed-forward tensor
     let shared_norm = a.parallel_residual;
     let plain = a.plain_mlp;
@@ -440,7 +441,7 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
         Ok(Some(vector(name, &e, &b, len)?))
     };
     let (post_attn_norm, post_ffn_norm) = (next_norm(a.post_norms, cfg.dim)?, next_norm(a.post_norms, cfg.dim)?);
-    let (q_norm, k_norm) = (next_norm(a.qk_norm, cfg.head_dim)?, next_norm(a.qk_norm, cfg.head_dim)?);
+    let (q_norm, k_norm) = (next_norm(a.qk_norm, if a.qk_norm_full { cfg.q_dim() } else { cfg.head_dim })?, next_norm(a.qk_norm, if a.qk_norm_full { cfg.kv_dim() } else { cfg.head_dim })?);
     // projection biases exist only in some families (Qwen 2): load whichever the file has
     let bias_specs = [(n.bq, cfg.q_dim()), (n.bk, cfg.kv_dim()), (n.bv, cfg.kv_dim())].map(|(suffix, len)| (n.layer(i, suffix), len));
     let present: Vec<&(String, usize)> = bias_specs.iter().filter(|(name, _)| p.manifest().tensor(name).is_some()).collect();
@@ -690,7 +691,7 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
         let fused_gu = p.manifest().tensor(&n.layer(i, n.gate_up)).is_some();
         let moe_layer = cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
         for (k, t) in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down].into_iter().enumerate() {
-            if (cfg.arch.norm_weightless && (k == 0 || k == 5)) || (cfg.arch.parallel_residual && k == 5) || (cfg.arch.plain_mlp && k == 6) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
+            if ((cfg.arch.norm_weightless || cfg.arch.no_pre_norm) && (k == 0 || k == 5)) || (cfg.arch.parallel_residual && k == 5) || (cfg.arch.plain_mlp && k == 6) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
                 continue;
             }
             let name = n.layer(i, t);

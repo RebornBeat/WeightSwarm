@@ -171,8 +171,8 @@ impl Layer {
         };
         want(&self.post_attn_norm, cfg.dim, "post-attention norm", cfg.arch.post_norms)?;
         want(&self.post_ffn_norm, cfg.dim, "post-FFN norm", cfg.arch.post_norms)?;
-        want(&self.q_norm, cfg.head_dim, "query norm", cfg.arch.qk_norm)?;
-        want(&self.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)?;
+        want(&self.q_norm, if cfg.arch.qk_norm_full { cfg.q_dim() } else { cfg.head_dim }, "query norm", cfg.arch.qk_norm)?;
+        want(&self.k_norm, if cfg.arch.qk_norm_full { cfg.kv_dim() } else { cfg.head_dim }, "key norm", cfg.arch.qk_norm)?;
         match (&self.attn_gate, cfg.arch.gated_attention) {
             (Some(g), true) => shape(g, cfg.q_dim(), cfg.dim, "attention gate")?,
             (None, false) => {}
@@ -346,7 +346,7 @@ impl Model {
             let freqs = if local { &self.freqs_local } else { &self.freqs };
             // attention
             for b in 0..bn {
-                norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.attn_norm, l.attn_norm_bias.as_deref());
+                pre_norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.attn_norm, l.attn_norm_bias.as_deref());
             }
             l.wq.matmul(&s.xb[..bn * dim], bn, &mut s.q[..bn * qd], self.threads);
             l.wk.matmul(&s.xb[..bn * dim], bn, &mut s.k[..bn * kvd], self.threads);
@@ -373,11 +373,17 @@ impl Model {
                 };
                 let (q, k, v) = (&mut s.q[b * qd..(b + 1) * qd], &mut s.k[b * kvd..(b + 1) * kvd], &s.v[b * kvd..(b + 1) * kvd]);
                 if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
-                    for h in q.chunks_exact_mut(c.head_dim) {
+                    if c.arch.qk_norm_full {
+                        // one norm over the whole projection, before it is split into heads
+                        let (qc, kc) = (q.to_vec(), k.to_vec());
+                        rmsnorm(q, &qc, qn, c.norm_eps);
+                        rmsnorm(k, &kc, kn, c.norm_eps);
+                    }
+                    for h in q.chunks_exact_mut(c.head_dim).filter(|_| !c.arch.qk_norm_full) {
                         s.row.copy_from_slice(h);
                         rmsnorm(h, &s.row, qn, c.norm_eps);
                     }
-                    for h in k.chunks_exact_mut(c.head_dim) {
+                    for h in k.chunks_exact_mut(c.head_dim).filter(|_| !c.arch.qk_norm_full) {
                         s.row.copy_from_slice(h);
                         rmsnorm(h, &s.row, kn, c.norm_eps);
                     }
@@ -450,7 +456,7 @@ impl Model {
             if c.arch.parallel_residual {
                 // attention and feed-forward both read the block's input: norm it for the feed-forward now
                 for b in 0..bn {
-                    norm(c, &mut s.pnorm[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
+                    pre_norm(c, &mut s.pnorm[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
                 }
             }
             for b in 0..bn {
@@ -467,7 +473,7 @@ impl Model {
                 s.xb[..bn * dim].copy_from_slice(&s.pnorm[..bn * dim]);
             } else {
                 for b in 0..bn {
-                    norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
+                    pre_norm(c, &mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, l.ffn_norm_bias.as_deref());
                 }
             }
             match &l.ffn {
@@ -662,6 +668,15 @@ impl Model {
         self.step_batch(&mut caches, &items, &mut s, usize::MAX)?;
         let rows: Vec<usize> = (0..slots.len()).collect();
         Ok(self.logits_batch(&mut s, &rows))
+    }
+}
+
+/// The norm in front of attention / the feed-forward: none at all in post-norm-only blocks (OLMo-2).
+fn pre_norm(c: &Config, out: &mut [f32], x: &[f32], w: &[f32], bias: Option<&[f32]>) {
+    if c.arch.no_pre_norm {
+        out.copy_from_slice(x)
+    } else {
+        norm(c, out, x, w, bias)
     }
 }
 

@@ -51,7 +51,7 @@ Useful options (same for run, chat, serve, check):
 | `--speculative` | exact speculative decoding with a self-drafter |
 | `--tokenizer file`, `--config file` | override what the model directory provides |
 
-Supported architectures: Llama/Mistral, Gemma 1/2/3, Qwen2, Qwen3, Phi-3, Granite, SmolLM3, OLMo, StableLM, Starcoder2, Phi-2, Qwen2/3-MoE, Mixtral,
+Supported architectures: Llama/Mistral, Gemma 1/2/3, Qwen2, Qwen3, Phi-3, Granite, SmolLM3, OLMo, OLMo-2, StableLM, Starcoder2, Phi-2, Qwen2/3-MoE, Mixtral,
 Granite-MoE, Muse Glimmer text decoder; formats: safetensors (f32/f16/bf16) and GGUF (F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
 Q8_0, Q2_K–Q8_K, IQ4_NL, IQ4_XS as listed by `CHECKLIST.md`). A model whose `model_type` is not supported
 is refused with a message naming it.
