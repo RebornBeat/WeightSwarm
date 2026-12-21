@@ -324,10 +324,7 @@ impl Config {
             });
             arch.qk_norm = model_type == "qwen3_moe";
             if model_type == "granitemoe" {
-                arch.embed_scale = f32of("embedding_multiplier");
-                arch.attn_scale = f32of("attention_multiplier");
-                arch.residual_scale = f32of("residual_multiplier");
-                arch.output_multiplier = f32of("logits_scaling").filter(|x| *x > 0.0).map(|x| 1.0 / x);
+                set_granite_multipliers(&mut arch, &v);
             }
         } else if model_type == "muse_glimmer_text" {
             let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
@@ -348,10 +345,25 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
+        } else if model_type == "granite" {
+            set_granite_multipliers(&mut arch, &v);
+        }
+        if matches!(model_type, "smollm3" | "qwen2" | "qwen3") && v.get("use_sliding_window").and_then(|b| b.as_bool()) == Some(true) {
+            // per-layer attention kinds, as written by recent transformers versions
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            if let Some(types) = v.get("layer_types").and_then(|t| t.as_array()) {
+                arch.local_layers = LocalLayers::List(types.iter().map(|t| t.as_str() == Some("sliding_attention")).collect());
+            }
+        }
+        if model_type == "smollm3" {
+            // `no_rope_layers[i] == 0` marks a layer that uses no rotary embedding at all
+            if let Some(flags) = v.get("no_rope_layers").and_then(|t| t.as_array()) {
+                arch.rope_layers = Some(flags.iter().map(|x| x.as_i64().unwrap_or(1) != 0).collect());
+            }
         }
         if model_type.starts_with("gemma") || model_type == "phi3" {
             // handled above
@@ -443,6 +455,23 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn cfg(extra: &str) -> Config {
+        Config::from_hf_json(&format!(r#"{{"vocab_size":100,"hidden_size":16,"num_hidden_layers":4,"num_attention_heads":4,"intermediate_size":32,{extra}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn granite_multipliers_and_smollm3_layer_kinds_come_from_the_config() {
+        let g = cfg(r#""model_type":"granite","embedding_multiplier":12.0,"attention_multiplier":0.25,"residual_multiplier":0.22,"logits_scaling":8.0"#);
+        assert_eq!((g.arch.embed_scale, g.arch.attn_scale, g.arch.residual_scale), (Some(12.0), Some(0.25), Some(0.22)));
+        assert_eq!(g.arch.output_multiplier, Some(0.125));
+        let s = cfg(r#""model_type":"smollm3","no_rope_layers":[1,1,1,0],"use_sliding_window":true,"sliding_window":64,"layer_types":["full_attention","sliding_attention","full_attention","sliding_attention"]"#);
+        assert_eq!(s.arch.rope_layers, Some(vec![true, true, true, false]));
+        assert_eq!(s.arch.sliding_window, Some(64));
+        assert!(matches!(&s.arch.local_layers, LocalLayers::List(l) if l == &[false, true, false, true]));
+        // sliding windows stay off unless the config switches them on
+        assert_eq!(cfg(r#""model_type":"qwen2","sliding_window":64,"use_sliding_window":false"#).arch.sliding_window, None);
+    }
+
     #[test]
     fn llama3_rope_scaling_keeps_fast_frequencies_slows_slow_ones_and_blends_between() {
         let l3 = Llama3Rope { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position: 8192.0 };
@@ -484,4 +513,13 @@ mod tests {
         let bad = r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":3,"intermediate_size":128}"#;
         assert!(Config::from_hf_json(bad).is_err(), "8 heads cannot share 3 kv heads");
     }
+}
+
+/// Granite's four scalar multipliers (embedding, attention scale, residual, logits).
+fn set_granite_multipliers(arch: &mut Arch, v: &serde_json::Value) {
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+    arch.embed_scale = f("embedding_multiplier");
+    arch.attn_scale = f("attention_multiplier");
+    arch.residual_scale = f("residual_multiplier");
+    arch.output_multiplier = f("logits_scaling").filter(|x| *x > 0.0).map(|x| 1.0 / x);
 }
