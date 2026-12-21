@@ -10,6 +10,7 @@
 //! 3. robust statistics (median, MAD-based outlier rejection) bound what
 //!    any minority can do;
 //! 4. optional Laplace noise on published histograms.
+//!
 //! The result is always a *prior*: callers blend it with local data.
 
 use std::collections::{BTreeMap, HashMap};
