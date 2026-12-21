@@ -160,3 +160,24 @@ async fn a_mismatched_or_malformed_adapter_is_refused_with_a_reason() {
     let err = load_adapter(&provider_for(&store, &nocfg.adapter_dir, "ad4")).await.expect_err("refused");
     assert!(err.to_string().contains("adapter_config.json"), "{err}");
 }
+
+#[tokio::test]
+async fn merging_on_load_gives_the_same_model_without_the_per_token_cost() {
+    let f = fixture(|_| {});
+    let store = ws_store::ObjectStore::open(f.home.path().join("store")).unwrap();
+    let base = base_provider(&f, &store).await;
+    let adapter = load_adapter(&provider_for(&store, &f.adapter_dir, "adapter")).await.unwrap();
+    let cfg = tiny_config();
+    let toks = [3u32, 14, 15, 9, 26];
+    let side = load_model(&base, &cfg, &LoadOptions { quantize: None, threads: 1, adapter: Some(Arc::new(adapter.clone())) }).await.unwrap();
+    let folded = load_model(&base, &cfg, &LoadOptions { quantize: None, threads: 1, adapter: Some(Arc::new(adapter.clone().merged())) }).await.unwrap();
+    let plain = load_model(&base, &cfg, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
+    let (ls, lf, lp) = (logits(&side, &toks), logits(&folded, &toks), logits(&plain, &toks));
+    let scale = ls.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    assert!(diff(&ls, &lf) < 1e-4 * scale, "merged ≈ side path: {}", diff(&ls, &lf));
+    assert!(diff(&lp, &lf) > 1e-2, "and it differs from the base");
+    assert!(folded.bytes() <= side.bytes() + 4 * cfg.layers * cfg.dim * cfg.dim * 3, "no adapter factors stay resident beyond the widened matrices");
+    // merging into a quantized load re-quantizes the merged layer
+    let q = load_model(&base, &cfg, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1, adapter: Some(Arc::new(adapter.merged())) }).await.unwrap();
+    assert!(diff(&logits(&q, &toks), &lf) < 0.05 * scale);
+}

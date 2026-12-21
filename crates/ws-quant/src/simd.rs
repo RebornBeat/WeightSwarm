@@ -69,6 +69,11 @@ mod x86 {
     }
 }
 
+/// Whether the AVX2+FMA kernels are in use (false on other CPUs or with `WEIGHTSWARM_NO_SIMD=1`).
+pub fn simd_active() -> bool {
+    use_avx2()
+}
+
 pub(crate) fn use_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {

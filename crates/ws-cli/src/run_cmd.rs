@@ -336,11 +336,12 @@ pub async fn check(provider: &WeightProvider, a: CheckArgs) -> Result<()> {
 }
 
 /// Opens a stored adapter (a PEFT directory imported as its own model).
-pub async fn open_adapter(store: &ws_store::ObjectStore, reference: Option<&str>) -> Result<Option<Arc<ws_runtime::lora::Adapter>>> {
+pub async fn open_adapter(store: &ws_store::ObjectStore, reference: Option<&str>, merge: bool) -> Result<Option<Arc<ws_runtime::lora::Adapter>>> {
     let Some(r) = reference else { return Ok(None) };
     let root = store.resolve(r)?;
     let p = WeightProvider::open_local(store, &root, ws_provider::ProviderConfig::default())?;
-    Ok(Some(Arc::new(ws_runtime::loader::load_adapter(&p).await.map_err(err)?)))
+    let adapter = ws_runtime::loader::load_adapter(&p).await.map_err(err)?;
+    Ok(Some(Arc::new(if merge { adapter.merged() } else { adapter })))
 }
 
 /// Prints the token ids a model's tokenizer produces for `text` (without loading any weights).

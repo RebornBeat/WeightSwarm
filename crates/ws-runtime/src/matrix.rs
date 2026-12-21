@@ -49,6 +49,24 @@ impl Matrix {
         }
     }
 
+    /// `self + scale·B·A` folded into one matrix: decoded row by row, updated, and stored again in
+    /// `fmt` (or as f32 when `fmt` is `None`). Costs one pass at load time and nothing per token.
+    pub fn merge_lora(&self, lora: &crate::lora::Lora, fmt: Option<Format>) -> Matrix {
+        let (rows, cols) = (self.rows(), self.cols());
+        let mut dense = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            self.row(r, &mut dense[r * cols..(r + 1) * cols]);
+            for k in 0..lora.rank {
+                let w = lora.scale * lora.b[r * lora.rank + k];
+                dense[r * cols..(r + 1) * cols].iter_mut().zip(&lora.a[k * cols..(k + 1) * cols]).for_each(|(o, a)| *o += w * a);
+            }
+        }
+        match fmt {
+            Some(f) => Matrix::quantized(rows, cols, &dense, f),
+            None => Matrix::from_f32(rows, cols, dense),
+        }
+    }
+
     pub fn rows(&self) -> usize {
         match self {
             Matrix::F32 { rows, .. } => *rows,

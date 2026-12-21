@@ -379,8 +379,9 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let mat = |k: usize| -> Result<Matrix> {
         let (e, b) = part(k)?;
         let m = matrix(&names[k], e, b, scheme, q, true)?;
-        Ok(match adapter.and_then(|a| a.updates.get(&names[k])) {
-            Some(l) => Matrix::Adapted { base: Box::new(m), lora: Box::new(l.clone()) },
+        Ok(match adapter.and_then(|a| a.updates.get(&names[k]).map(|l| (a.merge, l))) {
+            Some((true, l)) => m.merge_lora(l, q),
+            Some((false, l)) => Matrix::Adapted { base: Box::new(m), lora: Box::new(l.clone()) },
             None => m,
         })
     };
@@ -713,7 +714,7 @@ pub async fn load_adapter(p: &WeightProvider) -> Result<crate::lora::Adapter> {
     if updates.is_empty() {
         return Err(Error::Config("the adapter contains no lora_A / lora_B tensors".into()));
     }
-    Ok(crate::lora::Adapter { updates, rank, scale })
+    Ok(crate::lora::Adapter { updates, rank, scale, merge: false })
 }
 
 // ───────────────────────── mixture-of-experts loading ─────────────────────────

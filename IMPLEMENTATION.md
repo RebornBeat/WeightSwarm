@@ -51,7 +51,10 @@ weightswarm import-hf Qwen/Qwen2.5-0.5B --include '*.safetensors' --include '*.j
 weightswarm import-url weights=https://host/model.gguf config.json=https://host/config.json --name m
 #   add --copy to keep chunks on disk; without it only the manifest is stored (disks too small for the model)
 
-# run models (CPU)
+# check this machine and store
+weightswarm doctor
+
+# run models (CPU)  — add --merge-adapter with --adapter to fold a LoRA into the weights at load
 weightswarm run <ref> [--ctx 4096] [--stream-budget 4GiB --expert-budget 2GiB] --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
 weightswarm run/chat/serve/check <ref> --adapter <lora-ref>                # apply a stored LoRA adapter
 weightswarm chat <ref> [--system "..."]                            # interactive, keeps its cache between turns

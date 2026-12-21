@@ -978,3 +978,14 @@ fn a_model_imported_from_a_url_runs_without_a_local_copy() {
 fn dir_bytes(p: &Path) -> u64 {
     std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { dir_bytes(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)
 }
+
+#[test]
+fn doctor_reports_the_machine_and_the_stored_models() {
+    let e = env();
+    let (dir, _, _) = e.model();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "docmodel"]);
+    let out = e.ok(&["doctor"]);
+    for needle in ["kernels", "threads", "memory", "disk", "store", "docmodel"] {
+        assert!(out.contains(needle), "doctor output lacks '{needle}':\n{out}");
+    }
+}

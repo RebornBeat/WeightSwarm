@@ -69,9 +69,17 @@ pub struct Adapter {
     pub updates: HashMap<String, Lora>,
     pub rank: usize,
     pub scale: f32,
+    /// Fold each update into its base matrix at load time (no per-token adapter cost; the layer is
+    /// re-quantized to the load's `--quantize` format, or held as f32 without one).
+    pub merge: bool,
 }
 
 impl Adapter {
+    pub fn merged(mut self) -> Adapter {
+        self.merge = true;
+        self
+    }
+
     pub fn bytes(&self) -> usize {
         self.updates.values().map(|l| l.bytes()).sum()
     }

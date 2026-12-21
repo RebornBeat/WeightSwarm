@@ -222,6 +222,12 @@ async fn a_conversation_that_extends_an_earlier_one_reuses_its_cache() {
     assert_eq!(a["choices"][0]["text"], b["choices"][0]["text"]);
     let metrics = json(&request(f.addr, &get("/metrics")).await);
     assert!(metrics["requests"].as_u64().unwrap() >= 3 && metrics["generated_tokens"].as_u64().unwrap() > 0);
+    // the same counters in Prometheus text form
+    let prom = request(f.addr, &get("/metrics/prometheus")).await;
+    assert!(prom.headers.contains("text/plain"), "{}", prom.headers);
+    assert!(prom.body.contains("# TYPE weightswarm_generated_tokens_total counter"));
+    let line = prom.body.lines().find(|l| l.starts_with("weightswarm_generated_tokens_total ")).unwrap();
+    assert_eq!(line.split(' ').nth(1).unwrap().parse::<u64>().unwrap(), metrics["generated_tokens"].as_u64().unwrap());
 }
 
 #[tokio::test]

@@ -38,6 +38,9 @@ struct Cli {
     /// With --stream-budget: memory for the expert cache of mixture-of-experts models (default: the stream budget).
     #[arg(long, global = true, value_parser = parse_size)]
     expert_budget: Option<u64>,
+    /// Fold --adapter into the weights at load time instead of applying it on every token.
+    #[arg(long, global = true)]
+    merge_adapter: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -322,6 +325,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DeltaCmd,
     },
+    /// Check this machine and store: CPU kernels, memory, disk, stored models, what a model would need.
+    Doctor,
     /// The acceleration-lever registry: what exists, what applies, what is built.
     Levers {
         /// all | implemented | partial | planned | out-of-scope
@@ -837,12 +842,63 @@ async fn quantize_model(
     ))
 }
 
+/// Free bytes on the filesystem holding `path` (POSIX `df`), if it can be read.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
+}
+
+fn meminfo_kib(key: &str) -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo").ok()?.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn gib(b: u64) -> String {
+    format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+}
+
+fn doctor_report(home: &Path, store: &ObjectStore) -> Result<String> {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    writeln!(o, "weightswarm {} — doctor", env!("CARGO_PKG_VERSION")).ok();
+    writeln!(o, "home        {}", home.display()).ok();
+    writeln!(o, "threads     {threads}").ok();
+    let simd = ws_quant::simd::simd_active();
+    #[cfg(target_arch = "x86_64")]
+    let cpu = format!("avx2 {} · fma {} · f16c {}", is_x86_feature_detected!("avx2"), is_x86_feature_detected!("fma"), is_x86_feature_detected!("f16c"));
+    #[cfg(not(target_arch = "x86_64"))]
+    let cpu = std::env::consts::ARCH.to_string();
+    writeln!(o, "kernels     {} ({cpu})", if simd { "AVX2+FMA" } else { "portable (results are identical, only slower)" }).ok();
+    match (meminfo_kib("MemTotal:"), meminfo_kib("MemAvailable:")) {
+        (Some(t), Some(a)) => writeln!(o, "memory      {} total, {} available", gib(t * 1024), gib(a * 1024)).ok(),
+        _ => writeln!(o, "memory      unknown on this platform").ok(),
+    };
+    match free_bytes(home) {
+        Some(f) => writeln!(o, "disk        {} free where the store lives", gib(f)).ok(),
+        None => writeln!(o, "disk        free space unknown").ok(),
+    };
+    let objects = store.list_objects()?;
+    let stored: u64 = objects.iter().map(|(_, n, _)| *n).sum();
+    let manifests = store.list_manifests()?;
+    writeln!(o, "store       {} objects, {} on disk, {} manifests", objects.len(), gib(stored), manifests.len()).ok();
+    for (_, env) in &manifests {
+        let m = &env.manifest;
+        writeln!(o, "  model     {} {}  {} · {} files", m.name, m.revision, gib(m.total_size()), m.files.len()).ok();
+    }
+    if let (Some(a), true) = (meminfo_kib("MemAvailable:"), !manifests.is_empty()) {
+        writeln!(o, "advice      models larger than {} available memory need `--stream-budget` (layer streaming) or `--quantize q4_0`/`q8_0`", gib(a * 1024)).ok();
+    }
+    Ok(o)
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let home = cli.home.clone().unwrap_or_else(ws_store::fsutil::default_home);
     let store = ObjectStore::open(&home)?;
 
     let ctx = cli.ctx;
     let expert_budget = cli.expert_budget;
+    let merge_adapter = cli.merge_adapter;
     match cli.cmd {
         Cmd::Import { path, name, revision, license, source, copy, sign, no_pin } => {
             let path = path.canonicalize()?;
@@ -1116,7 +1172,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::run(&provider, run_cmd::RunArgs { ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await?, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+            run_cmd::run(&provider, run_cmd::RunArgs { ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await?, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
         }
 
         Cmd::Tokenize { reference, text, bos, tokenizer } => {
@@ -1128,20 +1184,20 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads, adapter } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await? } }).await?;
+            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await? } }).await?;
         }
 
         Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            let adapter = run_cmd::open_adapter(&store, adapter.as_deref()).await?;
+            let adapter = run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await?;
             run_cmd::chat(&provider, run_cmd::ChatArgs { system, max_new, temperature, top_k, top_p, seed, kv, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, ctx, expert_budget, adapter } }).await?;
         }
 
         Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await? } }).await?;
+            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await? } }).await?;
         }
 
         Cmd::Delta { cmd } => match cmd {
@@ -1175,6 +1231,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
+
+        Cmd::Doctor => {
+            print!("{}", doctor_report(&home, &store)?);
+        }
 
         Cmd::Levers { filter, for_model, json } => {
             let text = match for_model {

@@ -509,6 +509,22 @@ impl Server {
                 write_json(stream, 200, &json!({"requests": m.requests, "rejected_busy": m.rejected_busy, "prompt_tokens": m.prompt_tokens, "reused_prefix_tokens": m.reused_prefix_tokens, "generated_tokens": m.generated_tokens})).await;
                 Ok(())
             }
+            ("GET", "/metrics/prometheus") => {
+                let m = self.metrics();
+                let mut body = String::new();
+                for (name, help, v) in [
+                    ("weightswarm_requests_total", "Completion requests accepted.", m.requests),
+                    ("weightswarm_rejected_busy_total", "Requests refused because every slot was busy.", m.rejected_busy),
+                    ("weightswarm_prompt_tokens_total", "Prompt tokens received.", m.prompt_tokens),
+                    ("weightswarm_reused_prefix_tokens_total", "Prompt tokens served from the shared prefix cache.", m.reused_prefix_tokens),
+                    ("weightswarm_generated_tokens_total", "Tokens generated.", m.generated_tokens),
+                ] {
+                    body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}\n"));
+                }
+                write_head(stream, 200, &[("content-type", "text/plain; version=0.0.4"), ("content-length", &body.len().to_string())]).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+                Ok(())
+            }
             ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
                 let chat = path.ends_with("chat/completions");
                 let v: Value = serde_json::from_slice(&req.body).map_err(|e| api_err(400, "invalid_request_error", format!("invalid JSON: {e}")))?;
@@ -591,7 +607,7 @@ impl Server {
                     Ok(())
                 }
             }
-            (_, "/health" | "/v1/models" | "/metrics" | "/v1/completions" | "/v1/chat/completions") => Err(api_err(405, "invalid_request_error", "method not allowed")),
+            (_, "/health" | "/v1/models" | "/metrics" | "/metrics/prometheus" | "/v1/completions" | "/v1/chat/completions") => Err(api_err(405, "invalid_request_error", "method not allowed")),
             _ => Err(api_err(404, "invalid_request_error", format!("no such endpoint: {path}"))),
         }
     }

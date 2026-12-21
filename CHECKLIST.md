@@ -267,7 +267,7 @@ Several "planned" items are now *buildable on CPU* because a runtime exists: 4, 
   (LayerNorm + parallel residual), Mamba/SSM, MLA (DeepSeek). Each family = naming + a few arch flags + a reference test.
 - [~] **A6. Mistral and Gemma 2 verified with tiny random checkpoints** (real-checkpoint runs still pending). Original note: (needs RAM: use a bf16 reference; Gemma-2-2B ≈5 GB bf16).
   Mistral v0.1 has a 4096 sliding window that is currently ignored (correct below 4096 tokens).
-- [ ] **A7. Real LoRA test** with a published PEFT adapter; merge-on-load option; per-request adapters in the server.
+- [~] **A7. Merge-on-load is DONE** (`--merge-adapter`: updates are folded into the base matrices at load, re-quantized to `--quantize`; equals the side path within 1e-4, tested). Open: a real published PEFT adapter test (needs a base model + adapter download); per-request adapters in the server (needs a model variant per adapter or a batched side-path).
 - [~] **A8. Self-speculative early-exit drafter (lever 4: `ModelLm::early_exit`, exactness tested), hidden-state interface (97: `Model::forward_hidden`), tokenizer warm-up in parallel with weight loading (61) are done.** Still open: lookahead/Jacobi decoding (28), prefill/decode profile selection (100), trained exit heads (needs training).
 - [ ] **A9. Muse Glimmer on a real file**: (1) `weightswarm import` of the GGUF + the repo's `tokenizer.json` (pass `--tokenizer`),
   (2) `check` the first-token logits vs a reference if one becomes available (llama.cpp or a >64 GB machine), (3) run with
@@ -300,7 +300,7 @@ Several "planned" items are now *buildable on CPU* because a runtime exists: 4, 
 
 - [ ] Packaging: `cargo install`/binaries per OS, systemd unit, Windows/macOS builds (the code is portable Rust; AVX2 paths are gated; `O_DIRECT` has fallbacks — untested off Linux).
 - [ ] A real model catalog + curation list (which models, tiers, budgets); licence checks at ingestion; signing keys.
-- [ ] Observability: Prometheus-style `/metrics` (a JSON `/metrics` exists), tracing configuration, `weightswarm doctor`.
+- [~] Observability: DONE — `/metrics/prometheus` (text exposition), JSON `/metrics`, `weightswarm doctor` (kernels, memory, disk, store, models). Open: tracing configuration, swarm-side metrics endpoint.
 - [ ] Security review (`code-review`/`security-review` skills): HTTP server exposure, API-key handling, path traversal in importer, decompression-bomb limits (done for rANS), QUIC cert pinning, DoS limits.
 - [ ] Documentation: user guide, operator guide, API reference for the OpenAI-compatible endpoints and the C ABI.
 
