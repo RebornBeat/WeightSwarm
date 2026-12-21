@@ -26,7 +26,7 @@ covered by `cargo test --workspace` and `cargo clippy --workspace
 | `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management, serving scheduler (chunked prefill, SLO-aware admission) with a simulator |
 | `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override; NUMA/PCIe topology, RAPL energy metering, exact multi-GPU partitioning, model cascades |
 | `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
-| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, OpenAI-compatible HTTP server with streaming and engine pooling. Verified against an independent naive reference implementation |
+| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, continuous-batching engine (one weight pass serves every active request; bounded prefill slices; prefix-cache reuse), Gemma 1/2/3 and Llama/Mistral architectures, GGUF self-describing configs and tokenizers, OpenAI-compatible HTTP server with streaming. Verified against an independent naive reference implementation |
 | `ws-cli` | The `weightswarm` binary |
 
 ## Using it

@@ -60,6 +60,8 @@ pub struct Server {
     /// Exposed so embedders (and tests) can reserve capacity.
     pub slots: Arc<Semaphore>,
     pool: Mutex<Vec<Engine>>,
+    /// Submission side of the continuous-batching worker (plain decoding only).
+    batch_tx: Mutex<Option<std::sync::mpsc::Sender<crate::batch::Request>>>,
     counters: [AtomicU64; 5],
     next_id: AtomicU64,
 }
@@ -224,7 +226,7 @@ enum Event {
 impl Server {
     pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, cfg: ServerConfig) -> Arc<Server> {
         let slots = Arc::new(Semaphore::new(cfg.max_concurrent.max(1)));
-        Arc::new(Server { model, tokenizer, cfg, slots, pool: Mutex::new(Vec::new()), counters: Default::default(), next_id: AtomicU64::new(1) })
+        Arc::new(Server { model, tokenizer, cfg, slots, pool: Mutex::new(Vec::new()), batch_tx: Mutex::new(None), counters: Default::default(), next_id: AtomicU64::new(1) })
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -266,8 +268,143 @@ impl Server {
         }
     }
 
+    /// Starts (once) the thread that owns the batch engine: it admits queued
+    /// requests, runs one batched step at a time and mirrors the engine's
+    /// counters into the server's metrics. It exits when the server is dropped.
+    fn batch_sender(self: &Arc<Self>) -> std::sync::mpsc::Sender<crate::batch::Request> {
+        let mut g = self.batch_tx.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = g.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<crate::batch::Request>();
+        let weak = Arc::downgrade(self);
+        let model = self.model.clone();
+        let cfg = crate::batch::BatchConfig { max_seqs: self.cfg.max_concurrent.max(1), kv: self.cfg.kv, ..Default::default() };
+        std::thread::spawn(move || {
+            let mut engine = crate::batch::BatchEngine::new(model, cfg);
+            let mut seen = crate::batch::BatchStats::default();
+            loop {
+                // pull in everything that has arrived; sleep only when there is nothing to do
+                loop {
+                    match rx.try_recv() {
+                        Ok(r) => engine.submit(r),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                if !engine.has_work() {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(r) => engine.submit(r),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if weak.strong_count() == 0 {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    continue;
+                }
+                let info = engine.step();
+                let Some(server) = weak.upgrade() else { return };
+                let st = &engine.stats;
+                server.bump(2, st.prompt_tokens - seen.prompt_tokens);
+                server.bump(3, st.reused_prefix_tokens - seen.reused_prefix_tokens);
+                server.bump(4, st.generated_tokens - seen.generated_tokens);
+                seen = st.clone();
+                // every active sequence is paused on a slow client: do not spin
+                if info.decoded == 0 && info.prefill_tokens == 0 && info.finished == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        *g = Some(tx.clone());
+        tx
+    }
+
+    /// Batched path: submits the request to the shared engine and turns its
+    /// token stream into text events (with stop-string handling) on a task.
+    fn spawn_batched(self: &Arc<Self>, prompt: Vec<u32>, p: Params, permit: tokio::sync::OwnedSemaphorePermit) -> mpsc::Receiver<Event> {
+        let (out_tx, out_rx) = mpsc::channel::<Event>(64);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<crate::batch::Ev>(64);
+        struct TokioSink(mpsc::Sender<crate::batch::Ev>);
+        impl crate::batch::Sink for TokioSink {
+            fn ready(&self) -> bool {
+                self.0.capacity() > 0
+            }
+            fn closed(&self) -> bool {
+                self.0.is_closed()
+            }
+            fn send(&mut self, ev: crate::batch::Ev) -> crate::batch::Sent {
+                match self.0.try_send(ev) {
+                    Ok(()) => crate::batch::Sent::Ok,
+                    Err(mpsc::error::TrySendError::Full(_)) => crate::batch::Sent::Full,
+                    Err(mpsc::error::TrySendError::Closed(_)) => crate::batch::Sent::Closed,
+                }
+            }
+        }
+        let stop_ids = self.stop_ids();
+        let prompt_len = prompt.len();
+        let request = crate::batch::Request { prompt, params: GenParams { max_new: p.max_tokens, stop: stop_ids.clone() }, sampler: p.sampler.clone(), sink: Box::new(TokioSink(ev_tx)) };
+        if self.batch_sender().send(request).is_err() {
+            let _ = out_tx.try_send(Event::Failed("the batch worker is not running".into()));
+            return out_rx;
+        }
+        let tokenizer = self.tokenizer.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut detok = Detok::new(tokenizer, p.stop.clone());
+            let mut completion = 0usize;
+            let mut stopped_early = false;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    crate::batch::Ev::Token(t) => {
+                        completion += 1;
+                        if stop_ids.contains(&t) {
+                            continue; // the Done event that follows carries the reason
+                        }
+                        let piece = detok.push(t);
+                        if !piece.is_empty() && out_tx.send(Event::Text(piece)).await.is_err() {
+                            return; // client gone: dropping ev_rx cancels the sequence
+                        }
+                        if detok.stopped {
+                            stopped_early = true;
+                            break; // dropping ev_rx tells the engine to stop
+                        }
+                    }
+                    crate::batch::Ev::Done(f) => {
+                        let tail = detok.finish();
+                        if !tail.is_empty() {
+                            let _ = out_tx.send(Event::Text(tail)).await;
+                        }
+                        let finish = match f {
+                            crate::batch::Finish::Stop => "stop",
+                            crate::batch::Finish::Length => "length",
+                        };
+                        let _ = out_tx.send(Event::Done { finish, prompt_tokens: prompt_len, completion_tokens: completion }).await;
+                        return;
+                    }
+                    crate::batch::Ev::Failed(m) => {
+                        let _ = out_tx.send(Event::Failed(m)).await;
+                        return;
+                    }
+                }
+            }
+            if stopped_early {
+                let tail = detok.finish();
+                if !tail.is_empty() {
+                    let _ = out_tx.send(Event::Text(tail)).await;
+                }
+                let _ = out_tx.send(Event::Done { finish: "stop", prompt_tokens: prompt_len, completion_tokens: completion }).await;
+            }
+        });
+        out_rx
+    }
+
     /// Runs generation on a blocking thread, sending text events as they become safe to release.
     fn spawn_generation(self: &Arc<Self>, prompt: Vec<u32>, p: Params, permit: tokio::sync::OwnedSemaphorePermit) -> mpsc::Receiver<Event> {
+        if self.cfg.speculative.is_none() {
+            return self.spawn_batched(prompt, p, permit);
+        }
         let (tx, rx) = mpsc::channel::<Event>(64);
         let me = self.clone();
         tokio::task::spawn_blocking(move || {

@@ -176,7 +176,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(11, "Runtime/kernel/backend auto-selection", Ly::Kernel, S::Core, P, "ws-infer::planner (priors); real backend benchmarking needs runtimes", [Gpu]),
     lever!(12, "Kernel autotuning and graph capture", Ly::Kernel, S::External, P, "ws-foundry::search (CPU kernel autotuning); graph capture needs a GPU runtime", [Gpu]),
     lever!(13, "Warm compiled runtime state", Ly::Kernel, S::Core, L, "needs runtime integration", [Gpu]),
-    lever!(14, "Continuous batching and chunked prefill", Ly::Orchestration, S::External, P, "ws-workflow::sched (chunked prefill policy + simulator); the runtime applies the plan", [Concurrent]),
+    lever!(14, "Continuous batching and chunked prefill", Ly::Orchestration, S::External, I, "ws-runtime::batch (continuous batching, bounded chunked prefill, one weight pass per step) serving ws-runtime::server", [Concurrent]),
     lever!(15, "Workload-aware request scheduling", Ly::Orchestration, S::Core, P, "ws-workflow::sched (SLO-aware policy + simulator); the runtime applies the plan", [Concurrent]),
     lever!(16, "Joint model+draft+adapter resident-set solver", Ly::Memory, S::Core, I, "ws-workflow::residency", []),
     lever!(17, "Model/device topology mapping", Ly::Hardware, S::Core, I, "ws-infer::topology (nvidia-smi topo matrix, NUMA cpulists, best GPU group)", [Gpu]),

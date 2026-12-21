@@ -435,7 +435,7 @@ mod tests {
         let prompts: Vec<Vec<u32>> = (0..5).map(|i| prompt(8 + i, 30 + i as u64)).collect();
         let sinks: Vec<Collect> = (0..5).map(|_| Collect::default()).collect();
         for (p, s) in prompts.iter().zip(&sinks) {
-            be.submit(req(p.clone(), 12, s));
+            be.submit(req(p.clone(), 6, s));
         }
         let info = be.step();
         assert_eq!((info.active, info.waiting), (2, 3), "only max_seqs run at once");
