@@ -14,7 +14,7 @@ Companion docs: `CHECKLIST.md` (ledger of findings, verified results and remaini
 | Crate | Responsibility |
 |---|---|
 | `ws-core` | Content ids (BLAKE3), frozen-format content-defined chunker, manifests (deterministic, validated, path-safe), Ed25519 signing, safetensors + GGUF parsers, importer that cuts chunks on tensor boundaries |
-| `ws-store` | Crash-safe on-disk object store (L3), zero-copy link index over the user's own files, RAM LRU (L2), `ObjectSource` abstraction, GC with pin-protected eviction |
+| `ws-store` | Crash-safe on-disk object store (L3), zero-copy link index over the user's own files, RAM LRU (L2), `ObjectSource` abstraction, GC with pin-protected eviction, **web seeds** (HTTPS range sources with token isolation across redirects) |
 | `ws-provider` | The weight provider: verified, single-flight, priority-laned (inference › prefetch › background › seeding) tensor streaming with deadlines, cancellation, residency states, prefetch, verify and exact export |
 | `ws-ffi` | C ABI (`include/weightswarm.h`) for llama.cpp-style runtimes; tested with real C compiled against the header |
 | `ws-erasure` | Reed-Solomon over GF(2^16) with Merkle-committed, self-verifying fragments (so a bad fragment is rejected *before* it can poison a decode) |
@@ -28,7 +28,7 @@ Companion docs: `CHECKLIST.md` (ledger of findings, verified results and remaini
 | `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management, serving scheduler (chunked prefill, SLO-aware admission) with a simulator |
 | `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override; NUMA/PCIe topology, RAPL energy metering, exact multi-GPU partitioning, model cascades |
 | `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
-| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, continuous-batching engine (one weight pass serves every active request; bounded prefill slices; prefix-cache reuse), Gemma 1/2/3 and Llama/Mistral architectures, GGUF self-describing configs and tokenizers, layer streaming for models larger than memory (budgeted LRU with read-ahead; batching shares each layer fetch across requests), JSON-constrained decoding (`response_format: json_object`), OpenAI-compatible HTTP server with streaming. Verified against an independent naive reference implementation |
+| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, continuous-batching engine (one weight pass serves every active request; bounded prefill slices; prefix-cache reuse), Gemma 1/2/3 and Llama/Mistral architectures, GGUF self-describing configs and tokenizers, Qwen 2/3, Phi-3 (fused projections, LongRoPE, partial rotary) and Muse Glimmer decoders, **mixture-of-experts** (Qwen2/3-MoE, Mixtral, Granite-MoE, ggml stacked experts; experts streamed through a GDSF cache with learned read-ahead), IQ4_NL/IQ4_XS and K-quant readers, layer streaming for models larger than memory (budgeted LRU with read-ahead; batching shares each layer fetch across requests), JSON-constrained decoding (`response_format: json_object`), OpenAI-compatible HTTP server with streaming. Verified against an independent naive reference implementation |
 | `ws-cli` | The `weightswarm` binary |
 
 ## Using it
@@ -46,8 +46,13 @@ weightswarm node --listen 0.0.0.0:7447 --seed <id>@host:7447 --lan   # serve and
 weightswarm pull <manifest-root> --seed <id>@host:7447               # fetch a model from peers
 weightswarm publish llama3@f16 --seed … --k 4 --n 8 --sign key       # erasure-code and diffuse
 
+# models behind HTTPS (no local copy needed; every chunk is hash-verified)
+weightswarm import-hf Qwen/Qwen2.5-0.5B --include '*.safetensors' --include '*.json'   # token from $HF_TOKEN
+weightswarm import-url weights=https://host/model.gguf config.json=https://host/config.json --name m
+#   add --copy to keep chunks on disk; without it only the manifest is stored (disks too small for the model)
+
 # run models (CPU)
-weightswarm run <ref> --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
+weightswarm run <ref> [--ctx 4096] [--stream-budget 4GiB --expert-budget 2GiB] --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
 weightswarm run/chat/serve/check <ref> --adapter <lora-ref>                # apply a stored LoRA adapter
 weightswarm chat <ref> [--system "..."]                            # interactive, keeps its cache between turns
 weightswarm serve <ref> --addr 127.0.0.1:8080 [--api-key K]   # OpenAI-compatible API

@@ -11,6 +11,7 @@ mod expertpack;
 mod foundry_cmd;
 mod plan_cmd;
 mod run_cmd;
+mod web_cmd;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -125,6 +126,40 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Register a model that lives behind HTTPS (a web seed): the file is streamed once to build its
+    /// manifest; afterwards chunks are fetched from the origin on demand, verified like any other source.
+    ImportUrl {
+        /// `NAME=URL` or a bare URL (its last path segment names the file). Repeat for several files.
+        #[arg(required = true)]
+        files: Vec<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "web")]
+        revision: String,
+        #[arg(long)]
+        license: Option<String>,
+        /// Environment variable holding a bearer token for the origin (the token itself is never stored).
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Keep the chunks on disk as they are read (default: store only the manifest, for disks too small for the model).
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Register files of a Hugging Face repository as a web seed (see import-url).
+    ImportHf {
+        repo: String,
+        /// Files to include: exact names or `*.suffix` patterns (default: all).
+        #[arg(long = "include")]
+        include: Vec<String>,
+        #[arg(long, default_value = "main")]
+        revision: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "HF_TOKEN")]
+        token_env: String,
+        #[arg(long)]
+        copy: bool,
+    },
     /// Generate text from a stored Llama-family model on the CPU.
     Run {
         reference: String,
@@ -856,6 +891,31 @@ async fn run(cli: Cli) -> Result<()> {
                 if copy { format!("copied ({} new)", human(after.bytes - before.bytes)) } else { "linked (zero-copy, served from original files)".into() }
             );
             println!("signatures  {}", env.signatures.len());
+            println!("time        {:.2}s", started.elapsed().as_secs_f64());
+        }
+
+        Cmd::ImportUrl { files, name, revision, license, token_env, copy } => {
+            let files = files.iter().map(|f| web_cmd::parse_file_arg(f)).collect::<Result<Vec<_>>>()?;
+            let started = Instant::now();
+            let r = web_cmd::import(&store, web_cmd::WebImport { files, name, revision, license, token_env, copy, created_unix: now_unix() })?;
+            let m = &r.manifest;
+            println!("root        {}", r.root);
+            println!("model       {}@{}", m.name, m.revision);
+            println!("files       {} ({})", m.files.len(), human(m.total_size()));
+            println!("tensors     {}", m.tensors.len());
+            println!("mode        web seed ({})", if copy { "chunks kept on disk" } else { "nothing stored but the manifest" });
+            println!("time        {:.2}s", started.elapsed().as_secs_f64());
+        }
+
+        Cmd::ImportHf { repo, include, revision, name, token_env, copy } => {
+            let files = web_cmd::hf_files(&repo, &revision, &include, Some(&token_env))?;
+            println!("files       {} from {repo}@{revision}", files.len());
+            let name = name.unwrap_or_else(|| repo.rsplit('/').next().unwrap_or(&repo).to_string());
+            let started = Instant::now();
+            let r = web_cmd::import(&store, web_cmd::WebImport { files, name, revision: revision.clone(), license: None, token_env: Some(token_env), copy, created_unix: now_unix() })?;
+            println!("root        {}", r.root);
+            println!("size        {}", human(r.manifest.total_size()));
+            println!("tensors     {}", r.manifest.tensors.len());
             println!("time        {:.2}s", started.elapsed().as_secs_f64());
         }
 

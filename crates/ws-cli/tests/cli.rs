@@ -929,3 +929,52 @@ fn an_imported_lora_adapter_changes_the_model_it_is_applied_to() {
     assert!(plain.iter().zip(&adapted).any(|(a, b)| (a - b).abs() > 1e-4), "{plain:?} vs {adapted:?}");
     assert!(e.fail(&["check", "lbase", "--tokens", "1", "--heads", "4", "--adapter", "nonexistent"]).contains("nonexistent"));
 }
+
+#[test]
+fn a_model_imported_from_a_url_runs_without_a_local_copy() {
+    use std::collections::HashMap;
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let corpus = "the quick brown fox jumps over the lazy dog. ".repeat(12);
+    let tok = ws_runtime::Tokenizer::train(&corpus, 180, &["<|endoftext|>"]).unwrap();
+    let cfg = ws_runtime::Config { vocab: tok.vocab_size(), ..tiny_config() };
+    let config_json = format!(r#"{{"vocab_size":{},"hidden_size":{},"num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},"intermediate_size":{}}}"#, cfg.vocab, cfg.dim, cfg.layers, cfg.heads, cfg.kv_heads, cfg.ffn);
+    let files: HashMap<String, Vec<u8>> = HashMap::from([
+        ("model.safetensors".to_string(), random_tensors(&cfg, 9, Scheme::Hf).safetensors("F32")),
+        ("tokenizer.json".to_string(), tok.to_hf_json().into_bytes()),
+        ("config.json".to_string(), config_json.clone().into_bytes()),
+    ]);
+    let origin = ws_store::web::testing::serve(files.clone(), None, None);
+
+    // the same model imported locally is the reference
+    let local = env();
+    let dir = local.work.path().join("m");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, b) in &files {
+        std::fs::write(dir.join(n), b).unwrap();
+    }
+    let imp = local.ok(&["import", dir.to_str().unwrap(), "--name", "m", "--revision", "r1"]);
+    let local_files = imp.lines().find(|l| l.starts_with("files ")).unwrap().to_string();
+
+    let web = env();
+    let urls: Vec<String> = files.keys().map(|n| format!("{n}=http://{}/{n}", origin.addr)).collect();
+    let mut args = vec!["import-url"];
+    args.extend(urls.iter().map(String::as_str));
+    args.extend(["--name", "m", "--revision", "r1"]);
+    let out = web.ok(&args);
+    // timestamps and provenance differ, but the files (hence every chunk id) are the same
+    assert_eq!(out.lines().find(|l| l.starts_with("files ")).unwrap(), local_files);
+    assert!(out.contains("nothing stored but the manifest"), "{out}");
+    let store_bytes: u64 = dir_bytes(web.home.path());
+    assert!(store_bytes < 100_000, "no model bytes may be stored locally, found {store_bytes}");
+
+    let run = |e: &Env| e.ok(&["run", "m", "--prompt", "the quick", "--max-new", "8", "--temperature", "0"]);
+    let body = |s: String| s.lines().filter(|l| !l.starts_with("loaded") && !l.starts_with("model")).collect::<Vec<_>>().join("\n");
+    assert_eq!(body(run(&web)), body(run(&local)), "running from the web seed gives the local model's text");
+    let after = dir_bytes(web.home.path());
+    assert!(after < 100_000, "and still nothing was cached on disk: {after}");
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { dir_bytes(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)
+}

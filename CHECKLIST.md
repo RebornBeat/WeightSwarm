@@ -9,8 +9,8 @@ Legend: **[x]** done and tested · **[~]** partly done (the gap is stated) ·
 **[ ]** not done · **[!]** needs something this machine lacks (GPU, big disk, many
 hosts, a decision from the owner).
 
-Last updated: 2026-12-21. Workspace: 18 crates, ~35k lines of Rust, ~85 commits,
-~510 tests, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+Last updated: 2026-12-21 (after MoE, web seeds, Phi-3). Workspace: 18 crates, ~38k lines of Rust, ~95 commits,
+~535 tests, `cargo clippy --workspace --all-targets -- -D warnings` clean.
 
 ---
 
@@ -60,7 +60,9 @@ top-1 and same greedy text), Q4_0 (top-1 unchanged), layer streaming with a smal
 budget (same text), `chat`, speed (Gemma 270M ≈ 10 tok/s, Llama 1B ≈ 2.5 tok/s bf16,
 Qwen 0.5B ≈ 8 tok/s on a 4-core i5-7200U).
 
-**Not yet verified on a real file:** Mistral, Gemma 2, Gemma 1, Q2_K/Q3_K/Q5_K/Q8_0/
+**Verified with tiny random checkpoints** (`scripts/verify_tiny.py`, relative tolerance 2e-4 of the logit spread, three sequence lengths incl. one past the sliding window): Mistral (`yujiepan/mistral-tiny-random`), Gemma 2 (`yujiepan/gemma-2-tiny-random`: soft-caps, alternating windows, post-norms), Gemma 3 text (`katuni4ka/tiny-random-gemma3-text`) — all PASS. Phi-3 (`yujiepan/phi-3-tiny-random`) was implemented afterwards and awaits its re-run.
+
+**Not yet verified on a real file:** Gemma 1, Q2_K/Q3_K/Q5_K/Q8_0/
 Q4_0/Q4_1/F16 GGUF files (the loop that would have checked them was stopped by the
 owner; the decoders are checked against hand-packed blocks only), LoRA on a real
 adapter, the real Muse Glimmer 30B, JSON mode with a real model, the HTTP server
@@ -159,6 +161,31 @@ harness refuses `rm` with globs and anything touching the owner's HF cache.
 
 ---
 
+**F-12 Tiny random checkpoints are the cheap way to verify an architecture.** Hugging Face and
+community accounts publish few-MB random-weight models of nearly every architecture
+(`yujiepan/*-tiny-random`, `hf-internal-testing/tiny-random-*`, `katuni4ka/tiny-random-*`,
+`hf-tiny-v2/*`). Their forward pass is exactly the architecture's, so logits compared with
+transformers prove the implementation without downloading a real model (tolerance relative
+to the logit spread, since random weights give small logits). Candidates for the remaining
+families: `yujiepan/mixtral-tiny-random`, `yujiepan/qwen3-moe-tiny-random`,
+`hf-tiny-v2/tiny-random-Qwen2MoeForCausalLM`, `hf-tiny-v2/tiny-random-OlmoeForCausalLM`,
+`katuni4ka/tiny-random-granite-moe`, `yujiepan/phi-3-tiny-random`.
+
+**F-13 Web seeds.** A model can be imported from HTTPS without keeping a copy: the file is
+streamed once to build the manifest, afterwards the provider fetches chunks by `Range`
+request and verifies each hash. The bearer token is read from an environment variable at
+request time (only its *name* is stored) and is sent to the origin host only — redirects to
+a CDN host are followed without it. Hugging Face needs this: `resolve/` URLs redirect to a
+signed CDN URL.
+
+**F-14 LongRoPE (Phi-3) factor choice** follows llama.cpp: short factors when the
+*configured context* is within the original window, long factors beyond it (`--ctx`);
+transformers instead decides per forward call from the actual sequence length. Attention
+scaling `sqrt(1+ln(max/orig)/ln(orig))` applies to rotated queries and keys. The CLI's
+default context (min(model, 8192)) therefore selects the long factors for 128k Phi-3.
+
+---
+
 ## 3. What is built — by roadmap phase (`Roadmap.md`)
 
 | Phase | Status | Where | Evidence |
@@ -173,7 +200,7 @@ harness refuses `rm` with globs and anything touching the owner's HF cache.
 | 7 Execution planner (WSEP) | [x] | `ws-infer` (hardware probe, roofline, objectives, plan --explain) | planner tests, `weightswarm plan` |
 | 8 Quantization tournament | [x] | `ws-quant` (formats, exact DP allocation, GGUF writer, tournament, derive planner) | tests; `quantize --budget` |
 | 9 Speculative portfolio | [x] | `ws-spec`; runtime speculative decoding | distribution-preservation test; runtime greedy-equality tests |
-| 10 MoE expert engine | [~] | `ws-moe` (packs, GDSF cache, predictors, prefetch, sim) | policy/simulator only — **no MoE forward pass in the runtime** (§5-A) |
+| 10 MoE expert engine | [x] CPU | `ws-moe` policies + `ws-runtime` MoE forward (Qwen2/3-MoE, Mixtral, Granite-MoE, ggml stacked experts), `StreamedExperts` (GDSF cache, learned read-ahead, no duplicate reads) | reference-checked in four layouts; streaming tests count reads |
 | 11 Memory / KV / context | [x] | `ws-kv`, runtime KV cache (f32/Q8_0), prefix reuse | tests |
 | 12 Multi-model workflow | [x] | `ws-workflow` (resident-set solver, handover, predict, adapters, scheduler) | exact-solver tests, simulator |
 | 13 Model-family taxonomy + MEB | [x] | `ws-foundry::meb` | tests |
@@ -216,24 +243,24 @@ Several "planned" items are now *buildable on CPU* because a runtime exists: 4, 
 
 ### A. Runtime capabilities still missing (CPU-buildable — do these next)
 
-- [ ] **A1. IQ4_NL and IQ4_XS decoders** (F-5). IQ4_NL: 32-weight blocks, f16 `d` + 16 nibble bytes indexing the table
+- [x] **A1. IQ4_NL and IQ4_XS decoders** (done; hand-packed-block tests; real-file check still pending) (F-5). IQ4_NL: 32-weight blocks, f16 `d` + 16 nibble bytes indexing the table
   `[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113]`, value = d·table[nibble]. IQ4_XS: 256-weight
   super-blocks with `d`, `scales_h:u16`, `scales_l[4]`, `qs[128]`, same table, 6-bit sub-block scales
   `ls = (scales_l nibble | ((scales_h>>2ib)&3)<<4) - 32`. Verify against transformers-from-GGUF on
   `gemma-3-270m-it-IQ4_NL/IQ4_XS` (each ≈240 MB). IQ1/IQ2/IQ3 families need ggml's grid tables (large) — decide whether to port.
 - [ ] **A2. Verify remaining GGUF formats on a real file** (Q2_K, Q3_K_M-without-IQ, Q5_K_M, Q6_K, Q8_0, Q4_0, Q4_1, F16) with
   `scripts/verify_gguf.py` using a venv (`F-11`), one 250 MB file at a time (`unsloth/gemma-3-270m-it-GGUF`, `ggml-org/gemma-3-270m-GGUF`).
-- [ ] **A3. MoE forward pass** (Qwen3-MoE, Mixtral, OLMoE, Granite-MoE): router (top-k softmax, optional norm), per-expert SwiGLU,
+- [x] **A3. MoE forward pass** (done and reference-tested; remaining: real checkpoint check, OLMoE (whole-projection QK-norm), transformers-v5 fused `experts.gate_up_proj` layout, GGUF Mixtral check on a real file, DeepSeek MLA/shared-expert routing). Original note: (Qwen3-MoE, Mixtral, OLMoE, Granite-MoE): router (top-k softmax, optional norm), per-expert SwiGLU,
   shared experts, expert tensors stored fused (`[E, ff, hidden]`) or per-expert; GGUF `ffn_gate_exps`. Integrate with `ws-moe`
   (ExpertPack, GDSF cache, predictors, prefetch) so experts stream through the provider — this is the project's core
   thesis and the biggest missing vertical slice. Small test candidates: `ibm-granite/granite-3.0-1b-a400m-base` (≈2.7 GB),
   `allenai/OLMoE-1B-7B` (13 GB — too big for the dev disk without USB).
-- [ ] **A4. Remote ("web-seed") sources**: an `ObjectSource` that serves manifest chunks from an HTTPS URL by range request
+- [x] **A4. Remote ("web-seed") sources** (done: `ws-store::web`, `import-url`, `import-hf`; tested with a local range origin incl. token-redirect isolation; remaining: resumable import, parallel range windows, mirrors/multiple origins, using the swarm as the seed for the same manifest). Original note:: an `ObjectSource` that serves manifest chunks from an HTTPS URL by range request
   (Hugging Face `resolve/` URLs), plus `import-url` that builds the manifest by streaming the file once without storing it.
   Enables running/streaming a model that does not fit on disk, with every chunk hash-verified. Needed for Glimmer-on-small-disk.
-- [ ] **A5. Phi-3/Phi-4 style fused tensors** (`qkv_proj`, `gate_up_proj`), longrope scaling, Granite (multipliers), OLMo, Falcon, GPT-NeoX
+- [~] **A5. Phi-3 fused tensors, LongRoPE and partial rotary are done**; still open: Granite dense (multipliers exist), OLMo, Falcon, GPT-NeoX (LayerNorm + parallel residual), Mamba/SSM, MLA (DeepSeek). Original note: (`qkv_proj`, `gate_up_proj`), longrope scaling, Granite (multipliers), OLMo, Falcon, GPT-NeoX
   (LayerNorm + parallel residual), Mamba/SSM, MLA (DeepSeek). Each family = naming + a few arch flags + a reference test.
-- [ ] **A6. Verify Mistral and Gemma 2 on a real checkpoint** (needs RAM: use a bf16 reference; Gemma-2-2B ≈5 GB bf16).
+- [~] **A6. Mistral and Gemma 2 verified with tiny random checkpoints** (real-checkpoint runs still pending). Original note: (needs RAM: use a bf16 reference; Gemma-2-2B ≈5 GB bf16).
   Mistral v0.1 has a 4096 sliding window that is currently ignored (correct below 4096 tokens).
 - [ ] **A7. Real LoRA test** with a published PEFT adapter; merge-on-load option; per-request adapters in the server.
 - [ ] **A8. Self-speculative / early-exit drafter (lever 4), lookahead decoding (28), tokenizer warm-up (61), prefill/decode

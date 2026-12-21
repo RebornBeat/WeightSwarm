@@ -289,7 +289,9 @@ impl WeightProvider {
     /// A provider over the local store: copied objects and zero-copy links.
     pub fn open_local(store: &ObjectStore, root: &ObjectId, cfg: ProviderConfig) -> Result<Self> {
         let env = store.load_envelope(root)?;
-        let sources = ws_store::local_sources(store)?;
+        let mut sources = ws_store::local_sources(store)?;
+        // a model imported from a URL keeps a web seed: its chunks can be fetched from the origin on demand
+        sources.extend(ws_store::web::web_sources(store, root, &env.manifest)?);
         Self::new(env.manifest, sources, Some(store.clone()), cfg)
     }
 

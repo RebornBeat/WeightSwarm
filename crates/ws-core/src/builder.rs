@@ -113,6 +113,36 @@ fn architecture_from_config(bytes: &[u8]) -> Option<Architecture> {
     Some(arch)
 }
 
+/// Something whose bytes can be read sequentially from any offset: a local file, or a remote object
+/// fetched by range requests. Importing from one reads each byte once for chunking (plus the header
+/// for tensor boundaries).
+pub trait FileSource {
+    fn size(&self) -> u64;
+    /// A reader positioned at `offset`.
+    fn open_at(&self, offset: u64) -> Result<Box<dyn Read + Send>>;
+    /// Where the bytes live on this machine, with the modification time, when they do (enables zero-copy serving).
+    fn local(&self) -> Option<(PathBuf, Option<u128>)> {
+        None
+    }
+}
+
+struct LocalFile(PathBuf);
+
+impl FileSource for LocalFile {
+    fn size(&self) -> u64 {
+        std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0)
+    }
+    fn open_at(&self, offset: u64) -> Result<Box<dyn Read + Send>> {
+        use std::io::Seek;
+        let mut f = File::open(&self.0)?;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        Ok(Box::new(f))
+    }
+    fn local(&self) -> Option<(PathBuf, Option<u128>)> {
+        Some((self.0.clone(), std::fs::metadata(&self.0).ok().and_then(|m| mtime_ns(&m))))
+    }
+}
+
 pub fn import_path(path: &Path, opts: &ImportOptions, sink: &mut dyn ChunkSink) -> Result<ImportResult> {
     let meta = std::fs::metadata(path)?;
     let mut found: Vec<(String, PathBuf)> = Vec::new();
@@ -129,31 +159,36 @@ pub fn import_path(path: &Path, opts: &ImportOptions, sink: &mut dyn ChunkSink) 
         return Err(Error::bad_file(path.display().to_string(), "no importable files found"));
     }
     found.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let sources: Vec<(String, Box<dyn FileSource>)> = found.into_iter().map(|(rel, abs)| (rel, Box::new(LocalFile(abs)) as Box<dyn FileSource>)).collect();
+    import_sources(&sources, opts, sink)
+}
 
+/// Imports a set of named byte sources (relative path → source) into a manifest, feeding every chunk to `sink`.
+pub fn import_sources(found: &[(String, Box<dyn FileSource>)], opts: &ImportOptions, sink: &mut dyn ChunkSink) -> Result<ImportResult> {
+    let mut found: Vec<&(String, Box<dyn FileSource>)> = found.iter().collect();
+    found.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut files = Vec::new();
     let mut sources = Vec::new();
     let mut tensors = Vec::new();
     let mut architecture = Architecture::default();
 
-    for (idx, (rel, abs)) in found.iter().enumerate() {
+    for (idx, (rel, src)) in found.iter().map(|f| (&f.0, &f.1)).enumerate() {
         validate_rel_path(rel)?;
-        let fmeta = std::fs::metadata(abs)?;
-        let size = fmeta.len();
+        let size = src.size();
         let kind = kind_of(rel);
-        let display = abs.display().to_string();
+        let display = src.local().map(|(p, _)| p.display().to_string()).unwrap_or_else(|| rel.clone());
 
         let parsed: Option<ParsedFile> = match kind {
-            FileKind::Safetensors => Some(format::parse_safetensors(BufReader::new(File::open(abs)?), size, &display)?),
-            FileKind::Gguf => Some(format::parse_gguf(BufReader::new(File::open(abs)?), size, &display)?),
+            FileKind::Safetensors => Some(format::parse_safetensors(BufReader::new(src.open_at(0)?), size, &display)?),
+            FileKind::Gguf => Some(format::parse_gguf(BufReader::new(src.open_at(0)?), size, &display)?),
             FileKind::Opaque => None,
         };
 
-        let mut file = File::open(abs)?;
         let mut file_hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
         let mut total = 0u64;
         for (start, end) in format::segment_bounds(size, parsed.as_ref()) {
-            let mut chunker = Chunker::new((&mut file).take(end - start));
+            let mut chunker = Chunker::new(src.open_at(start)?.take(end - start));
             let mut seg_total = 0u64;
             while let Some(chunk) = chunker.next_chunk()? {
                 let id = ObjectId::of(&chunk);
@@ -170,9 +205,11 @@ pub fn import_path(path: &Path, opts: &ImportOptions, sink: &mut dyn ChunkSink) 
         if total != size {
             return Err(Error::bad_file(display, "file changed while it was being imported"));
         }
-        let mut probe = [0u8; 1];
-        if file.read(&mut probe)? != 0 {
-            return Err(Error::bad_file(display, "file grew while it was being imported"));
+        if src.local().is_some() {
+            let mut probe = [0u8; 1];
+            if src.open_at(size)?.read(&mut probe)? != 0 {
+                return Err(Error::bad_file(display, "file grew while it was being imported"));
+            }
         }
 
         let mut metadata = BTreeMap::new();
@@ -195,14 +232,20 @@ pub fn import_path(path: &Path, opts: &ImportOptions, sink: &mut dyn ChunkSink) 
         }
         if rel == "config.json"
             && size <= 1 << 20
-            && let Some(a) = architecture_from_config(&std::fs::read(abs)?)
+            && let Some(a) = architecture_from_config(&{
+                let mut buf = Vec::new();
+                src.open_at(0)?.take(size).read_to_end(&mut buf)?;
+                buf
+            })
         {
             architecture.family = a.family.or(architecture.family.take());
             architecture.parameters.extend(a.parameters);
         }
 
         files.push(FileEntry { path: rel.clone(), kind, size, blake3: file_hasher.finalize().into(), chunks, metadata });
-        sources.push(SourceFile { rel: rel.clone(), abs: abs.clone(), size, mtime_ns: mtime_ns(&fmeta) });
+        if let Some((abs, mtime)) = src.local() {
+            sources.push(SourceFile { rel: rel.clone(), abs, size, mtime_ns: mtime });
+        }
     }
 
     // A tensor name may legitimately repeat across shards only if it is a bug;

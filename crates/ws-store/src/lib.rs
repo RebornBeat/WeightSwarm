@@ -6,6 +6,7 @@ pub mod link;
 pub mod object_store;
 pub mod ram;
 pub mod source;
+pub mod web;
 
 pub use link::LinkIndex;
 pub use object_store::{GcReport, LinkFile, LinkRecord, ObjectStore, StoreSink, StoreStats};

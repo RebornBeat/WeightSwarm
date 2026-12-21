@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 ws-core.workspace = true
 ws-provider.workspace = true
 ws-store.workspace = true
+ureq = "2"
 ws-net.workspace = true
 ws-erasure.workspace = true
 ws-swarm.workspace = true
@@ -34,6 +35,7 @@ ws-spec.workspace = true
 ws-telemetry.workspace = true
 
 [dev-dependencies]
+ws-store = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
 half = "2"

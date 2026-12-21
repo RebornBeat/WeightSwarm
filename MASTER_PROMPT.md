@@ -1,5 +1,7 @@
 # WeightSwarm — Master Prompt
 
+*Last reviewed: 2026-12-21 (MoE runtime, web seeds, Phi-3, tiny-random verification added).*
+
 Give this whole file to any capable coding model (or human) as its standing
 instructions, then attach the context files listed in §2. It is written to be
 self-sufficient: a reader who has never seen the project should be able to continue
@@ -127,7 +129,8 @@ Design rules the code relies on — **do not break them**:
 6. **Gate:** `cargo clippy --workspace --all-targets -- -D warnings` and
    `cargo test --workspace` must be clean. Fix flakes by making tests deterministic, never by
    retrying.
-7. **Update docs in the same change**: `IMPLEMENTATION.md` (what exists/how to use),
+7. **Update docs in the same change — every commit, no exceptions**: `CHECKLIST.md` (status + findings), `IMPLEMENTATION.md` (what exists/how to use), and this file (re-read it; change it when workflow/rules/orientation changed, and bump the *Last reviewed* line). Detail:
+   `IMPLEMENTATION.md` (what exists/how to use),
    `CHECKLIST.md` (status + findings), lever statuses in `ws-foundry/src/levers.rs`
    (the tests keep the registry consistent), and this file if the workflow changes.
 8. **Commit** with a message that says what and why, plus the trailer. Then loop.
@@ -170,10 +173,11 @@ avoid dragging in a new torch/CUDA).
 2. `python3 scripts/verify_model.py DIR` (safetensors) or
    `python3 scripts/verify_gguf.py DIR FILE.gguf` (GGUF). Interpret: logits within ~1e-4
    (f32) / ~0.1 (bf16 reference), identical greedy text, identical token ids.
-3. For architecture work without a small checkpoint, build a tiny random model in torch
+3. **Cheapest architecture check:** `python3 scripts/verify_tiny.py REPO` against a published tiny random checkpoint of the family (see `CHECKLIST.md` F-12) — megabytes, exact forward pass, compares with transformers.
+4. For architecture work with no published tiny model, build a tiny random model in torch
    from the *actual* modeling code (copy the classes) — `scripts/glimmer_reference.py` is the
    template — and compare with `weightswarm check`.
-4. Delete the model and any caches you created. Record the result in `CHECKLIST.md` §1.
+5. Delete the model and any caches you created. Record the result in `CHECKLIST.md` §1.
 
 When a model is too large to run (e.g. Muse Glimmer 1.5 30B: 15.7 GB Q4_K GGUF, 59.6 GB
 bf16), read its metadata and tensor table remotely with `curl -r 0-16777215`, implement
