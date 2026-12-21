@@ -52,6 +52,12 @@ pub enum Request {
     GetManifest { root: ObjectId },
     /// Proof-of-storage: return fragment `index` of `chunk` with its proof.
     Challenge { chunk: ObjectId, index: u16, nonce: [u8; 16] },
+    /// Push a fragment this node should store (diffusion / repair).
+    PutFragment { fragment: Box<Fragment> },
+    /// Fetch the signed erasure plan (JSON) for a manifest.
+    GetPlan { manifest: ObjectId },
+    /// Present an invite-tree credential (postcard bytes).
+    Present { credential: Vec<u8> },
     /// Ask a relay to tell `target` to dial `requester` (hole punching).
     Punch { target: NodeId, requester: Contact },
     /// Relay → target: dial this contact now.
@@ -71,6 +77,7 @@ pub enum Response {
     Manifest(Vec<u8>),
     /// Challenge answer: the fragment plus the echoed nonce.
     Proof { fragment: Box<Fragment>, nonce: [u8; 16] },
+    Plan(Vec<u8>),
     NotFound,
     /// Overloaded or rate-limited; retry later.
     Busy { retry_ms: u32 },

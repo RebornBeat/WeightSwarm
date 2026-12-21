@@ -1738,6 +1738,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "ed25519-dalek",
  "futures",
  "hex",
  "postcard",

@@ -75,6 +75,12 @@ impl Identity {
         hex::encode(self.signing.to_bytes())
     }
 
+    /// Signs with the node key (Ed25519). Used for invite credentials.
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer;
+        self.signing.sign(msg).to_bytes()
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
