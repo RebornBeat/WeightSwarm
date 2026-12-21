@@ -204,3 +204,81 @@ fn bad_references_and_inputs_fail_cleanly() {
     assert!(e.fail(&["import", bad.to_str().unwrap()]).contains("malformed"));
     assert!(e.fail(&["gc", "--budget", "lots"]).contains("invalid size"));
 }
+
+// ───────────── swarm commands: real processes talking over QUIC ─────────────
+
+struct Daemon {
+    child: std::process::Child,
+    contact: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_daemon(home: &Path, seeds: &[&str]) -> Daemon {
+    use std::io::{BufRead, BufReader};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_weightswarm"));
+    cmd.arg("--home").arg(home).args(["node", "--listen", "127.0.0.1:0"]);
+    for s in seeds {
+        cmd.args(["--seed", s]);
+    }
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().expect("daemon printed nothing").unwrap();
+    let contact = first.strip_prefix("listening ").unwrap().to_string();
+    // wait for the "joined" line so announcements are done
+    let second = lines.next().expect("daemon never finished joining").unwrap();
+    assert!(second.starts_with("joined"), "{second}");
+    std::mem::forget(lines); // keep the pipe open for the daemon's lifetime
+    Daemon { child, contact }
+}
+
+#[test]
+fn a_second_machine_pulls_a_model_over_the_swarm() {
+    let seeder = env();
+    let (dir, file, _) = seeder.model();
+    let out = seeder.ok(&["import", dir.to_str().unwrap(), "--name", "toy", "--copy"]);
+    let root = root_of(&out);
+    let daemon = start_daemon(seeder.home.path(), &[]);
+
+    let leecher = env();
+    let pull = leecher.ok(&["pull", &root, "--seed", &daemon.contact]);
+    assert!(pull.contains("downloaded"), "{pull}");
+    assert!(pull.contains("announced"), "{pull}");
+    assert!(leecher.ok(&["verify", &root[..12]]).contains("result      ok"));
+    let dest = leecher.work.path().join("out");
+    leecher.ok(&["export", &root[..12], dest.to_str().unwrap()]);
+    assert_eq!(std::fs::read(dest.join("model.safetensors")).unwrap(), file);
+
+    // an unknown root fails cleanly instead of hanging
+    let err = leecher.fail(&["pull", &"ab".repeat(32), "--seed", &daemon.contact]);
+    assert!(err.starts_with("error:"), "{err}");
+    // malformed seeds are rejected up front
+    assert!(leecher.fail(&["pull", &root, "--seed", "not-a-contact"]).contains("seed"));
+}
+
+#[test]
+fn publish_erasure_codes_a_model_across_running_nodes() {
+    let owner = env();
+    let (dir, _, _) = owner.model();
+    let out = owner.ok(&["import", dir.to_str().unwrap(), "--name", "toy", "--copy"]);
+    let root = root_of(&out);
+    let first = env();
+    let d1 = start_daemon(first.home.path(), &[]);
+    let others: Vec<_> = (0..4).map(|_| env()).collect();
+    let daemons: Vec<_> = others.iter().map(|e| start_daemon(e.home.path(), &[&d1.contact])).collect();
+
+    let key = owner.work.path().join("pub.key");
+    owner.ok(&["keygen", key.to_str().unwrap()]);
+    let published = owner.ok(&["publish", &root, "--seed", &d1.contact, "--k", "3", "--n", "6", "--sign", key.to_str().unwrap()]);
+    assert!(published.contains("k=3 n=6"), "{published}");
+    assert!(published.contains("signers     1"), "{published}");
+    // fragments really landed on the other machines
+    let frag_files: usize = std::iter::once(first.home.path()).chain(others.iter().map(|e| e.home.path())).map(|h| count_files(&h.join("fragments"))).sum();
+    assert!(frag_files > 0, "no fragments were stored anywhere");
+    drop(daemons);
+}

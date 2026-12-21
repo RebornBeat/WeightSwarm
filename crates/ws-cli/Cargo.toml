@@ -21,6 +21,9 @@ tracing-subscriber.workspace = true
 ws-core.workspace = true
 ws-provider.workspace = true
 ws-store.workspace = true
+ws-net.workspace = true
+ws-erasure.workspace = true
+ws-swarm.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

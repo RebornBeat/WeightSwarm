@@ -110,6 +110,61 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Run a swarm node: serve what this store holds and help other peers.
+    Node {
+        /// UDP address to listen on.
+        #[arg(long, default_value = "0.0.0.0:7447")]
+        listen: std::net::SocketAddr,
+        /// Seed peers as `<node-id>@<host:port>`; repeatable.
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        /// Discover and serve peers on the local network.
+        #[arg(long)]
+        lan: bool,
+        /// Upload cap, e.g. 20MB (per second). Default: unlimited.
+        #[arg(long, value_parser = parse_size)]
+        upload_limit: Option<u64>,
+        /// Trusted plan-signing key (hex public key); repeatable. Without
+        /// any, plans from anyone are accepted (private swarms only).
+        #[arg(long = "trust")]
+        trust: Vec<String>,
+    },
+    /// Fetch a model by manifest root from the swarm into the local store.
+    Pull {
+        /// Manifest root id (hex).
+        root: String,
+        #[arg(long = "seed", required = true)]
+        seeds: Vec<String>,
+        /// Also fetch and accept the erasure plan so fragments can be used.
+        #[arg(long)]
+        plan: bool,
+        #[arg(long = "trust")]
+        trust: Vec<String>,
+        /// Require this many signatures from --trust keys on the manifest.
+        #[arg(long, default_value_t = 0)]
+        threshold: usize,
+        /// Skip downloading the weights; fetch only the manifest (and plan).
+        #[arg(long)]
+        manifest_only: bool,
+    },
+    /// Erasure-code a stored model and distribute fragments to peers.
+    Publish {
+        reference: String,
+        #[arg(long = "seed", required = true)]
+        seeds: Vec<String>,
+        /// Reconstruction threshold k.
+        #[arg(long, default_value_t = 4)]
+        k: u16,
+        /// Total fragments n (≥ k).
+        #[arg(long, default_value_t = 8)]
+        n: u16,
+        /// Copies of each fragment.
+        #[arg(long, default_value_t = 1)]
+        replication: usize,
+        /// Sign the plan with this key file.
+        #[arg(long)]
+        sign: Option<PathBuf>,
+    },
 }
 
 fn parse_size(s: &str) -> std::result::Result<u64, String> {
@@ -182,6 +237,51 @@ struct ListRow {
     signatures: usize,
     pinned: bool,
     missing_chunks: usize,
+}
+
+fn parse_contact(s: &str) -> Result<ws_net::Contact> {
+    let (id, addr) = s.split_once('@').ok_or_else(|| Error::Store(format!("seed '{s}' must look like <node-id>@<host:port>")))?;
+    let raw = hex::decode(id).map_err(|e| Error::Store(format!("bad node id in '{s}': {e}")))?;
+    let id: [u8; 32] = raw.try_into().map_err(|_| Error::Store(format!("node id in '{s}' must be 32 bytes")))?;
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(addr)
+        .map_err(|e| Error::Store(format!("bad address in '{s}': {e}")))?
+        .next()
+        .ok_or_else(|| Error::Store(format!("'{s}' does not resolve")))?;
+    Ok(ws_net::Contact { id: ws_net::NodeId(id), addr })
+}
+
+fn load_identity(home: &Path) -> Result<ws_net::Identity> {
+    let path = home.join("node.key");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => ws_net::Identity::from_secret_hex(&s).map_err(|e| Error::Store(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = ws_net::Identity::generate().map_err(|e| Error::Store(e.to_string()))?;
+            write_secret(&path, &id.secret_hex())?;
+            Ok(id)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn trust_policy(keys: &[String], threshold: usize) -> Result<ws_swarm::TrustPolicy> {
+    if keys.is_empty() {
+        return Ok(ws_swarm::TrustPolicy::Anyone);
+    }
+    let keys: Vec<PublicKey> = keys.iter().map(|k| PublicKey::from_hex(k)).collect::<Result<_>>()?;
+    Ok(ws_swarm::TrustPolicy::Keys { keys, threshold: threshold.max(1) })
+}
+
+async fn start_swarm(home: &Path, listen: std::net::SocketAddr, trust: ws_swarm::TrustPolicy, lan: bool, upload: Option<u64>) -> Result<std::sync::Arc<ws_swarm::Swarm>> {
+    let identity = load_identity(home)?;
+    let mut cfg = ws_swarm::SwarmConfig::new(home.to_path_buf(), trust);
+    cfg.listen = listen;
+    if let Some(u) = upload {
+        cfg.upload_bps = u;
+    }
+    if lan {
+        cfg.lan = Some(ws_swarm::lan::LanConfig::standard());
+    }
+    ws_swarm::Swarm::start(identity, cfg).await
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -431,6 +531,67 @@ async fn run(cli: Cli) -> Result<()> {
             println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
+        }
+
+        Cmd::Node { listen, seeds, lan, upload_limit, trust } => {
+            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
+            let swarm = start_swarm(&home, listen, trust_policy(&trust, 1)?, lan, upload_limit).await?;
+            let me = swarm.contact();
+            println!("listening {}@{}", me.id, me.addr);
+            let known = swarm.join(&seeds).await;
+            let announced = swarm.announce_all().await?;
+            println!("joined: {known} peers known, {announced} announcements");
+            let _maintenance = swarm.start_maintenance();
+            tokio::signal::ctrl_c().await.map_err(Error::Io)?;
+            println!("shutting down");
+            swarm.shutdown().await;
+        }
+
+        Cmd::Pull { root, seeds, plan, trust, threshold, manifest_only } => {
+            let root = ObjectId::from_hex(&root)?;
+            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
+            let swarm = start_swarm(&home, "0.0.0.0:0".parse().expect("valid"), trust_policy(&[], 0)?, false, None).await?;
+            swarm.join(&seeds).await;
+            let keys: Vec<PublicKey> = trust.iter().map(|k| PublicKey::from_hex(k)).collect::<Result<_>>()?;
+            let signers = (threshold > 0).then_some((keys.as_slice(), threshold));
+            let env = swarm.pull_manifest(&root, signers).await?;
+            println!("manifest    {}@{} ({})", env.manifest.name, env.manifest.revision, human(env.manifest.total_size()));
+            if plan {
+                let n = swarm.pull_plan(&root).await?;
+                println!("plan        {n} chunk commitments accepted");
+            }
+            if !manifest_only {
+                let provider = WeightProvider::new(env.manifest.clone(), swarm.all_sources()?, Some(swarm.store.clone()), ProviderConfig::default())?;
+                let started = Instant::now();
+                let rep = provider.verify(Lane::Background).await?;
+                let secs = started.elapsed().as_secs_f64().max(1e-9);
+                println!("downloaded  {} in {:.1}s ({:.0} MB/s)", human(rep.bytes_checked), secs, rep.bytes_checked as f64 / 1e6 / secs);
+                if !rep.unavailable.is_empty() {
+                    return Err(Error::Unavailable(rep.unavailable[0]));
+                }
+                // let write-through finish, then serve what we now hold
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let n = swarm.announce_model(&root).await?;
+                println!("announced   {n} records (this node now seeds the model)");
+            }
+            swarm.shutdown().await;
+        }
+
+        Cmd::Publish { reference, seeds, k, n, replication, sign } => {
+            let root = store.resolve(&reference)?;
+            let env = store.load_envelope(&root)?;
+            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
+            let swarm = start_swarm(&home, "0.0.0.0:0".parse().expect("valid"), trust_policy(&[], 0)?, false, None).await?;
+            swarm.join(&seeds).await;
+            let params = ws_erasure::Params::new(k, n).map_err(|e| Error::Store(e.to_string()))?;
+            let key = sign.as_deref().map(load_key).transpose()?;
+            let started = Instant::now();
+            let plan = swarm.diffuse(&env.manifest, params, replication, key.as_ref()).await?;
+            println!("plan        {} ({} chunks, k={k} n={n}, overhead {:.2}x)", plan.plan.digest()?, plan.plan.entries.len(), params.overhead());
+            println!("signers     {}", plan.valid_signers()?.len());
+            println!("time        {:.1}s", started.elapsed().as_secs_f64());
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await; // let holders announce
+            swarm.shutdown().await;
         }
 
         Cmd::Status => {
