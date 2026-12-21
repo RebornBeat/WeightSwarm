@@ -9,7 +9,7 @@ pub mod proto;
 pub use identity::{Identity, NodeId};
 pub use node::{Handler, Node, NodeConfig, Peer};
 pub use peers::{PeerBook, PeerStats};
-pub use proto::{Contact, ProviderKind, ProviderRecord, Request, Response};
+pub use proto::{Contact, PriorReply, ProviderKind, ProviderRecord, Request, Response, TelemetryReport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

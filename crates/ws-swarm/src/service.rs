@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use async_trait::async_trait;
 use ws_core::{Error, ObjectId, Result};
 use ws_net::dht::{Dht, now_unix};
-use ws_net::{Handler, Node, Peer, Request, Response};
+use ws_net::{Handler, Node, NodeId, Peer, PriorReply, Request, Response, TelemetryReport};
 use ws_store::{ObjectSource, ObjectStore};
 
 use crate::fragstore::FragmentStore;
@@ -58,6 +58,10 @@ impl PlanStore {
 }
 
 pub struct ServiceConfig {
+    /// Minimum distinct reporters before a prior is published (k-anonymity).
+    pub telemetry_min_reporters: usize,
+    /// Reports accepted per peer per minute.
+    pub telemetry_rate_per_min: u32,
     /// Total bytes of fragments this node agrees to store for others.
     pub fragment_budget: u64,
     /// Total bytes of replicated whole chunks this node accepts from peers.
@@ -66,7 +70,7 @@ pub struct ServiceConfig {
 
 impl Default for ServiceConfig {
     fn default() -> Self {
-        ServiceConfig { fragment_budget: 50 << 30, replica_budget: 20 << 30 }
+        ServiceConfig { fragment_budget: 50 << 30, replica_budget: 20 << 30, telemetry_min_reporters: 5, telemetry_rate_per_min: 120 }
     }
 }
 
@@ -115,6 +119,10 @@ pub struct Service {
     announce_pending: Arc<std::sync::Mutex<std::collections::HashSet<ObjectId>>>,
     pub provider_ttl: u32,
     pub demand: DemandTracker,
+    telemetry: Mutex<ws_telemetry::Aggregator>,
+    telemetry_rate: Mutex<std::collections::HashMap<NodeId, (std::time::Instant, u32)>>,
+    /// Per-process salt so stored reporter tags are not raw node ids.
+    telemetry_salt: [u8; 16],
     replica_bytes: std::sync::atomic::AtomicU64,
 }
 
@@ -132,7 +140,8 @@ impl Service {
         shaper: Arc<Shaper>,
         cfg: ServiceConfig,
     ) -> Self {
-        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default() }
+        let cfg_min = cfg.telemetry_min_reporters;
+        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default(), telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)), telemetry_rate: Default::default(), telemetry_salt: rand_salt() }
     }
 
     pub fn attach(&self, node: &Arc<Node>) {
@@ -226,6 +235,47 @@ impl Service {
         self.shaper.wait(class, f.data.len() as u64).await;
         self.ledger.record_served(peer.id, f.data.len() as u64, now_unix());
         Response::Fragment(Box::new(f))
+    }
+
+    fn submit_reports(&self, peer: Peer, reports: Vec<TelemetryReport>) -> Response {
+        const MAX_BATCH: usize = 64;
+        if reports.len() > MAX_BATCH {
+            return Response::Error(format!("at most {MAX_BATCH} reports per request"));
+        }
+        {
+            let mut rate = self.telemetry_rate.lock().unwrap_or_else(|p| p.into_inner());
+            let e = rate.entry(peer.id).or_insert((std::time::Instant::now(), 0));
+            if e.0.elapsed() > std::time::Duration::from_secs(60) {
+                *e = (std::time::Instant::now(), 0);
+            }
+            if e.1 as usize + reports.len() > self.cfg.telemetry_rate_per_min as usize {
+                return Response::Busy { retry_ms: 60_000 };
+            }
+            e.1 += reports.len() as u32;
+        }
+        // one vote per authenticated node: the claimed identity is ignored
+        let mut h = blake3::Hasher::new();
+        h.update(&self.telemetry_salt);
+        h.update(&peer.id.0);
+        let reporter = hex::encode(&h.finalize().as_bytes()[..12]);
+        let mut agg = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut accepted = 0;
+        for r in reports {
+            if !ws_telemetry::Measurement::METRICS.contains(&r.metric.as_str()) || !r.value.is_finite() || !(0.0..=1e12).contains(&r.value) || r.key.iter().any(|f| f.len() > 128) {
+                continue;
+            }
+            let [family, model_core, target, capsule, hardware, runtime, workload] = r.key;
+            agg.submit(ws_telemetry::Report { reporter: reporter.clone(), key: ws_telemetry::ProfileKey { family, model_core, target, capsule, hardware, runtime, workload }, metric: r.metric, value: r.value });
+            accepted += 1;
+        }
+        if accepted == 0 { Response::Error("no valid reports".into()) } else { Response::Ok }
+    }
+
+    fn prior(&self, key: [String; 7], metric: String) -> Response {
+        let [family, model_core, target, capsule, hardware, runtime, workload] = key;
+        let k = ws_telemetry::ProfileKey { family, model_core, target, capsule, hardware, runtime, workload };
+        let p = self.telemetry.lock().unwrap_or_else(|p| p.into_inner()).publish(&k, &metric);
+        Response::Prior(p.map(|p| PriorReply { level: p.level as u8, reporters: p.reporters as u32, median: p.median, p25: p.p25, p75: p.p75, rejected_outliers: p.rejected_outliers as u32 }))
     }
 
     async fn put_chunk(&self, peer: Peer, id: ObjectId, data: Vec<u8>) -> Response {
@@ -326,6 +376,8 @@ impl Handler for Service {
                 },
                 Err(e) => Response::Error(e.to_string()),
             },
+            Request::SubmitReports { reports } => self.submit_reports(peer, reports),
+            Request::GetPrior { key, metric } => self.prior(key, metric),
             Request::PutChunk { id, data } => self.put_chunk(peer, id, data).await,
             Request::PutFragment { fragment } => self.put_fragment(peer, *fragment).await,
             Request::Present { credential } => match Credential::from_bytes(&credential) {
@@ -365,4 +417,11 @@ impl Handler for Service {
             _ => Response::Error("unsupported request".into()),
         }
     }
+}
+
+fn rand_salt() -> [u8; 16] {
+    use rand_core::{OsRng, RngCore};
+    let mut s = [0u8; 16];
+    OsRng.fill_bytes(&mut s);
+    s
 }

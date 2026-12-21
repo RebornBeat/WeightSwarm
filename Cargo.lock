@@ -1875,6 +1875,7 @@ dependencies = [
  "ws-net",
  "ws-provider",
  "ws-store",
+ "ws-telemetry",
 ]
 
 [[package]]

@@ -36,6 +36,27 @@ pub struct ProviderRecord {
     pub expires_unix: u64,
 }
 
+/// One anonymous measurement. `key` is the seven profile-key fields
+/// (family, model_core, target, capsule, hardware, runtime, workload).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryReport {
+    pub key: [String; 7],
+    pub metric: String,
+    pub value: f64,
+}
+
+/// A published population prior.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PriorReply {
+    /// How many key fields had to be dropped to reach a large-enough cohort.
+    pub level: u8,
+    pub reporters: u32,
+    pub median: f64,
+    pub p25: f64,
+    pub p75: f64,
+    pub rejected_outliers: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Ping { nonce: u64 },
@@ -55,6 +76,10 @@ pub enum Request {
     /// Replicate a whole chunk onto this node (hot-object replication). The
     /// receiver verifies the hash and decides whether it has room.
     PutChunk { id: ObjectId, data: Vec<u8> },
+    /// Contribute anonymous measurements to the aggregator that owns this key.
+    SubmitReports { reports: Vec<TelemetryReport> },
+    /// Ask for the population prior of one metric.
+    GetPrior { key: [String; 7], metric: String },
     /// Push a fragment this node should store (diffusion / repair).
     PutFragment { fragment: Box<Fragment> },
     /// Fetch the signed erasure plan (JSON) for a manifest.
@@ -83,6 +108,7 @@ pub enum Response {
     /// Challenge answer: the fragment plus the echoed nonce.
     Proof { fragment: Box<Fragment>, nonce: [u8; 16] },
     Plan(Vec<u8>),
+    Prior(Option<PriorReply>),
     NotFound,
     /// Overloaded or rate-limited; retry later.
     Busy { retry_ms: u32 },

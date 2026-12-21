@@ -464,3 +464,75 @@ async fn replication_rejects_lies_and_respects_budgets() {
     assert!(matches!(r, Response::Ok));
     assert!(holder.store.contains(&ObjectId::of(&small)));
 }
+
+fn tkey(hw: &str) -> ws_telemetry::ProfileKey {
+    ws_telemetry::ProfileKey { family: "dense".into(), model_core: "llama-q4".into(), target: "decode".into(), capsule: "c".into(), hardware: hw.into(), runtime: "rt".into(), workload: "chat".into() }
+}
+
+#[tokio::test]
+async fn population_priors_flow_through_the_swarm_without_leaking_individuals() {
+    let homes: Vec<_> = (0..9).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes: Vec<Arc<Swarm>> = Vec::new();
+    for h in &homes {
+        let mut c = cfg(h);
+        c.service.telemetry_min_reporters = 4;
+        let s = spawn(c).await;
+        if let Some(first) = nodes.first() {
+            s.join(&[first.contact()]).await;
+        }
+        nodes.push(s);
+    }
+    let key = tkey("nvidia/rtx-4090");
+    let m = |v: f64| ws_telemetry::Measurement { decode_tps: Some(v), ttft_ms: Some(v * 2.0), ..Default::default() };
+    // five honest nodes and one liar
+    for (i, v) in [98.0, 101.0, 100.0, 103.0, 99.0].iter().enumerate() {
+        assert!(nodes[i].submit_telemetry(&key, &m(*v)).await.unwrap() >= 1);
+    }
+    assert!(nodes[5].submit_telemetry(&key, &m(9_000.0)).await.unwrap() >= 1);
+    // the same node reporting again changes nothing: one vote per authenticated node
+    for _ in 0..3 {
+        nodes[5].submit_telemetry(&key, &m(9_000.0)).await.unwrap();
+    }
+
+    let prior = nodes[8].fetch_prior(&key, "decode_tps").await.unwrap().expect("enough reporters for a prior");
+    assert!(prior.reporters >= 4 && prior.reporters <= 6, "{prior:?}");
+    assert!((99.0..=103.0).contains(&prior.median), "a single liar cannot move the median: {prior:?}");
+    assert_eq!(prior.level, 0);
+    // an unseen configuration has no prior (and nobody is singled out)
+    assert!(nodes[8].fetch_prior(&tkey("amd/other"), "decode_tps").await.unwrap().is_none());
+    // a metric nobody reported has none either
+    assert!(nodes[8].fetch_prior(&key, "energy_j_per_token").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn telemetry_is_validated_rate_limited_and_can_be_switched_off() {
+    let (h1, h2, h3) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = cfg(&h1);
+    c.service.telemetry_rate_per_min = 10;
+    let agg = spawn(c).await;
+    let client = spawn(cfg(&h2)).await;
+    let r = |metric: &str, value: f64| ws_net::TelemetryReport { key: ["a", "b", "c", "d", "e", "f", "g"].map(String::from), metric: metric.into(), value };
+    let contact = agg.contact();
+    let send = |reports| {
+        let (c, node) = (contact, client.node.clone());
+        async move { node.request(&c, &Request::SubmitReports { reports }).await }
+    };
+    assert!(matches!(send(vec![r("not_a_metric", 1.0)]).await.unwrap(), Response::Error(_)));
+    assert!(matches!(send(vec![r("decode_tps", f64::NAN), r("decode_tps", -5.0), r("decode_tps", 1e15)]).await.unwrap(), Response::Error(_)));
+    assert!(matches!(send(vec![r("decode_tps", 50.0)]).await.unwrap(), Response::Ok));
+    let mut long = r("decode_tps", 1.0);
+    long.key[0] = "x".repeat(500);
+    assert!(matches!(send(vec![long]).await.unwrap(), Response::Error(_)));
+    assert!(matches!(send(vec![r("decode_tps", 1.0); 65]).await.unwrap(), Response::Error(_)), "oversized batches are refused");
+    // rate limit: 10 per minute; every attempt counts, valid or not (6 used so far)
+    assert!(matches!(send(vec![r("decode_tps", 2.0); 4]).await.unwrap(), Response::Ok));
+    assert!(matches!(send(vec![r("decode_tps", 3.0)]).await.unwrap(), Response::Busy { .. }));
+
+    // strict privacy mode: nothing leaves, nothing is fetched
+    let mut quiet = cfg(&h3);
+    quiet.telemetry_enabled = false;
+    let private = spawn(quiet).await;
+    assert!(private.submit_telemetry(&tkey("x"), &ws_telemetry::Measurement { decode_tps: Some(1.0), ..Default::default() }).await.is_err());
+    assert!(private.fetch_prior(&tkey("x"), "decode_tps").await.is_err());
+    assert!(client.submit_telemetry(&tkey("x"), &ws_telemetry::Measurement::default()).await.is_err(), "an empty measurement is not a report");
+}

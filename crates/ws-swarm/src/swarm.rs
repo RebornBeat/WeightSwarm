@@ -38,6 +38,8 @@ pub struct SwarmConfig {
     pub lan: Option<LanConfig>,
     pub credential: Option<Credential>,
     pub node: NodeConfig,
+    /// Strict-privacy mode turns this off: nothing is submitted or fetched.
+    pub telemetry_enabled: bool,
 }
 
 impl SwarmConfig {
@@ -56,6 +58,7 @@ impl SwarmConfig {
             lan: None,
             credential: None,
             node: NodeConfig::default(),
+            telemetry_enabled: true,
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct Swarm {
     fetch_cfg: FetchConfig,
     credential: Option<Credential>,
     provider_ttl: u32,
+    telemetry_enabled: bool,
 }
 
 impl Swarm {
@@ -101,7 +105,7 @@ impl Swarm {
             Some(l) => Some(Arc::new(Lan::start(identity, node.local_addr().port(), l).await?)),
             None => None,
         };
-        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl }))
+        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl, telemetry_enabled: cfg.telemetry_enabled }))
     }
 
     pub fn contact(&self) -> Contact {
@@ -369,6 +373,57 @@ impl Swarm {
         }
         self.service.demand.decay();
         placed
+    }
+
+    /// The nodes that aggregate measurements for a profile key: the DHT
+    /// neighbourhood of the key's hash, so every participant agrees on them.
+    async fn aggregators(&self, key: &ws_telemetry::ProfileKey) -> Vec<Contact> {
+        let target = ObjectId::of(key.id().as_bytes());
+        self.dht.lookup_nodes(&self.node, *target.as_bytes(), &LookupOptions { paths: 1 }).await.into_iter().take(3).collect()
+    }
+
+    fn wire_key(k: &ws_telemetry::ProfileKey) -> [String; 7] {
+        [k.family.clone(), k.model_core.clone(), k.target.clone(), k.capsule.clone(), k.hardware.clone(), k.runtime.clone(), k.workload.clone()]
+    }
+
+    /// Contributes anonymous measurements. Returns how many aggregators
+    /// accepted them.
+    pub async fn submit_telemetry(&self, key: &ws_telemetry::ProfileKey, m: &ws_telemetry::Measurement) -> Result<usize> {
+        if !self.telemetry_enabled {
+            return Err(Error::Store("telemetry is disabled (strict privacy mode)".into()));
+        }
+        let reports: Vec<ws_net::TelemetryReport> = ws_telemetry::Measurement::METRICS.iter().filter_map(|name| m.get(name).map(|v| ws_net::TelemetryReport { key: Self::wire_key(key), metric: name.to_string(), value: v })).collect();
+        if reports.is_empty() {
+            return Err(Error::Store("measurement has no values".into()));
+        }
+        let mut ok = 0;
+        for a in self.aggregators(key).await {
+            if a.id == self.node.id() {
+                continue;
+            }
+            if matches!(self.node.request(&a, &Request::SubmitReports { reports: reports.clone() }).await, Ok(Response::Ok)) {
+                ok += 1;
+            }
+        }
+        Ok(ok)
+    }
+
+    /// The population prior for `metric`, or `None` when no aggregator has a
+    /// large-enough cohort. A prior is a starting point: blend it with local
+    /// measurements.
+    pub async fn fetch_prior(&self, key: &ws_telemetry::ProfileKey, metric: &str) -> Result<Option<ws_net::PriorReply>> {
+        if !self.telemetry_enabled {
+            return Err(Error::Store("telemetry is disabled (strict privacy mode)".into()));
+        }
+        let mut best: Option<ws_net::PriorReply> = None;
+        for a in self.aggregators(key).await {
+            if let Ok(Response::Prior(Some(p))) = self.node.request(&a, &Request::GetPrior { key: Self::wire_key(key), metric: metric.to_string() }).await
+                && best.as_ref().is_none_or(|b| (p.level, std::cmp::Reverse(p.reporters)) < (b.level, std::cmp::Reverse(b.reporters)))
+            {
+                best = Some(p);
+            }
+        }
+        Ok(best)
     }
 
     pub fn set_inference_active(&self, active: bool) {

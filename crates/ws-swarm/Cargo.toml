@@ -23,6 +23,7 @@ ws-core.workspace = true
 ws-erasure.workspace = true
 ws-net.workspace = true
 ws-store.workspace = true
+ws-telemetry.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
