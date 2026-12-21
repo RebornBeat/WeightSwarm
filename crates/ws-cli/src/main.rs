@@ -10,6 +10,7 @@ mod delta_cmd;
 mod expertpack;
 mod foundry_cmd;
 mod plan_cmd;
+mod run_cmd;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -118,6 +119,43 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Generate text from a stored Llama-family model on the CPU.
+    Run {
+        reference: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 64)]
+        max_new: usize,
+        /// 0 for greedy decoding.
+        #[arg(long, default_value_t = 0.8)]
+        temperature: f32,
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Attention heads, when the model has no config.json.
+        #[arg(long)]
+        heads: Option<usize>,
+        /// Re-quantize on load: q8_0, q5_0, q4_0, ...
+        #[arg(long)]
+        quantize: Option<String>,
+        /// KV cache format: f32 or q8_0.
+        #[arg(long, default_value = "f32")]
+        kv: String,
+        /// tokenizer.json (defaults to the one stored with the model).
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// config.json (defaults to the one stored with the model).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Speculative decoding with an n-gram drafter proposing this many tokens.
+        #[arg(long)]
+        speculative: Option<usize>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Compressed differences between a fine-tune and its base.
     Delta {
         #[command(subcommand)]
@@ -885,6 +923,12 @@ async fn run(cli: Cli) -> Result<()> {
             println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
+        }
+
+        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads }).await?;
         }
 
         Cmd::Delta { cmd } => match cmd {

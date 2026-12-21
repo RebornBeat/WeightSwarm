@@ -725,3 +725,47 @@ fn corrupt_or_foreign_deltas_are_rejected() {
     e.ok(&["import", e.work.path().join("model").to_str().map(|_| f16_model(&e)).unwrap().to_str().unwrap(), "--name", "other", "--revision", "1"]);
     assert!(!e.run(&["delta", "apply", "other", delta.to_str().unwrap(), "--out", out.to_str().unwrap()]).status.success());
 }
+
+#[test]
+fn run_generates_text_from_a_stored_llama_model() {
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let corpus = "the quick brown fox jumps over the lazy dog. the dog barks; the fox runs away. ".repeat(10);
+    let tok = ws_runtime::Tokenizer::train(&corpus, 180, &["<|endoftext|>"]).unwrap();
+    let cfg = ws_runtime::Config { vocab: tok.vocab_size(), ..tiny_config() };
+    let set = random_tensors(&cfg, 5, Scheme::Hf);
+    let dir = e.work.path().join("llama");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), set.safetensors("F32")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{"vocab_size":{},"hidden_size":{},"num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},"intermediate_size":{},"max_position_embeddings":256}}"#,
+            cfg.vocab, cfg.dim, cfg.layers, cfg.heads, cfg.kv_heads, cfg.ffn
+        ),
+    )
+    .unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "tiny", "--revision", "r1"]);
+
+    let args = ["run", "tiny", "--prompt", "the quick brown fox", "--max-new", "16", "--temperature", "0"];
+    let plain = e.ok(&args);
+    assert!(plain.contains("loaded"), "{plain}");
+    assert!(plain.contains("the quick brown fox"), "the prompt is echoed before the continuation");
+    // deterministic: same command, same text
+    let body = |s: &str| s.lines().filter(|l| !l.starts_with("loaded")).collect::<Vec<_>>().join("\n");
+    assert_eq!(body(&e.ok(&args)), body(&plain));
+    // speculative decoding must not change greedy output
+    let mut spec_args = args.to_vec();
+    spec_args.extend(["--speculative", "4"]);
+    let last_line = |s: &str| s.lines().last().unwrap().to_string();
+    assert_eq!(last_line(&e.ok(&spec_args)), last_line(&plain));
+    // quantized KV and weights run (numbers differ, but it must work)
+    let mut q = args.to_vec();
+    q.extend(["--quantize", "q8_0", "--kv", "q8_0"]);
+    assert!(e.ok(&q).contains("the quick brown fox"));
+    // useful errors
+    assert!(e.fail(&["run", "tiny", "--prompt", "x", "--kv", "bogus"]).contains("--kv"));
+    assert!(e.fail(&["run", "tiny", "--prompt", "x", "--quantize", "q9_9"]).contains("unknown quantization"));
+}

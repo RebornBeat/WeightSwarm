@@ -28,6 +28,7 @@ ws-quant.workspace = true
 ws-moe.workspace = true
 ws-infer.workspace = true
 ws-compress.workspace = true
+ws-runtime.workspace = true
 ws-foundry.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
@@ -38,4 +39,5 @@ ws-core = { workspace = true, features = ["testing"] }
 half = "2"
 ws-foundry.workspace = true
 ws-moe.workspace = true
+ws-runtime = { workspace = true, features = ["testing"] }
 ws-telemetry.workspace = true

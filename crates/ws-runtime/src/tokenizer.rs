@@ -92,6 +92,7 @@ pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     tokens: Vec<String>,
     ranks: HashMap<(String, String), usize>,
+    merge_list: Vec<(String, String)>,
     /// Literal strings recognised before BPE (e.g. `<|eot|>`).
     specials: Vec<(String, u32)>,
     to_char: [char; 256],
@@ -105,10 +106,10 @@ impl Tokenizer {
         if let Some(b) = to_char.iter().position(|c| !vocab.contains_key(&c.to_string())) {
             return Err(Error::Tokenizer(format!("vocabulary lacks the single-byte token for byte {b}")));
         }
-        let ranks = merges.into_iter().enumerate().map(|(i, m)| (m, i)).collect();
+        let ranks = merges.iter().cloned().enumerate().map(|(i, m)| (m, i)).collect();
         let mut specials = specials;
         specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        Ok(Tokenizer { vocab, tokens, ranks, specials, to_char, to_byte })
+        Ok(Tokenizer { vocab, tokens, ranks, merge_list: merges, specials, to_char, to_byte })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -155,6 +156,14 @@ impl Tokenizer {
             }
         }
         Tokenizer::new(tokens, merges, specials)
+    }
+
+    /// Serialises as a Hugging Face `tokenizer.json` that [`from_hf_json`](Self::from_hf_json) reads back.
+    pub fn to_hf_json(&self) -> String {
+        let vocab: serde_json::Map<String, serde_json::Value> = self.tokens.iter().enumerate().filter(|(i, _)| !self.specials.iter().any(|(_, s)| *s as usize == *i)).map(|(i, t)| (t.clone(), serde_json::json!(i))).collect();
+        let merges: Vec<String> = self.merge_list.iter().map(|(a, b)| format!("{a} {b}")).collect();
+        let added: Vec<serde_json::Value> = self.specials.iter().map(|(c, id)| serde_json::json!({"id": id, "content": c, "special": true})).collect();
+        serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": merges}, "added_tokens": added}).to_string()
     }
 
     /// Learns merges from `corpus` until the vocabulary reaches `vocab_size`
@@ -282,6 +291,16 @@ mod tests {
         assert_eq!(t.encode(" the").len(), 1, "a frequent word becomes one token");
         assert!(t.encode("the quick brown fox jumps").len() < "the quick brown fox jumps".len() / 2);
         assert!(t.vocab_size() > 256 && t.vocab_size() <= 400);
+    }
+
+    #[test]
+    fn serialisation_round_trips() {
+        let t = tok();
+        let back = Tokenizer::from_hf_json(&t.to_hf_json()).unwrap();
+        for s in ["the quick brown fox<|end|>", "numbers 12345", "ünï 🙂"] {
+            assert_eq!(back.encode(s), t.encode(s));
+        }
+        assert_eq!(back.vocab_size(), t.vocab_size());
     }
 
     #[test]

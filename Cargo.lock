@@ -1670,6 +1670,7 @@ dependencies = [
  "ws-net",
  "ws-provider",
  "ws-quant",
+ "ws-runtime",
  "ws-spec",
  "ws-store",
  "ws-swarm",
