@@ -1,0 +1,28 @@
+[package]
+name = "ws-swarm"
+description = "WeightSwarm peer-to-peer layer: fragments, placement, reciprocity, serving, multi-peer fetch, repair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ws-core.workspace = true
+ws-erasure.workspace = true
+ws-net.workspace = true
+ws-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }

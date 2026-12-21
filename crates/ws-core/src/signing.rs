@@ -83,11 +83,35 @@ pub struct Envelope {
     pub signatures: Vec<SignatureEntry>,
 }
 
-fn signed_message(root: &ObjectId) -> Vec<u8> {
-    let mut m = Vec::with_capacity(SIG_DOMAIN.len() + 32);
-    m.extend_from_slice(SIG_DOMAIN);
+fn signed_message(domain: &[u8], root: &ObjectId) -> Vec<u8> {
+    let mut m = Vec::with_capacity(domain.len() + 32);
+    m.extend_from_slice(domain);
     m.extend_from_slice(root.as_bytes());
     m
+}
+
+/// Signs `digest` under a caller-chosen domain separator (use a distinct
+/// domain per document type so signatures cannot be replayed across types).
+pub fn sign_digest(key: &Keypair, domain: &[u8], digest: &ObjectId) -> SignatureEntry {
+    let sig = key.signing.sign(&signed_message(domain, digest));
+    SignatureEntry { key: key.public(), signature: hex::encode(sig.to_bytes()) }
+}
+
+/// The distinct keys among `entries` that validly signed `digest` under `domain`.
+pub fn valid_signers_of(domain: &[u8], digest: &ObjectId, entries: &[SignatureEntry]) -> BTreeSet<PublicKey> {
+    let msg = signed_message(domain, digest);
+    let mut out = BTreeSet::new();
+    for entry in entries {
+        let Ok(raw) = hex::decode(&entry.signature) else { continue };
+        let Ok(arr) = <[u8; 64]>::try_from(raw) else { continue };
+        let sig = Signature::from_bytes(&arr);
+        if let Ok(vk) = entry.key.verifying()
+            && vk.verify(&msg, &sig).is_ok()
+        {
+            out.insert(entry.key);
+        }
+    }
+    out
 }
 
 impl Envelope {
@@ -102,30 +126,16 @@ impl Envelope {
     /// Adds (or replaces) this key's signature.
     pub fn sign(&mut self, key: &Keypair) -> Result<()> {
         let root = self.root_id()?;
-        let sig = key.signing.sign(&signed_message(&root));
-        let pk = key.public();
-        self.signatures.retain(|s| s.key != pk);
-        self.signatures.push(SignatureEntry { key: pk, signature: hex::encode(sig.to_bytes()) });
+        let entry = sign_digest(key, SIG_DOMAIN, &root);
+        self.signatures.retain(|s| s.key != entry.key);
+        self.signatures.push(entry);
         Ok(())
     }
 
     /// Returns the set of distinct keys with a valid signature over this
     /// manifest, regardless of trust.
     pub fn valid_signers(&self) -> Result<BTreeSet<PublicKey>> {
-        let root = self.root_id()?;
-        let msg = signed_message(&root);
-        let mut out = BTreeSet::new();
-        for entry in &self.signatures {
-            let Ok(raw) = hex::decode(&entry.signature) else { continue };
-            let Ok(arr) = <[u8; 64]>::try_from(raw) else { continue };
-            let sig = Signature::from_bytes(&arr);
-            if let Ok(vk) = entry.key.verifying()
-                && vk.verify(&msg, &sig).is_ok()
-            {
-                out.insert(entry.key);
-            }
-        }
-        Ok(out)
+        Ok(valid_signers_of(SIG_DOMAIN, &self.root_id()?, &self.signatures))
     }
 
     /// Succeeds when at least `threshold` distinct keys from `trusted` signed.

@@ -1732,6 +1732,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-swarm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
+ "futures",
+ "hex",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ws-core",
+ "ws-erasure",
+ "ws-net",
+ "ws-store",
+]
+
+[[package]]
 name = "x509-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

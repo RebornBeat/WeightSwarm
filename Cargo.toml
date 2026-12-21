@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,6 +31,7 @@ ws-store = { path = "crates/ws-store" }
 ws-provider = { path = "crates/ws-provider" }
 ws-erasure = { path = "crates/ws-erasure" }
 ws-net = { path = "crates/ws-net" }
+ws-swarm = { path = "crates/ws-swarm" }
 
 [profile.release]
 lto = "thin"
