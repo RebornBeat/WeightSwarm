@@ -11,6 +11,7 @@ pub mod formats;
 pub mod gguf;
 pub mod lowrank;
 pub mod metrics;
+pub mod pipeline;
 pub mod prepack;
 pub mod sparsity;
 pub mod ternary;
