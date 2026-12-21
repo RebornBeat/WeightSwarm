@@ -683,7 +683,7 @@ async fn k_quant_gguf_tensors_load_and_compute_like_their_dequantized_weights() 
     assert!(tok.is_none(), "no tokenizer in this file");
     assert_eq!((found.dim, found.layers, found.kv_heads, found.rope_interleaved), (256, 2, 2, true));
     let model = load_model(&provider, &Config { max_seq: 256, ..found }, &LoadOptions { quantize: None, threads: 2 }).await.unwrap();
-    assert!(model.layers[0].wq.bytes() * 5 < 256 * 256 * 4 * 2, "the K-quant bytes stay packed in memory");
+    assert!(model.layer(0).unwrap().wq.bytes() * 5 < 256 * 256 * 4 * 2, "the K-quant bytes stay packed in memory");
     let reference = set.model(None, 1);
     let toks = prompt(10, cfg.vocab, 5);
     let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));

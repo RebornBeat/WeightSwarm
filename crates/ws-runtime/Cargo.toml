@@ -23,6 +23,8 @@ ws-telemetry.workspace = true
 testing = ["ws-core/testing"]
 
 [dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
 tempfile.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
 ws-store.workspace = true

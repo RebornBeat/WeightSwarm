@@ -222,7 +222,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(57, "Local RAM compression", Ly::Memory, S::Conditional, P, "ws-compress byte-plane rANS exists; not yet wired into the resident-weight tier", [Oversubscribed]),
     lever!(58, "CXL or memory expansion tiers", Ly::Hardware, S::Conditional, L, "hardware dependent", [Oversubscribed]),
     lever!(59, "GPU-side decompression/quant unpack", Ly::Kernel, S::Conditional, L, "needs GPU kernels", [Gpu]),
-    lever!(60, "Prefetch + transform + materialize pipeline", Ly::Quantization, S::Research, I, "ws-quant::pipeline overlaps fetch, transform and delivery with back-pressure", [Network]),
+    lever!(60, "Prefetch + transform + materialize pipeline", Ly::Quantization, S::Research, I, "ws-quant::pipeline overlaps fetch, transform and delivery; ws-runtime::loader::StreamedLayers fetches layers ahead of compute", [Network]),
     lever!(61, "Model metadata and tokenizer warm-up", Ly::Kernel, S::Core, L, "needs runtime integration", []),
     lever!(62, "Draft-pair residency and warm-state planning", Ly::Memory, S::Core, P, "ws-workflow::residency handles drafts as assets", []),
     lever!(63, "Per-task adapter routing", Ly::Workflow, S::Core, P, "ws-workflow::adapters", []),

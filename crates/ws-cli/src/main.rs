@@ -155,6 +155,12 @@ enum Cmd {
         speculative: Option<usize>,
         #[arg(long)]
         threads: Option<usize>,
+        /// Stream layers on demand within this much memory (e.g. 2GiB) instead of loading the whole model.
+        #[arg(long, value_parser = parse_size)]
+        stream_budget: Option<u64>,
+        /// Layers to prefetch ahead while streaming.
+        #[arg(long, default_value_t = 2)]
+        prefetch: usize,
     },
     /// Serve a stored Llama-family model over an OpenAI-compatible HTTP API.
     Serve {
@@ -183,6 +189,12 @@ enum Cmd {
         config: Option<PathBuf>,
         #[arg(long)]
         threads: Option<usize>,
+        /// Stream layers on demand within this much memory (e.g. 2GiB) instead of loading the whole model.
+        #[arg(long, value_parser = parse_size)]
+        stream_budget: Option<u64>,
+        /// Layers to prefetch ahead while streaming.
+        #[arg(long, default_value_t = 2)]
+        prefetch: usize,
     },
     /// Compressed differences between a fine-tune and its base.
     Delta {
@@ -953,16 +965,16 @@ async fn run(cli: Cli) -> Result<()> {
             println!("remaining        {}", human(r.remaining_bytes));
         }
 
-        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads } => {
+        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads }).await?;
+            run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
         }
 
-        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads } => {
+        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads } }).await?;
+            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch } }).await?;
         }
 
         Cmd::Delta { cmd } => match cmd {

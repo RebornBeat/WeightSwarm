@@ -765,6 +765,13 @@ fn run_generates_text_from_a_stored_llama_model() {
     let mut q = args.to_vec();
     q.extend(["--quantize", "q8_0", "--kv", "q8_0"]);
     assert!(e.ok(&q).contains("the quick brown fox"));
+    // streaming layers on demand within a small budget gives the identical text
+    let mut streamed = args.to_vec();
+    streamed.extend(["--stream-budget", "100KiB", "--prefetch", "2"]);
+    let out = e.ok(&streamed);
+    assert!(out.contains("streaming"), "{out}");
+    let text = |s: &str| s.lines().filter(|l| !l.starts_with("loaded") && !l.starts_with("streaming")).collect::<Vec<_>>().join("\n");
+    assert_eq!(text(&out), text(&plain));
     // useful errors
     assert!(e.fail(&["run", "tiny", "--prompt", "x", "--kv", "bogus"]).contains("--kv"));
     assert!(e.fail(&["run", "tiny", "--prompt", "x", "--quantize", "q9_9"]).contains("unknown quantization"));

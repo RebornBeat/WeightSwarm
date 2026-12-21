@@ -24,6 +24,8 @@ pub struct RunArgs {
     pub config: Option<PathBuf>,
     pub speculative: Option<usize>,
     pub threads: Option<usize>,
+    pub stream_budget: Option<u64>,
+    pub prefetch: usize,
 }
 
 fn err(m: impl std::fmt::Display) -> Error {
@@ -41,6 +43,10 @@ pub struct LoadArgs {
     pub tokenizer: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub threads: Option<usize>,
+    /// Stream layers on demand within this many bytes instead of loading them all.
+    pub stream_budget: Option<u64>,
+    /// Layers to fetch ahead while streaming.
+    pub prefetch: usize,
 }
 
 pub struct Loaded {
@@ -89,14 +95,21 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
     };
     let opts = LoadOptions { quantize, threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())) };
     println!("model       {} layers, dim {}, {} heads ({} kv), vocab {}", cfg.layers, cfg.dim, cfg.heads, cfg.kv_heads, cfg.vocab);
-    let model = Arc::new(load_model(provider, &cfg, &opts).await.map_err(err)?);
+    let model = match a.stream_budget {
+        Some(budget) => {
+            let (m, _) = ws_runtime::loader::load_streamed(provider, &cfg, &opts, budget as usize, a.prefetch).await.map_err(err)?;
+            println!("streaming   layers on demand within {:.0} MiB, {} ahead", budget as f64 / 1048576.0, a.prefetch);
+            Arc::new(m)
+        }
+        None => Arc::new(load_model(provider, &cfg, &opts).await.map_err(err)?),
+    };
     println!("loaded      {:.1} MiB resident in {:.2}s", model.bytes() as f64 / 1048576.0, started.elapsed().as_secs_f64());
     Ok(Loaded { model, tokenizer: Arc::new(tok), cfg })
 }
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let Loaded { model, tokenizer: tok, cfg } = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads }).await?;
+    let Loaded { model, tokenizer: tok, cfg } = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch }).await?;
     let prompt = tok.encode_prompt(&a.prompt);
     if prompt.is_empty() {
         return Err(err("the prompt is empty"));
@@ -106,12 +119,19 @@ pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     }
     let mut sampler = Sampler::new(SamplerConfig { temperature: a.temperature, top_k: a.top_k, top_p: a.top_p, repetition_penalty: 1.0, seed: a.seed });
     let params = GenParams { max_new: a.max_new, stop: tok.token_id("<|endoftext|>").into_iter().chain(tok.token_id("</s>")).chain(tok.eos.iter().copied()).collect() };
-    let mut engine = Engine::new(model, kv);
     let t0 = Instant::now();
-    let out = match a.speculative {
-        Some(gamma) => engine.generate_speculative(&prompt, &params, &mut sampler, &mut NgramDrafter::default(), gamma.max(1)),
-        None => engine.generate(&prompt, &params, &mut sampler),
-    }
+    // generation blocks on layer fetches when streaming, so it runs off the async threads
+    let speculative = a.speculative;
+    let (out, engine) = tokio::task::spawn_blocking(move || {
+        let mut engine = Engine::new(model, kv);
+        let out = match speculative {
+            Some(gamma) => engine.generate_speculative(&prompt, &params, &mut sampler, &mut NgramDrafter::default(), gamma.max(1)),
+            None => engine.generate(&prompt, &params, &mut sampler),
+        };
+        out.map(|o| (o, engine))
+    })
+    .await
+    .map_err(err)?
     .map_err(err)?;
     let secs = t0.elapsed().as_secs_f64();
     println!("{}{}", a.prompt, tok.decode(&out));

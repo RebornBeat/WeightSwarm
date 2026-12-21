@@ -3,6 +3,7 @@ use crate::matrix::Matrix;
 use crate::ops::{dot, gelu_tanh, rmsnorm, rope, rope_freqs, silu, softmax};
 use crate::config::Activation;
 use crate::{Config, Error, Result};
+use std::sync::Arc;
 
 pub struct Layer {
     pub attn_norm: Vec<f32>,
@@ -23,10 +24,75 @@ pub struct Layer {
     pub k_norm: Option<Vec<f32>>,
 }
 
+/// Where layer weights come from: all in memory, or streamed on demand.
+pub trait LayerSource: Send + Sync {
+    fn count(&self) -> usize;
+    /// Layer `i`, ready to use (norm offsets already folded in).
+    fn get(&self, i: usize) -> Result<Arc<Layer>>;
+    /// Bytes of layer weights currently held in memory.
+    fn resident_bytes(&self) -> usize;
+}
+
+/// Every layer in memory.
+pub struct Resident(pub Vec<Arc<Layer>>);
+
+impl LayerSource for Resident {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn get(&self, i: usize) -> Result<Arc<Layer>> {
+        self.0.get(i).cloned().ok_or_else(|| Error::Config(format!("no layer {i}")))
+    }
+    fn resident_bytes(&self) -> usize {
+        self.0.iter().map(|l| l.bytes()).sum()
+    }
+}
+
+impl Layer {
+    pub fn bytes(&self) -> usize {
+        [&self.wq, &self.wk, &self.wv, &self.wo, &self.gate, &self.up, &self.down].iter().map(|m| m.bytes()).sum::<usize>()
+            + 4 * (self.attn_norm.len() + self.ffn_norm.len() + [&self.post_attn_norm, &self.post_ffn_norm, &self.q_norm, &self.k_norm].iter().map(|v| v.as_ref().map_or(0, |v| v.len())).sum::<usize>())
+    }
+
+    /// Checks every shape against the configuration.
+    pub fn validate(&self, cfg: &Config, i: usize) -> Result<()> {
+        let shape = |m: &Matrix, r: usize, c: usize, n: &str| if m.rows() == r && m.cols() == c { Ok(()) } else { Err(Error::Config(format!("layer {i} {n} is {}×{}, expected {r}×{c}", m.rows(), m.cols()))) };
+        shape(&self.wq, cfg.q_dim(), cfg.dim, "wq")?;
+        shape(&self.wk, cfg.kv_dim(), cfg.dim, "wk")?;
+        shape(&self.wv, cfg.kv_dim(), cfg.dim, "wv")?;
+        shape(&self.wo, cfg.dim, cfg.q_dim(), "wo")?;
+        shape(&self.gate, cfg.ffn, cfg.dim, "gate")?;
+        shape(&self.up, cfg.ffn, cfg.dim, "up")?;
+        shape(&self.down, cfg.dim, cfg.ffn, "down")?;
+        if self.attn_norm.len() != cfg.dim || self.ffn_norm.len() != cfg.dim {
+            return Err(Error::Config(format!("layer {i} norm weights have the wrong length")));
+        }
+        let want = |opt: &Option<Vec<f32>>, len: usize, name: &str, needed: bool| match (opt, needed) {
+            (Some(v), true) if v.len() == len => Ok(()),
+            (None, false) => Ok(()),
+            _ => Err(Error::Config(format!("layer {i}: {name} is {} but the architecture {} it", if opt.is_some() { "present" } else { "missing" }, if needed { "requires" } else { "does not use" }))),
+        };
+        want(&self.post_attn_norm, cfg.dim, "post-attention norm", cfg.arch.post_norms)?;
+        want(&self.post_ffn_norm, cfg.dim, "post-FFN norm", cfg.arch.post_norms)?;
+        want(&self.q_norm, cfg.head_dim, "query norm", cfg.arch.qk_norm)?;
+        want(&self.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)
+    }
+
+    /// Folds Gemma's "+1" into the norm weights once, so the forward pass is the same for every family.
+    pub fn fold_norm_offset(&mut self) {
+        let bump = |v: &mut Vec<f32>| v.iter_mut().for_each(|x| *x += 1.0);
+        bump(&mut self.attn_norm);
+        bump(&mut self.ffn_norm);
+        for v in [&mut self.post_attn_norm, &mut self.post_ffn_norm, &mut self.q_norm, &mut self.k_norm].into_iter().flatten() {
+            bump(v);
+        }
+    }
+}
+
 pub struct Model {
     pub cfg: Config,
     pub embed: Matrix,
-    pub layers: Vec<Layer>,
+    pub source: Box<dyn LayerSource>,
     pub final_norm: Vec<f32>,
     /// `None` when the embedding matrix is tied to the output.
     pub output: Option<Matrix>,
@@ -45,24 +111,29 @@ pub enum Want {
 }
 
 impl Model {
-    pub fn new(cfg: Config, embed: Matrix, mut layers: Vec<Layer>, mut final_norm: Vec<f32>, output: Option<Matrix>, threads: usize) -> Result<Model> {
-        cfg.validate()?;
-        let shape = |m: &Matrix, r: usize, c: usize, n: &str| if m.rows() == r && m.cols() == c { Ok(()) } else { Err(Error::Config(format!("{n} is {}×{}, expected {r}×{c}", m.rows(), m.cols()))) };
-        shape(&embed, cfg.vocab, cfg.dim, "embedding")?;
+    /// A model with every layer in memory.
+    pub fn new(cfg: Config, embed: Matrix, mut layers: Vec<Layer>, final_norm: Vec<f32>, output: Option<Matrix>, threads: usize) -> Result<Model> {
         if layers.len() != cfg.layers {
             return Err(Error::Config(format!("{} layers supplied, config says {}", layers.len(), cfg.layers)));
         }
+        cfg.validate()?;
         for (i, l) in layers.iter().enumerate() {
-            shape(&l.wq, cfg.q_dim(), cfg.dim, &format!("layer {i} wq"))?;
-            shape(&l.wk, cfg.kv_dim(), cfg.dim, &format!("layer {i} wk"))?;
-            shape(&l.wv, cfg.kv_dim(), cfg.dim, &format!("layer {i} wv"))?;
-            shape(&l.wo, cfg.dim, cfg.q_dim(), &format!("layer {i} wo"))?;
-            shape(&l.gate, cfg.ffn, cfg.dim, &format!("layer {i} gate"))?;
-            shape(&l.up, cfg.ffn, cfg.dim, &format!("layer {i} up"))?;
-            shape(&l.down, cfg.dim, cfg.ffn, &format!("layer {i} down"))?;
-            if l.attn_norm.len() != cfg.dim || l.ffn_norm.len() != cfg.dim {
-                return Err(Error::Config(format!("layer {i} norm weights have the wrong length")));
-            }
+            l.validate(&cfg, i)?;
+        }
+        if cfg.arch.norm_plus_one {
+            layers.iter_mut().for_each(Layer::fold_norm_offset);
+        }
+        Model::with_source(cfg, embed, Box::new(Resident(layers.into_iter().map(Arc::new).collect())), final_norm, output, threads)
+    }
+
+    /// A model whose layers come from `source` (which must already have validated them
+    /// and folded any norm offset).
+    pub fn with_source(cfg: Config, embed: Matrix, source: Box<dyn LayerSource>, mut final_norm: Vec<f32>, output: Option<Matrix>, threads: usize) -> Result<Model> {
+        cfg.validate()?;
+        let shape = |m: &Matrix, r: usize, c: usize, n: &str| if m.rows() == r && m.cols() == c { Ok(()) } else { Err(Error::Config(format!("{n} is {}×{}, expected {r}×{c}", m.rows(), m.cols()))) };
+        shape(&embed, cfg.vocab, cfg.dim, "embedding")?;
+        if source.count() != cfg.layers {
+            return Err(Error::Config(format!("{} layers supplied, config says {}", source.count(), cfg.layers)));
         }
         if final_norm.len() != cfg.dim {
             return Err(Error::Config("final norm has the wrong length".into()));
@@ -72,38 +143,22 @@ impl Model {
             (None, true) => {}
             (None, false) => return Err(Error::Config("no output matrix and embeddings are not tied".into())),
         }
-        for (i, l) in layers.iter().enumerate() {
-            let want = |opt: &Option<Vec<f32>>, len: usize, name: &str, needed: bool| match (opt, needed) {
-                (Some(v), true) if v.len() == len => Ok(()),
-                (None, false) => Ok(()),
-                _ => Err(Error::Config(format!("layer {i}: {name} is {} but the architecture {} it", if opt.is_some() { "present" } else { "missing" }, if needed { "requires" } else { "does not use" }))),
-            };
-            want(&l.post_attn_norm, cfg.dim, "post-attention norm", cfg.arch.post_norms)?;
-            want(&l.post_ffn_norm, cfg.dim, "post-FFN norm", cfg.arch.post_norms)?;
-            want(&l.q_norm, cfg.head_dim, "query norm", cfg.arch.qk_norm)?;
-            want(&l.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)?;
-        }
         if cfg.arch.norm_plus_one {
-            // fold the "+1" into the stored weights once, so the forward pass is the same for every family
-            let bump = |v: &mut Vec<f32>| v.iter_mut().for_each(|x| *x += 1.0);
-            bump(&mut final_norm);
-            for l in &mut layers {
-                bump(&mut l.attn_norm);
-                bump(&mut l.ffn_norm);
-                for v in [&mut l.post_attn_norm, &mut l.post_ffn_norm, &mut l.q_norm, &mut l.k_norm].into_iter().flatten() {
-                    bump(v);
-                }
-            }
+            final_norm.iter_mut().for_each(|x| *x += 1.0);
         }
         let freqs: Vec<f32> = rope_freqs(cfg.head_dim, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
         let freqs_local = rope_freqs(cfg.head_dim, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
-        Ok(Model { cfg, embed, layers, final_norm, output, threads: threads.max(1), freqs, freqs_local })
+        Ok(Model { cfg, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local })
+    }
+
+    /// Layer `i` (shared; streamed models load it on demand).
+    pub fn layer(&self, i: usize) -> Result<Arc<Layer>> {
+        self.source.get(i)
     }
 
     /// Resident weight bytes.
     pub fn bytes(&self) -> usize {
-        let l: usize = self.layers.iter().map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down].iter().map(|m| m.bytes()).sum::<usize>()).sum();
-        l + self.embed.bytes() + self.output.as_ref().map_or(0, |m| m.bytes())
+        self.source.resident_bytes() + self.embed.bytes() + self.output.as_ref().map_or(0, |m| m.bytes())
     }
 
     /// Runs one new token for each sequence in `slots` through every layer
@@ -131,7 +186,9 @@ impl Model {
         }
         let group = c.heads / c.kv_heads;
         let scale = c.arch.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
-        for (li, l) in self.layers.iter().enumerate() {
+        for li in 0..self.source.count() {
+            let layer = self.source.get(li)?;
+            let l = &*layer;
             let local = c.arch.is_local(li);
             let freqs = if local { &self.freqs_local } else { &self.freqs };
             // attention

@@ -1,7 +1,10 @@
 //! Building a [`Model`] from tensors served by a [`WeightProvider`].
 
 use crate::matrix::Matrix;
-use crate::model::{Layer, Model};
+use crate::model::{Layer, LayerSource, Model};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use crate::{Config, Error, Result};
 use ws_core::manifest::{Manifest, TensorEntry};
 use ws_provider::{ReadOptions, WeightProvider};
@@ -182,38 +185,8 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     };
 
     let mut layers = Vec::with_capacity(cfg.layers);
-    let a = &cfg.arch;
     for i in 0..cfg.layers {
-        let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
-        let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
-        let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
-        let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
-        let mat = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
-        let mut extra = extra.into_iter().zip(&extra_names);
-        let mut next_norm = |on: bool, len: usize| -> Result<Option<Vec<f32>>> {
-            if !on {
-                return Ok(None);
-            }
-            let ((e, b), name) = extra.next().expect("one fetched tensor per enabled norm");
-            Ok(Some(vector(name, &e, &b, len)?))
-        };
-        let (post_attn_norm, post_ffn_norm) = (next_norm(a.post_norms, cfg.dim)?, next_norm(a.post_norms, cfg.dim)?);
-        let (q_norm, k_norm) = (next_norm(a.qk_norm, cfg.head_dim)?, next_norm(a.qk_norm, cfg.head_dim)?);
-        layers.push(Layer {
-            attn_norm: vector(&names[0], &got[0].0, &got[0].1, cfg.dim)?,
-            wq: mat(1)?,
-            wk: mat(2)?,
-            wv: mat(3)?,
-            wo: mat(4)?,
-            ffn_norm: vector(&names[5], &got[5].0, &got[5].1, cfg.dim)?,
-            gate: mat(6)?,
-            up: mat(7)?,
-            down: mat(8)?,
-            post_attn_norm,
-            post_ffn_norm,
-            q_norm,
-            k_norm,
-        });
+        layers.push(load_layer(p, cfg, scheme, q, i).await?);
     }
     Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)
 }
@@ -253,4 +226,230 @@ pub async fn discover(p: &WeightProvider, heads: Option<usize>) -> Result<(Confi
         return Ok((cfg, None));
     }
     Ok((Config::infer(m, heads)?, None))
+}
+
+/// Reads layer `i`'s tensors into a [`Layer`] (norm offsets not yet folded in).
+pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize) -> Result<Layer> {
+    let n = scheme.names();
+    let a = &cfg.arch;
+    let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
+    let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
+    let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
+    let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
+    let mat = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+    let mut extra = extra.into_iter().zip(&extra_names);
+    let mut next_norm = |on: bool, len: usize| -> Result<Option<Vec<f32>>> {
+        if !on {
+            return Ok(None);
+        }
+        let ((e, b), name) = extra.next().expect("one fetched tensor per enabled norm");
+        Ok(Some(vector(name, &e, &b, len)?))
+    };
+    let (post_attn_norm, post_ffn_norm) = (next_norm(a.post_norms, cfg.dim)?, next_norm(a.post_norms, cfg.dim)?);
+    let (q_norm, k_norm) = (next_norm(a.qk_norm, cfg.head_dim)?, next_norm(a.qk_norm, cfg.head_dim)?);
+    Ok(Layer {
+        attn_norm: vector(&names[0], &got[0].0, &got[0].1, cfg.dim)?,
+        wq: mat(1)?,
+        wk: mat(2)?,
+        wv: mat(3)?,
+        wo: mat(4)?,
+        ffn_norm: vector(&names[5], &got[5].0, &got[5].1, cfg.dim)?,
+        gate: mat(6)?,
+        up: mat(7)?,
+        down: mat(8)?,
+        post_attn_norm,
+        post_ffn_norm,
+        q_norm,
+        k_norm,
+    })
+}
+
+type LayerCell = Arc<tokio::sync::OnceCell<std::result::Result<Arc<Layer>, String>>>;
+
+struct StreamState {
+    cells: HashMap<usize, LayerCell>,
+    /// Least recently used first.
+    recency: Vec<usize>,
+    sizes: HashMap<usize, usize>,
+}
+
+/// Layers streamed through the provider on demand, so a model larger than
+/// memory can run. Layer `i + 1 … i + depth` are fetched in the background
+/// while layer `i` computes; least-recently-used layers are dropped to stay
+/// within `budget` bytes (the layers in flight are never evicted, so the
+/// budget is a target, not a hard cap on the window).
+pub struct StreamedLayers {
+    provider: WeightProvider,
+    cfg: Config,
+    scheme: Scheme,
+    quantize: Option<Format>,
+    handle: tokio::runtime::Handle,
+    budget: usize,
+    depth: usize,
+    state: Arc<Mutex<StreamState>>,
+    loads: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl StreamedLayers {
+    /// Must be created inside a tokio runtime (it keeps a handle for fetching).
+    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, budget: usize, depth: usize) -> StreamedLayers {
+        StreamedLayers {
+            provider,
+            cfg,
+            scheme,
+            quantize,
+            handle: tokio::runtime::Handle::current(),
+            budget,
+            depth,
+            state: Arc::new(Mutex::new(StreamState { cells: HashMap::new(), recency: Vec::new(), sizes: HashMap::new() })),
+            loads: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// How many layer loads from the provider have happened.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+
+    /// The most layer bytes ever held at once.
+    pub fn peak_bytes(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    fn cell(&self, i: usize) -> LayerCell {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.recency.retain(|x| *x != i);
+        st.recency.push(i);
+        st.cells.entry(i).or_default().clone()
+    }
+
+    fn start(&self, i: usize, cell: LayerCell) -> impl std::future::Future<Output = std::result::Result<Arc<Layer>, String>> + Send + 'static {
+        let (p, cfg, scheme, q) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize);
+        let (state, loads, peak) = (self.state.clone(), self.loads.clone(), self.peak.clone());
+        async move {
+            cell.get_or_init(|| async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                let mut l = load_layer(&p, &cfg, scheme, q, i).await.map_err(|e| e.to_string())?;
+                l.validate(&cfg, i).map_err(|e| e.to_string())?;
+                if cfg.arch.norm_plus_one {
+                    l.fold_norm_offset();
+                }
+                let size = l.bytes();
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                st.sizes.insert(i, size);
+                peak.fetch_max(st.sizes.values().sum(), Ordering::SeqCst);
+                Ok(Arc::new(l))
+            })
+            .await
+            .clone()
+        }
+    }
+
+    fn evict(&self, keep: &[usize]) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let used: usize = st.sizes.values().sum();
+            if used <= self.budget {
+                return;
+            }
+            let Some(victim) = st.recency.iter().copied().find(|x| !keep.contains(x) && st.sizes.contains_key(x)) else { return };
+            st.cells.remove(&victim);
+            st.sizes.remove(&victim);
+            st.recency.retain(|x| *x != victim);
+        }
+    }
+
+    fn block<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| self.handle.block_on(f))
+        } else {
+            self.handle.block_on(f)
+        }
+    }
+}
+
+impl LayerSource for StreamedLayers {
+    fn count(&self) -> usize {
+        self.cfg.layers
+    }
+
+    fn get(&self, i: usize) -> Result<Arc<Layer>> {
+        let n = self.cfg.layers;
+        let cell = self.cell(i);
+        // look ahead (wrapping: the next token starts again at layer 0)
+        let mut window = vec![i];
+        for k in 1..=self.depth.min(n.saturating_sub(1)) {
+            let j = (i + k) % n;
+            window.push(j);
+            let cj = self.cell(j);
+            if cj.get().is_none() {
+                self.handle.spawn(self.start(j, cj));
+            }
+        }
+        // `cell(j)` marked the look-ahead layers as most recent; make `i` the most recent
+        self.cell(i);
+        let result = self.block(self.start(i, cell));
+        match result {
+            Ok(l) => {
+                self.evict(&window);
+                Ok(l)
+            }
+            Err(msg) => {
+                // forget the failed attempt so a later call retries
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.cells.remove(&i);
+                st.recency.retain(|x| *x != i);
+                Err(Error::Context(format!("streaming layer {i} failed: {msg}")))
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).sizes.values().sum()
+    }
+}
+
+/// Builds a model whose layers stream from `provider` within `budget` bytes.
+/// The embedding and output matrices are loaded now and stay resident.
+pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize) -> Result<(Model, Arc<StreamedLayers>)> {
+    let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
+    let n = scheme.names();
+    let (e, b) = read(p, n.embed).await?;
+    let embed = matrix(n.embed, &e, &b, scheme, opts.quantize, false)?;
+    let (e, b) = read(p, n.final_norm).await?;
+    let final_norm = vector(n.final_norm, &e, &b, cfg.dim)?;
+    let output = if p.manifest().tensor(n.output).is_some() {
+        let (e, b) = read(p, n.output).await?;
+        Some(matrix(n.output, &e, &b, scheme, opts.quantize, false)?)
+    } else if cfg.tie_embeddings {
+        None
+    } else {
+        return Err(Error::MissingTensor(n.output.into()));
+    };
+    // fail early if the architecture's tensors are not all present
+    for i in 0..cfg.layers {
+        for t in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down] {
+            let name = n.layer(i, t);
+            if p.manifest().tensor(&name).is_none() {
+                return Err(Error::MissingTensor(name));
+            }
+        }
+    }
+    let layers = Arc::new(StreamedLayers::new(p.clone(), cfg.clone(), scheme, opts.quantize, budget, depth));
+    struct Shared(Arc<StreamedLayers>);
+    impl LayerSource for Shared {
+        fn count(&self) -> usize {
+            self.0.count()
+        }
+        fn get(&self, i: usize) -> Result<Arc<Layer>> {
+            self.0.get(i)
+        }
+        fn resident_bytes(&self) -> usize {
+            self.0.resident_bytes()
+        }
+    }
+    let model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
+    Ok((model, layers))
 }
