@@ -119,11 +119,13 @@ pub struct LoadOptions {
     /// Re-quantize float layer matrices to this format while loading.
     pub quantize: Option<Format>,
     pub threads: usize,
+    /// A LoRA adapter applied alongside the base weights.
+    pub adapter: Option<Arc<crate::lora::Adapter>>,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions { quantize: None, threads: std::thread::available_parallelism().map_or(1, |n| n.get()) }
+        LoadOptions { quantize: None, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), adapter: None }
     }
 }
 
@@ -182,6 +184,9 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     let n = scheme.names();
     let q = opts.quantize;
 
+    if let Some(a) = &opts.adapter {
+        check_adapter(p, cfg, scheme, a)?;
+    }
     let (e, b) = read(p, n.embed).await?;
     let embed = matrix(n.embed, &e, &b, scheme, q, false)?;
     let (e, b) = read(p, n.final_norm).await?;
@@ -197,7 +202,7 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
 
     let mut layers = Vec::with_capacity(cfg.layers);
     for i in 0..cfg.layers {
-        layers.push(load_layer(p, cfg, scheme, q, i).await?);
+        layers.push(load_layer(p, cfg, scheme, q, i, opts.adapter.as_deref()).await?);
     }
     Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)
 }
@@ -240,14 +245,20 @@ pub async fn discover(p: &WeightProvider, heads: Option<usize>) -> Result<(Confi
 }
 
 /// Reads layer `i`'s tensors into a [`Layer`] (norm offsets not yet folded in).
-pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize) -> Result<Layer> {
+pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize, adapter: Option<&crate::lora::Adapter>) -> Result<Layer> {
     let n = scheme.names();
     let a = &cfg.arch;
     let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
     let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
     let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
     let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
-    let mat = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+    let mat = |k: usize| -> Result<Matrix> {
+        let m = matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true)?;
+        Ok(match adapter.and_then(|a| a.updates.get(&names[k])) {
+            Some(l) => Matrix::Adapted { base: Box::new(m), lora: Box::new(l.clone()) },
+            None => m,
+        })
+    };
     let mut extra = extra.into_iter().zip(&extra_names);
     let mut next_norm = |on: bool, len: usize| -> Result<Option<Vec<f32>>> {
         if !on {
@@ -294,6 +305,7 @@ pub struct StreamedLayers {
     cfg: Config,
     scheme: Scheme,
     quantize: Option<Format>,
+    adapter: Option<Arc<crate::lora::Adapter>>,
     handle: tokio::runtime::Handle,
     budget: usize,
     depth: usize,
@@ -304,12 +316,13 @@ pub struct StreamedLayers {
 
 impl StreamedLayers {
     /// Must be created inside a tokio runtime (it keeps a handle for fetching).
-    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, budget: usize, depth: usize) -> StreamedLayers {
+    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, adapter: Option<Arc<crate::lora::Adapter>>, budget: usize, depth: usize) -> StreamedLayers {
         StreamedLayers {
             provider,
             cfg,
             scheme,
             quantize,
+            adapter,
             handle: tokio::runtime::Handle::current(),
             budget,
             depth,
@@ -337,12 +350,12 @@ impl StreamedLayers {
     }
 
     fn start(&self, i: usize, cell: LayerCell) -> impl std::future::Future<Output = std::result::Result<Arc<Layer>, String>> + Send + 'static {
-        let (p, cfg, scheme, q) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize);
+        let (p, cfg, scheme, q, ad) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize, self.adapter.clone());
         let (state, loads, peak) = (self.state.clone(), self.loads.clone(), self.peak.clone());
         async move {
             cell.get_or_init(|| async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                let mut l = load_layer(&p, &cfg, scheme, q, i).await.map_err(|e| e.to_string())?;
+                let mut l = load_layer(&p, &cfg, scheme, q, i, ad.as_deref()).await.map_err(|e| e.to_string())?;
                 l.validate(&cfg, i).map_err(|e| e.to_string())?;
                 if cfg.arch.norm_plus_one {
                     l.fold_norm_offset();
@@ -448,7 +461,10 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
             }
         }
     }
-    let layers = Arc::new(StreamedLayers::new(p.clone(), cfg.clone(), scheme, opts.quantize, budget, depth));
+    if let Some(a) = &opts.adapter {
+        check_adapter(p, cfg, scheme, a)?;
+    }
+    let layers = Arc::new(StreamedLayers::new(p.clone(), cfg.clone(), scheme, opts.quantize, opts.adapter.clone(), budget, depth));
     struct Shared(Arc<StreamedLayers>);
     impl LayerSource for Shared {
         fn count(&self) -> usize {
@@ -463,4 +479,65 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
     }
     let model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
     Ok((model, layers))
+}
+
+/// Every update must target a layer matrix of this base model with matching
+/// dimensions. A silently ignored update would leave the adapter half-applied.
+fn check_adapter(p: &WeightProvider, cfg: &Config, scheme: Scheme, a: &crate::lora::Adapter) -> Result<()> {
+    let n = scheme.names();
+    let layer_targets: std::collections::HashSet<String> = (0..cfg.layers).flat_map(|i| [n.q, n.k, n.v, n.o, n.gate, n.up, n.down].map(|s| n.layer(i, s))).collect();
+    let mut keys: Vec<&String> = a.updates.keys().collect();
+    keys.sort();
+    for k in keys {
+        let l = &a.updates[k];
+        let Some(t) = p.manifest().tensor(k).filter(|_| layer_targets.contains(k)) else {
+            return Err(Error::Config(format!("the adapter modifies '{k}', which is not a layer matrix of this base model (is it an adapter for a different model, or does it target embeddings/lm_head?)")));
+        };
+        let (rows, cols) = shape_2d(t, scheme)?;
+        if (rows, cols) != (l.rows, l.cols) {
+            return Err(Error::Config(format!("the adapter's update for '{k}' is {}×{}, the base tensor is {rows}×{cols}", l.rows, l.cols)));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a PEFT-format adapter (safetensors plus `adapter_config.json`) stored as its own model.
+pub async fn load_adapter(p: &WeightProvider) -> Result<crate::lora::Adapter> {
+    use crate::lora::{Lora, parse_adapter_config, peft_target};
+    let m = p.manifest();
+    let cfg_file = m.files.iter().find(|f| f.path.ends_with("adapter_config.json")).ok_or_else(|| Error::Config("the adapter has no adapter_config.json".into()))?;
+    let text = String::from_utf8_lossy(&p.read_range(&cfg_file.path, 0, cfg_file.size, ReadOptions::default()).await?.to_bytes()).into_owned();
+    let (rank, scale) = parse_adapter_config(&text)?;
+    type Half = Option<(Vec<f32>, usize, usize)>;
+    let mut halves: HashMap<String, (Half, Half)> = HashMap::new();
+    for t in &m.tensors {
+        let Some((target, is_a)) = peft_target(&t.name) else {
+            if t.name.contains("lora_") {
+                return Err(Error::Config(format!("unsupported adapter tensor '{}' (only lora_A / lora_B weights are handled)", t.name)));
+            }
+            continue;
+        };
+        let (_, bytes) = read(p, &t.name).await?;
+        let vals = decode_float(&t.dtype, &bytes).ok_or_else(|| bad(&t.name, format!("unsupported dtype {}", t.dtype)))?;
+        let (r, c) = match t.shape.as_slice() {
+            [r, c] => (*r as usize, *c as usize),
+            _ => return Err(bad(&t.name, "expected a 2-D tensor")),
+        };
+        let e = halves.entry(target).or_default();
+        if is_a { e.0 = Some((vals, r, c)) } else { e.1 = Some((vals, r, c)) }
+    }
+    let mut updates = HashMap::new();
+    for (target, (a, b)) in halves {
+        let (Some((av, ar, ac)), Some((bv, br, bc))) = (a, b) else {
+            return Err(Error::Config(format!("the adapter has only one of lora_A / lora_B for '{target}'")));
+        };
+        if ar != bc {
+            return Err(Error::Config(format!("'{target}': lora_A has rank {ar} but lora_B has rank {bc}")));
+        }
+        updates.insert(target, Lora::new(av, bv, ar, br, ac, scale)?);
+    }
+    if updates.is_empty() {
+        return Err(Error::Config("the adapter contains no lora_A / lora_B tensors".into()));
+    }
+    Ok(crate::lora::Adapter { updates, rank, scale })
 }

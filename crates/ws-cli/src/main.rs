@@ -153,6 +153,9 @@ enum Cmd {
         /// Speculative decoding with an n-gram drafter proposing this many tokens.
         #[arg(long)]
         speculative: Option<usize>,
+        /// A stored LoRA adapter (a PEFT directory imported as its own model) to apply.
+        #[arg(long)]
+        adapter: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
         /// Stream layers on demand within this much memory (e.g. 2GiB) instead of loading the whole model.
@@ -184,6 +187,9 @@ enum Cmd {
         tokenizer: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// A stored LoRA adapter (a PEFT directory imported as its own model) to apply.
+        #[arg(long)]
+        adapter: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
     },
@@ -212,6 +218,9 @@ enum Cmd {
         tokenizer: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// A stored LoRA adapter (a PEFT directory imported as its own model) to apply.
+        #[arg(long)]
+        adapter: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
         #[arg(long, value_parser = parse_size)]
@@ -244,6 +253,9 @@ enum Cmd {
         tokenizer: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// A stored LoRA adapter (a PEFT directory imported as its own model) to apply.
+        #[arg(long)]
+        adapter: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
         /// Stream layers on demand within this much memory (e.g. 2GiB) instead of loading the whole model.
@@ -1022,28 +1034,29 @@ async fn run(cli: Cli) -> Result<()> {
             println!("remaining        {}", human(r.remaining_bytes));
         }
 
-        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch } => {
+        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+            run_cmd::run(&provider, run_cmd::RunArgs { adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await?, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
         }
 
-        Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads } => {
+        Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads, adapter } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0 } }).await?;
+            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0, adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await? } }).await?;
         }
 
-        Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {
+        Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::chat(&provider, run_cmd::ChatArgs { system, max_new, temperature, top_k, top_p, seed, kv, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch } }).await?;
+            let adapter = run_cmd::open_adapter(&store, adapter.as_deref()).await?;
+            run_cmd::chat(&provider, run_cmd::ChatArgs { system, max_new, temperature, top_k, top_p, seed, kv, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, adapter } }).await?;
         }
 
-        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {
+        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch } }).await?;
+            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await? } }).await?;
         }
 
         Cmd::Delta { cmd } => match cmd {

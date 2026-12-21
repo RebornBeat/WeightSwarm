@@ -11,6 +11,7 @@ use ws_runtime::{Config, Engine, GenParams, KvFormat, Sampler, SamplerConfig, To
 use ws_spec::draft::NgramDrafter;
 
 pub struct RunArgs {
+    pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
     pub prompt: String,
     pub max_new: usize,
     pub temperature: f32,
@@ -47,6 +48,8 @@ pub struct LoadArgs {
     pub stream_budget: Option<u64>,
     /// Layers to fetch ahead while streaming.
     pub prefetch: usize,
+    /// A LoRA adapter applied alongside the base weights.
+    pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
 }
 
 pub struct Loaded {
@@ -99,7 +102,10 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
         None | Some("none") => None,
         Some(s) => Some(Format::parse(s).ok_or_else(|| err(format!("unknown quantization format '{s}'")))?),
     };
-    let opts = LoadOptions { quantize, threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())) };
+    let opts = LoadOptions { quantize, threads: a.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())), adapter: a.adapter.clone() };
+    if let Some(ad) = &a.adapter {
+        println!("adapter     rank {} (scale {}), {} matrices, {:.1} MiB", ad.rank, ad.scale, ad.updates.len(), ad.bytes() as f64 / 1048576.0);
+    }
     println!("model       {} layers, dim {}, {} heads ({} kv), vocab {}", cfg.layers, cfg.dim, cfg.heads, cfg.kv_heads, cfg.vocab);
     let model = match a.stream_budget {
         Some(budget) => {
@@ -115,7 +121,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch }).await?;
+    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch, adapter: a.adapter.clone() }).await?;
     let tok = loaded.tokenizer()?;
     let (model, cfg) = (loaded.model, loaded.cfg);
     let prompt = tok.encode_prompt(&a.prompt);
@@ -301,4 +307,12 @@ pub async fn check(provider: &WeightProvider, a: CheckArgs) -> Result<()> {
     }
     println!("ok");
     Ok(())
+}
+
+/// Opens a stored adapter (a PEFT directory imported as its own model).
+pub async fn open_adapter(store: &ws_store::ObjectStore, reference: Option<&str>) -> Result<Option<Arc<ws_runtime::lora::Adapter>>> {
+    let Some(r) = reference else { return Ok(None) };
+    let root = store.resolve(r)?;
+    let p = WeightProvider::open_local(store, &root, ws_provider::ProviderConfig::default())?;
+    Ok(Some(Arc::new(ws_runtime::loader::load_adapter(&p).await.map_err(err)?)))
 }

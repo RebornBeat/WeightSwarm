@@ -46,6 +46,7 @@ weightswarm publish llama3@f16 --seed … --k 4 --n 8 --sign key       # erasure
 
 # run models (CPU)
 weightswarm run <ref> --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
+weightswarm run/chat/serve/check <ref> --adapter <lora-ref>                # apply a stored LoRA adapter
 weightswarm chat <ref> [--system "..."]                            # interactive, keeps its cache between turns
 weightswarm serve <ref> --addr 127.0.0.1:8080 [--api-key K]   # OpenAI-compatible API
 # models larger than RAM: stream layers on demand with read-ahead

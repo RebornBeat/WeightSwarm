@@ -60,9 +60,9 @@ fn greedy(model: Arc<ws_runtime::Model>, prompt: &[u32], n: usize) -> Vec<u32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_streamed_model_gives_the_same_answers_as_a_resident_one_in_a_fraction_of_the_memory() {
     let (p, _h) = provider(Duration::ZERO);
-    let resident = load_model(&p, &cfg(), &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+    let resident = load_model(&p, &cfg(), &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
     let one_layer = resident.layer(0).unwrap().bytes();
-    let (streamed, handle) = load_streamed(&p, &cfg(), &LoadOptions { quantize: None, threads: 1 }, 3 * one_layer, 1).await.unwrap();
+    let (streamed, handle) = load_streamed(&p, &cfg(), &LoadOptions { quantize: None, threads: 1, adapter: None }, 3 * one_layer, 1).await.unwrap();
     let (resident, streamed) = (Arc::new(resident), Arc::new(streamed));
     let prompt = vec![3, 14, 15, 92, 6];
     let (a, b) = tokio::task::spawn_blocking({
@@ -81,7 +81,7 @@ async fn a_streamed_model_gives_the_same_answers_as_a_resident_one_in_a_fraction
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prefetching_ahead_hides_fetch_latency() {
     let (p, _h) = provider(Duration::from_millis(15));
-    let opts = LoadOptions { quantize: None, threads: 1 };
+    let opts = LoadOptions { quantize: None, threads: 1, adapter: None };
     let one_layer = load_model(&p, &cfg(), &opts).await.unwrap().layer(0).unwrap().bytes();
     let run = |depth: usize| {
         let p = p.clone();
@@ -114,7 +114,7 @@ impl Sink for Collect {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batching_amortises_streaming_one_pass_of_layers_serves_every_sequence() {
     let (p, _h) = provider(Duration::ZERO);
-    let opts = LoadOptions { quantize: None, threads: 1 };
+    let opts = LoadOptions { quantize: None, threads: 1, adapter: None };
     let one_layer = load_model(&p, &cfg(), &opts).await.unwrap().layer(0).unwrap().bytes();
     let (m, h) = load_streamed(&p, &cfg(), &opts, 2 * one_layer, 1).await.unwrap();
     let m = Arc::new(m);
@@ -160,6 +160,6 @@ async fn batching_amortises_streaming_one_pass_of_layers_serves_every_sequence()
 async fn missing_tensors_are_reported_before_streaming_starts() {
     let (p, _h) = provider(Duration::ZERO);
     let bigger = Config { layers: 9, ..cfg() };
-    let err = load_streamed(&p, &bigger, &LoadOptions { quantize: None, threads: 1 }, 1 << 20, 1).await.err().expect("layer 8 does not exist");
+    let err = load_streamed(&p, &bigger, &LoadOptions { quantize: None, threads: 1, adapter: None }, 1 << 20, 1).await.err().expect("layer 8 does not exist");
     assert!(err.to_string().contains("model.layers.8"), "{err}");
 }

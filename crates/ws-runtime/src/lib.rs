@@ -16,6 +16,7 @@ pub mod engine;
 pub mod gguf;
 pub mod kv;
 pub mod loader;
+pub mod lora;
 pub mod matrix;
 pub mod model;
 pub mod ops;

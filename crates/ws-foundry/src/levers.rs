@@ -206,7 +206,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(41, "Predictive next-model warming", Ly::Workflow, S::Core, P, "ws-workflow::predict (decision logic)", []),
     lever!(42, "Staged old-model/new-model handover", Ly::Workflow, S::Core, I, "ws-workflow::handover", []),
     lever!(43, "Model-family deltas", Ly::Compression, S::Conditional, I, "ws-compress::planes::delta_compress + `weightswarm delta`", [Network]),
-    lever!(44, "LoRA/adapter hot-swap", Ly::Workflow, S::Core, I, "ws-workflow::adapters (management and compatibility)", []),
+    lever!(44, "LoRA/adapter hot-swap", Ly::Workflow, S::Core, I, "ws-workflow::adapters (management and compatibility) + ws-runtime::lora (PEFT adapters applied alongside any base format, validated against the base)", []),
     lever!(45, "Workflow graph planning", Ly::Workflow, S::Core, P, "ws-workflow::predict", []),
     lever!(46, "Local model import and private manifest", Ly::Orchestration, S::Core, I, "ws-cli import", [LocalModel]),
     lever!(47, "Lazy local file indexing", Ly::Orchestration, S::Core, I, "ws-store::link (zero-copy)", [LocalModel]),

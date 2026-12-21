@@ -894,3 +894,38 @@ fn check_compares_logits_with_a_reference_and_fails_on_mismatch() {
     assert!(e.fail(&["check", "chk", "--tokens", "1,2,3,4", "--heads", "4", "--expect", bad.to_str().unwrap()]).contains("does not match"));
     assert!(e.fail(&["check", "chk", "--tokens", "9999", "--heads", "4"]).contains("vocabulary"));
 }
+
+#[test]
+fn an_imported_lora_adapter_changes_the_model_it_is_applied_to() {
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let cfg = tiny_config();
+    let base = e.work.path().join("lora-base");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("model.safetensors"), random_tensors(&cfg, 14, Scheme::Hf).safetensors("F32")).unwrap();
+    e.ok(&["import", base.to_str().unwrap(), "--name", "lbase", "--revision", "r1"]);
+    let ad = e.work.path().join("lora-adapter");
+    std::fs::create_dir_all(&ad).unwrap();
+    let rank = 2usize;
+    let vals = |n: usize, k: f32| -> Vec<u8> { (0..n).flat_map(|i| (((i * 37 % 19) as f32 - 9.0) * 0.05 * k).to_le_bytes()).collect() };
+    let tensors = [
+        StTensor { name: "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", dtype: "F32", shape: vec![rank as u64, cfg.dim as u64], data: vals(rank * cfg.dim, 1.0) },
+        StTensor { name: "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight", dtype: "F32", shape: vec![cfg.q_dim() as u64, rank as u64], data: vals(cfg.q_dim() * rank, 2.0) },
+    ];
+    std::fs::write(ad.join("adapter_model.safetensors"), safetensors(&tensors, &[])).unwrap();
+    std::fs::write(ad.join("adapter_config.json"), r#"{"r":2,"lora_alpha":16}"#).unwrap();
+    e.ok(&["import", ad.to_str().unwrap(), "--name", "lad", "--revision", "r1"]);
+
+    let logits = |extra: &[&str]| -> Vec<f64> {
+        let mut a = vec!["check", "lbase", "--tokens", "1,2,3,4,5", "--heads", "4", "--top", "3"];
+        a.extend(extra);
+        let out = e.ok(&a);
+        out.lines().filter(|l| l.starts_with("  ")).map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap()).collect()
+    };
+    let plain = logits(&[]);
+    let adapted = logits(&["--adapter", "lad"]);
+    assert_eq!(plain.len(), 3);
+    assert!(plain.iter().zip(&adapted).any(|(a, b)| (a - b).abs() > 1e-4), "{plain:?} vs {adapted:?}");
+    assert!(e.fail(&["check", "lbase", "--tokens", "1", "--heads", "4", "--adapter", "nonexistent"]).contains("nonexistent"));
+}

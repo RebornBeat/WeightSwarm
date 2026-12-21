@@ -14,6 +14,8 @@ pub enum Matrix {
     K(KMatrix),
     /// 16-bit floats kept as stored (half the memory of `F32`), widened as they are used.
     Half { rows: usize, cols: usize, data: Vec<u16>, brain: bool },
+    /// A base matrix with a LoRA update applied alongside it.
+    Adapted { base: Box<Matrix>, lora: Box<crate::lora::Lora> },
 }
 
 impl Matrix {
@@ -42,6 +44,7 @@ impl Matrix {
             Matrix::Quant(q) => q.rows,
             Matrix::K(k) => k.rows,
             Matrix::Half { rows, .. } => *rows,
+            Matrix::Adapted { base, .. } => base.rows(),
         }
     }
 
@@ -51,6 +54,7 @@ impl Matrix {
             Matrix::Quant(q) => q.cols,
             Matrix::K(k) => k.cols,
             Matrix::Half { cols, .. } => *cols,
+            Matrix::Adapted { base, .. } => base.cols(),
         }
     }
 
@@ -61,6 +65,7 @@ impl Matrix {
             Matrix::Quant(q) => q.data.len(),
             Matrix::K(k) => k.data.len(),
             Matrix::Half { data, .. } => data.len() * 2,
+            Matrix::Adapted { base, lora } => base.bytes() + lora.bytes(),
         }
     }
 
@@ -71,6 +76,14 @@ impl Matrix {
             Matrix::Quant(q) => {
                 let rb = q.format.row_bytes(q.cols);
                 dequantize_row(q.format, &q.data[i * rb..(i + 1) * rb], out);
+            }
+            Matrix::Adapted { base, lora } => {
+                base.row(i, out);
+                // row i of scale·B·A = scale · Σ_k B[i,k]·A[k,:]
+                for k in 0..lora.rank {
+                    let w = lora.scale * lora.b[i * lora.rank + k];
+                    out.iter_mut().zip(&lora.a[k * lora.cols..(k + 1) * lora.cols]).for_each(|(o, a)| *o += w * a);
+                }
             }
             Matrix::K(k) => k.dequantize_row(i, out),
             Matrix::Half { cols, data, brain, .. } => out.iter_mut().zip(&data[i * cols..(i + 1) * cols]).for_each(|(o, b)| *o = widen(*b, *brain)),
@@ -87,6 +100,12 @@ impl Matrix {
             }
             Matrix::Quant(q) => q.matvec_rows(x, first, out),
             Matrix::K(k) => k.matmul_rows(x, 1, first, out.len(), out),
+            Matrix::Adapted { base, lora } => {
+                base.rows_into(x, first, out);
+                let mut t = vec![0.0f32; lora.rank];
+                lora.project(x, &mut t);
+                lora.add_rows(&t, first, out);
+            }
             Matrix::Half { cols, data, brain, .. } => {
                 for (r, o) in out.iter_mut().enumerate() {
                     let row = &data[(first + r) * cols..(first + r + 1) * cols];
@@ -109,6 +128,14 @@ impl Matrix {
             }
             Matrix::Quant(q) => q.matmul_rows(xs, batch, first, n, out),
             Matrix::K(k) => k.matmul_rows(xs, batch, first, n, out),
+            Matrix::Adapted { base, lora } => {
+                base.matmul_rows(xs, batch, first, n, out);
+                let mut t = vec![0.0f32; lora.rank];
+                for b in 0..batch {
+                    lora.project(&xs[b * lora.cols..(b + 1) * lora.cols], &mut t);
+                    lora.add_rows(&t, first, &mut out[b * n..(b + 1) * n]);
+                }
+            }
             Matrix::Half { cols, data, brain, .. } => {
                 for b in 0..batch {
                     let x = &xs[b * cols..(b + 1) * cols];
@@ -218,6 +245,43 @@ mod tests {
                     assert_eq!(&ys[b * rows..(b + 1) * rows], &y[..], "input {b}, {threads} threads");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_adapted_matrix_equals_the_merged_dense_matrix_and_zero_scale_changes_nothing() {
+        use crate::lora::Lora;
+        let (rows, cols, rank, batch) = (50, 64, 4, 3);
+        let w = data(rows * cols, 21);
+        let (a, b) = (data(rank * cols, 22), data(rows * rank, 23));
+        let xs = data(batch * cols, 24);
+        for base in [Matrix::from_f32(rows, cols, w.clone()), Matrix::quantized(rows, cols, &w, Format::Q8_0)] {
+            let lora = Lora::new(a.clone(), b.clone(), rank, rows, cols, 0.7).unwrap();
+            let adapted = Matrix::Adapted { base: Box::new(base.clone()), lora: Box::new(lora.clone()) };
+            // reference: dequantized base + dense update, applied as one matrix
+            let mut merged = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                base.row(r, &mut merged[r * cols..(r + 1) * cols]);
+            }
+            merged.iter_mut().zip(lora.dense()).for_each(|(m, d)| *m += d);
+            let reference = Matrix::from_f32(rows, cols, merged);
+            for threads in [1, 3] {
+                let (mut y1, mut y2) = (vec![0.0; batch * rows], vec![0.0; batch * rows]);
+                adapted.matmul(&xs, batch, &mut y1, threads);
+                reference.matmul(&xs, batch, &mut y2, threads);
+                assert!(y1.iter().zip(&y2).all(|(p, q)| (p - q).abs() < 1e-4 * q.abs().max(1.0)), "threads {threads}");
+            }
+            let (mut r1, mut r2) = (vec![0.0; cols], vec![0.0; cols]);
+            adapted.row(9, &mut r1);
+            reference.row(9, &mut r2);
+            assert!(r1.iter().zip(&r2).all(|(p, q)| (p - q).abs() < 1e-5));
+            // scale 0: exactly the base
+            let off = Matrix::Adapted { base: Box::new(base.clone()), lora: Box::new(Lora::new(a.clone(), b.clone(), rank, rows, cols, 0.0).unwrap()) };
+            let (mut y3, mut y4) = (vec![0.0; batch * rows], vec![0.0; batch * rows]);
+            off.matmul(&xs, batch, &mut y3, 1);
+            base.matmul(&xs, batch, &mut y4, 1);
+            assert_eq!(y3, y4);
+            assert!(adapted.bytes() > base.bytes());
         }
     }
 

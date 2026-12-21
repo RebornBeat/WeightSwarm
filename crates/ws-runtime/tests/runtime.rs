@@ -344,14 +344,14 @@ async fn a_model_streamed_through_the_provider_runs_identically_to_the_in_memory
     assert_eq!((inferred.vocab, inferred.dim, inferred.layers, inferred.kv_heads, inferred.ffn, inferred.head_dim), (cfg.vocab, cfg.dim, cfg.layers, cfg.kv_heads, cfg.ffn, cfg.head_dim));
     assert!(Config::infer(provider.manifest(), None).is_err(), "heads cannot be derived from weights");
 
-    let streamed = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 2 }).await.unwrap();
+    let streamed = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 2, adapter: None }).await.unwrap();
     let direct = set.model(None, 1);
     let toks = prompt(9, cfg.vocab, 2);
     let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
     assert_eq!(streamed.forward(&toks, &mut c1, Want::All).unwrap(), direct.forward(&toks, &mut c2, Want::All).unwrap());
 
     // quantize-on-load shrinks it; an F16 file loads and stays close
-    let q8 = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1 }).await.unwrap();
+    let q8 = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1, adapter: None }).await.unwrap();
     assert!(q8.bytes() < streamed.bytes());
     let mut c3 = KvCache::new(&cfg, KvFormat::F32);
     let lq = q8.forward(&toks, &mut c3, Want::Last).unwrap().remove(0);
@@ -373,7 +373,7 @@ async fn gguf_style_tensors_are_recognised_and_missing_ones_reported() {
     let provider = provider_for(&store, &src, "g");
     let inferred = Config::infer(provider.manifest(), Some(cfg.heads)).unwrap();
     assert!(inferred.rope_interleaved, "ggml naming implies the interleaved rope layout");
-    let model = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+    let model = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
     let toks = prompt(6, cfg.vocab, 1);
     let mut c = KvCache::new(&cfg, KvFormat::F32);
     let got = model.forward(&toks, &mut c, Want::All).unwrap();
@@ -611,7 +611,7 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
     assert_eq!(ids[0], 1, "BOS first");
     assert_eq!(tok.decode(&ids[1..]), " the dog");
 
-    let streamed = load_model(&provider, &cfg, &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+    let streamed = load_model(&provider, &cfg, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
     // the same weights built directly (matrices quantized to Q8_0 exactly as the file stores them)
     let direct = set.model(Some(Format::Q8_0), 1);
     let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
@@ -682,7 +682,7 @@ async fn k_quant_gguf_tensors_load_and_compute_like_their_dequantized_weights() 
     let (found, tok) = ws_runtime::loader::discover(&provider, None).await.unwrap();
     assert!(tok.is_none(), "no tokenizer in this file");
     assert_eq!((found.dim, found.layers, found.kv_heads, found.rope_interleaved), (256, 2, 2, true));
-    let model = load_model(&provider, &Config { max_seq: 256, ..found }, &LoadOptions { quantize: None, threads: 2 }).await.unwrap();
+    let model = load_model(&provider, &Config { max_seq: 256, ..found }, &LoadOptions { quantize: None, threads: 2, adapter: None }).await.unwrap();
     assert!(model.layer(0).unwrap().wq.bytes() * 5 < 256 * 256 * 4 * 2, "the K-quant bytes stay packed in memory");
     let reference = set.model(None, 1);
     let toks = prompt(10, cfg.vocab, 5);
@@ -706,14 +706,14 @@ async fn sixteen_bit_checkpoints_stay_sixteen_bit_in_memory_and_compute_the_same
         std::fs::write(dir.join("model.safetensors"), set.safetensors(dtype)).unwrap();
         let provider = provider_for(&store, &dir, "half");
         let inferred = Config::infer(provider.manifest(), Some(cfg.heads)).unwrap();
-        let loaded = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+        let loaded = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
         let widened = set.rounded_through(dtype).model(None, 1);
         assert!(loaded.bytes() * 19 < widened.bytes() * 10, "{dtype}: {} vs {} bytes", loaded.bytes(), widened.bytes());
         let toks = prompt(9, cfg.vocab, 3);
         let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
         assert_eq!(loaded.forward(&toks, &mut c1, Want::All).unwrap(), widened.forward(&toks, &mut c2, Want::All).unwrap(), "{dtype}");
         // asking to re-quantize still works from a 16-bit file
-        let q = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1 }).await.unwrap();
+        let q = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1, adapter: None }).await.unwrap();
         assert!(q.bytes() < loaded.bytes());
     }
 }
