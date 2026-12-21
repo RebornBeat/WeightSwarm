@@ -45,6 +45,11 @@ pub fn gelu_tanh(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
 }
 
+/// Exact GELU, `x · Φ(x)`.
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + libm::erff(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
 /// Per-pair rotation frequencies `theta^(-2i/head_dim)`.
 pub fn rope_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
     (0..head_dim / 2).map(|i| theta.powf(-2.0 * i as f32 / head_dim as f32)).collect()
@@ -135,6 +140,14 @@ mod tests {
         let n0: f32 = q[..4].iter().map(|x| x * x).sum();
         let n1: f32 = r[..4].iter().map(|x| x * x).sum();
         assert!((n0 - n1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn exact_gelu_known_values() {
+        assert!(gelu(0.0).abs() < 1e-9);
+        assert!((gelu(1.0) - 0.841_344_7).abs() < 1e-6, "{}", gelu(1.0));
+        assert!((gelu(-1.0) + 0.158_655_3).abs() < 1e-6);
+        assert!((gelu(3.0) - 2.995_949).abs() < 1e-5);
     }
 
     #[test]

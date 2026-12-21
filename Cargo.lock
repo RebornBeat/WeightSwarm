@@ -2145,6 +2145,7 @@ dependencies = [
  "fancy-regex",
  "futures",
  "half",
+ "libm",
  "serde",
  "serde_json",
  "tempfile",

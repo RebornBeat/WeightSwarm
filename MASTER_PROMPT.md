@@ -1,6 +1,6 @@
 # WeightSwarm — Master Prompt
 
-*Last reviewed: 2026-12-21 (MoE runtime, web seeds, Phi-3, tiny-random verification added).*
+*Last reviewed: 2026-12-21 (configurable activations; MoE/Phi-3 verified with tiny random checkpoints).*
 
 Give this whole file to any capable coding model (or human) as its standing
 instructions, then attach the context files listed in §2. It is written to be
@@ -195,6 +195,7 @@ state clearly that the real checkpoint is unrun.
   permuted), Gemma/Qwen/Glimmer = split halves; centered-norm +1 and Glimmer's query scale
   are baked into weights; Llama 3 GGUFs carry `rope_freqs.weight`; unsloth dynamic quants mix
   K-quants with IQ types.
+- `hidden_act`/`hidden_activation` must be read from the config (silu, gelu, gelu_pytorch_tanh, relu); tolerances for random-weight checks must be *relative to the logit spread*.
 - Decode is memory-bound; batching, 16-bit-in-RAM, and quantization are the levers; the
   canonical dot keeps all paths bit-identical.
 - Muse Glimmer 1.5 is dense, gated-attention, NoPE-on-global-layers, 1M context; the text

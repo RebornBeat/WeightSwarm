@@ -5,8 +5,24 @@ use ws_core::manifest::Manifest;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     Silu,
-    /// `gelu_pytorch_tanh`, used by Gemma.
+    /// `gelu_pytorch_tanh` / `gelu_new` / `gelu_fast`, used by Gemma.
     GeluTanh,
+    /// Exact (erf) GELU, `hidden_act: "gelu"`.
+    Gelu,
+    Relu,
+}
+
+impl Activation {
+    /// From a Hugging Face `hidden_act` / `hidden_activation` name.
+    pub fn from_name(s: &str) -> Option<Activation> {
+        Some(match s {
+            "silu" | "swish" => Activation::Silu,
+            "gelu_pytorch_tanh" | "gelu_new" | "gelu_fast" | "gelu_tanh" => Activation::GeluTanh,
+            "gelu" => Activation::Gelu,
+            "relu" => Activation::Relu,
+            _ => return None,
+        })
+    }
 }
 
 /// Which layers use sliding-window attention.
@@ -357,6 +373,12 @@ impl Config {
             }
         }
         let ffn_width = if arch.moe.is_some() && num("intermediate_size").is_none() { arch.moe.as_ref().map_or(0, |m| m.expert_ff) } else { need("intermediate_size")? };
+        // the feed-forward activation is whatever the config names (Gemma's tanh GELU stays the default there)
+        // (Gemma 1 configs say "gelu" but its reference code uses the tanh form, so only `hidden_activation` counts there)
+        let act_name = if model_type.starts_with("gemma") { v.get("hidden_activation") } else { v.get("hidden_activation").or_else(|| v.get("hidden_act")) };
+        if let Some(name) = act_name.and_then(|a| a.as_str()) {
+            arch.activation = Activation::from_name(name).ok_or_else(|| Error::Config(format!("activation '{name}' is not supported")))?;
+        }
         let cfg = Config {
             arch,
             vocab: need("vocab_size")?,

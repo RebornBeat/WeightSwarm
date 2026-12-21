@@ -120,6 +120,10 @@ tiny model (`scripts/glimmer_reference.py`, difference < 1e-5). The real 30B
 checkpoint has not been run: it needs ~16 GB for the Q4_K GGUF and several
 minutes per token on this machine's CPU (see "What it takes to run Glimmer").
 
+**Verified with tiny random checkpoints** (`scripts/verify_tiny.py`, a few MB each, compared with
+transformers): Mistral, Gemma 2, Gemma 3, Phi-3 (fused projections + LongRoPE), Qwen3-MoE, Qwen2-MoE
+(shared expert), Granite-MoE (fused experts). See `CHECKLIST.md` §1.
+
 **Still unverified against reference outputs:** Mistral, Gemma 2, the K-quant
 and GGUF readers on a real GGUF file (they are checked against hand-packed
 blocks only), and tokenizers other than those in the table.

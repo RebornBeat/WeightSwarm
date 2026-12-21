@@ -60,12 +60,16 @@ pub struct LoadArgs {
 pub struct Loaded {
     pub model: Arc<ws_runtime::Model>,
     pub tokenizer: Option<Arc<Tokenizer>>,
+    pub tokenizer_problem: Option<String>,
     pub cfg: Config,
 }
 
 impl Loaded {
     pub fn tokenizer(&self) -> Result<Arc<Tokenizer>> {
-        self.tokenizer.clone().ok_or_else(|| err("no tokenizer: pass --tokenizer, or import a model directory containing tokenizer.json, or use a GGUF file that embeds one"))
+        self.tokenizer.clone().ok_or_else(|| match &self.tokenizer_problem {
+            Some(p) => err(format!("this model's tokenizer.json cannot be used: {p}")),
+            None => err("no tokenizer: pass --tokenizer, or import a model directory containing tokenizer.json, or use a GGUF file that embeds one"),
+        })
     }
 }
 
@@ -95,11 +99,19 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
         (None, None) => return Err(err("no configuration available")),
     };
     cfg.max_seq = a.ctx.unwrap_or(cfg.max_seq.min(8192)); // the KV cache grows with use; cap what is reserved up front
+    let mut tokenizer_problem: Option<String> = None;
     let tok = match (&a.tokenizer, embedded_tok) {
         (Some(p), _) => Some(Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?),
         (None, Some(t)) => Some(t),
         (None, None) => match manifest_file(provider, "tokenizer.json").await.and_then(|b| String::from_utf8(b).ok()) {
-            Some(t) => Some(Tokenizer::from_hf_json(&t).map_err(err)?),
+            // a tokenizer this reader cannot handle only matters to commands that tokenize text
+            Some(t) => match Tokenizer::from_hf_json(&t) {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    tokenizer_problem = Some(e.to_string());
+                    None
+                }
+            },
             None => None,
         },
     };
@@ -121,7 +133,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
         None => Arc::new(load_model(provider, &cfg, &opts).await.map_err(err)?),
     };
     println!("loaded      {:.1} MiB resident in {:.2}s", model.bytes() as f64 / 1048576.0, started.elapsed().as_secs_f64());
-    Ok(Loaded { model, tokenizer: tok.map(Arc::new), cfg })
+    Ok(Loaded { model, tokenizer: tok.map(Arc::new), tokenizer_problem, cfg })
 }
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {

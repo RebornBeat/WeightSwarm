@@ -156,6 +156,8 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                         (match a.activation {
                             Activation::Silu => gv / (1.0 + (-gv).exp()),
                             Activation::GeluTanh => gelu(*gv),
+                            Activation::Gelu => 0.5 * gv * (1.0 + libm::erff(gv / std::f32::consts::SQRT_2)),
+                            Activation::Relu => gv.max(0.0),
                         }) * u
                     })
                     .collect();
@@ -1047,5 +1049,29 @@ fn mixture_of_experts_layers_match_the_reference_in_every_layout() {
         let both = model.decode_batch(&mut [ws_runtime::Slot { cache: &mut a, token: toks[5] }, ws_runtime::Slot { cache: &mut b, token: toks[8] }]).unwrap();
         assert_eq!(both[0], got[5], "{kind}: sequence A inside a batch");
         assert_eq!(both[1], got[8], "{kind}: sequence B inside a batch");
+    }
+}
+
+#[test]
+fn the_configured_activation_is_used_not_assumed() {
+    use ws_runtime::config::Activation;
+    let cfg_for = |act: &str| Config::from_hf_json(&format!(r#"{{"vocab_size":10,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":8,"hidden_act":"{act}"}}"#)).map(|c| c.arch.activation);
+    assert_eq!(cfg_for("silu").unwrap(), Activation::Silu);
+    assert_eq!(cfg_for("gelu").unwrap(), Activation::Gelu);
+    assert_eq!(cfg_for("gelu_pytorch_tanh").unwrap(), Activation::GeluTanh);
+    assert_eq!(cfg_for("relu").unwrap(), Activation::Relu);
+    assert!(cfg_for("mish").is_err());
+    // and each one changes the output of a model built from the same weights
+    let base = tiny_config();
+    let toks = prompt(8, base.vocab, 3);
+    let run = |a: Activation| {
+        let c = Config { arch: ws_runtime::config::Arch { activation: a, ..base.arch.clone() }, ..base.clone() };
+        let mut set = random_tensors(&base, 5, Scheme::Hf);
+        set.cfg = c.clone();
+        set.model(None, 1).forward(&toks, &mut KvCache::new(&c, KvFormat::F32), Want::Last).unwrap().remove(0)
+    };
+    let silu = run(Activation::Silu);
+    for a in [Activation::Gelu, Activation::GeluTanh, Activation::Relu] {
+        assert!(max_abs_diff(&silu, &run(a)) > 1e-4, "{a:?} behaves like silu");
     }
 }

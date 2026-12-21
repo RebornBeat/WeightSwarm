@@ -60,7 +60,7 @@ top-1 and same greedy text), Q4_0 (top-1 unchanged), layer streaming with a smal
 budget (same text), `chat`, speed (Gemma 270M ≈ 10 tok/s, Llama 1B ≈ 2.5 tok/s bf16,
 Qwen 0.5B ≈ 8 tok/s on a 4-core i5-7200U).
 
-**Verified with tiny random checkpoints** (`scripts/verify_tiny.py`, relative tolerance 2e-4 of the logit spread, three sequence lengths incl. one past the sliding window): Mistral (`yujiepan/mistral-tiny-random`), Gemma 2 (`yujiepan/gemma-2-tiny-random`: soft-caps, alternating windows, post-norms), Gemma 3 text (`katuni4ka/tiny-random-gemma3-text`) — all PASS. Phi-3 (`yujiepan/phi-3-tiny-random`) was implemented afterwards and awaits its re-run.
+**Verified with tiny random checkpoints** (`scripts/verify_tiny.py`, relative tolerance 2e-4 of the logit spread, three sequence lengths incl. one past the sliding window): Mistral (`yujiepan/mistral-tiny-random`), Gemma 2 (`yujiepan/gemma-2-tiny-random`: soft-caps, alternating windows, post-norms), Gemma 3 text (`katuni4ka/tiny-random-gemma3-text`) — all PASS. Phi-3 (`yujiepan/phi-3-tiny-random`: fused qkv/gate_up, LongRoPE `su`, attention scaling), Qwen3-MoE (`yujiepan/qwen3-moe-tiny-random`), Qwen2-MoE (`hf-tiny-v2/tiny-random-Qwen2MoeForCausalLM`: gated shared expert, GELU, no top-k renorm) and Granite-MoE (`katuni4ka/tiny-random-granite-moe`: fused 3-D experts, multipliers) — all PASS at ≤4e-5 absolute. Mixtral could not be checked: `yujiepan/mixtral-tiny-random` has head_dim 1 and `vprovorg/tiny-random-Mixtral-8x7B-v0.1` stores headless tensor names (`layers.N…` without `model.`); find another tiny Mixtral (the layout itself is covered by the Rust reference test).
 
 **Not yet verified on a real file:** Gemma 1, Q2_K/Q3_K/Q5_K/Q8_0/
 Q4_0/Q4_1/F16 GGUF files (the loop that would have checked them was stopped by the
@@ -170,6 +170,11 @@ to the logit spread, since random weights give small logits). Candidates for the
 families: `yujiepan/mixtral-tiny-random`, `yujiepan/qwen3-moe-tiny-random`,
 `hf-tiny-v2/tiny-random-Qwen2MoeForCausalLM`, `hf-tiny-v2/tiny-random-OlmoeForCausalLM`,
 `katuni4ka/tiny-random-granite-moe`, `yujiepan/phi-3-tiny-random`.
+
+**F-15 `hidden_act` is configuration, not an assumption.** The Qwen2-MoE tiny checkpoint uses exact
+GELU; hard-coding SiLU gave a 3e-4 relative error that looked like a rounding problem and was
+found only because the tolerance was relative to the logit spread. Gemma 1 configs say `gelu` but its
+reference code uses the tanh form, so for Gemma only `hidden_activation` is honoured.
 
 **F-13 Web seeds.** A model can be imported from HTTPS without keeping a copy: the file is
 streamed once to build the manifest, afterwards the provider fetches chunks by `Range`

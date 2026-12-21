@@ -10,6 +10,7 @@ bytes.workspace = true
 fancy-regex = "0.21.0"
 futures.workspace = true
 half = "2"
+libm = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

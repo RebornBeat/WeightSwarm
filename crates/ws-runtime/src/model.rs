@@ -1,6 +1,6 @@
 use crate::kv::KvCache;
 use crate::matrix::Matrix;
-use crate::ops::{dot, gelu_tanh, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax};
+use crate::ops::{dot, gelu, gelu_tanh, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax};
 use crate::config::Activation;
 use crate::{Config, Error, Result};
 use std::sync::Arc;
@@ -596,6 +596,8 @@ fn activate(a: Activation, gate: &mut [f32], up: &[f32]) {
     match a {
         Activation::Silu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = silu(*g) * u),
         Activation::GeluTanh => gate.iter_mut().zip(up).for_each(|(g, u)| *g = gelu_tanh(*g) * u),
+        Activation::Gelu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = gelu(*g) * u),
+        Activation::Relu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = g.max(0.0) * u),
     }
 }
 
