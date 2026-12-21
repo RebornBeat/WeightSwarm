@@ -1,0 +1,12 @@
+[package]
+name = "ws-compress"
+description = "Lossless weight compression: float byte-plane splitting with a rANS entropy coder, and tensor delta encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+half = "2"

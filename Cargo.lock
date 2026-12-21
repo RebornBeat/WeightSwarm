@@ -1661,6 +1661,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ws-compress",
  "ws-core",
  "ws-erasure",
  "ws-foundry",
@@ -1673,6 +1674,14 @@ dependencies = [
  "ws-store",
  "ws-swarm",
  "ws-telemetry",
+]
+
+[[package]]
+name = "ws-compress"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "thiserror",
 ]
 
 [[package]]

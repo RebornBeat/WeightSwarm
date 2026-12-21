@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,6 +40,11 @@ ws-kv = { path = "crates/ws-kv" }
 ws-workflow = { path = "crates/ws-workflow" }
 ws-infer = { path = "crates/ws-infer" }
 ws-foundry = { path = "crates/ws-foundry" }
+ws-compress = { path = "crates/ws-compress" }
+
+[profile.dev]
+# Full debug info made the build tree balloon past 13 GB; line tables keep backtraces.
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

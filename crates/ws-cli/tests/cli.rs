@@ -643,3 +643,85 @@ fn foundry_tune_reports_honestly_and_capsules_flow_end_to_end() {
 fn Keypair_hex() -> String {
     ws_core::Keypair::generate().public().to_hex()
 }
+
+// ───────────────────────────── deltas ─────────────────────────────
+
+fn finetune_pair(e: &Env) -> (PathBuf, PathBuf) {
+    let make = |dir: &Path, eps: f32| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut rng = ws_telemetry::stats::Rng::new(42);
+        let mut t = |name: &'static str, rows: u64, cols: u64| {
+            let data: Vec<u8> = (0..rows * cols)
+                .flat_map(|_| {
+                    let w = (rng.unit() as f32 - 0.5) * 0.1;
+                    // the fine-tune nudges each weight by up to ±eps (relative)
+                    let nudge = 1.0 + (rng.unit() as f32 - 0.5) * 2.0 * eps; // always drawn, so both models share one random stream
+                    half::f16::from_f32(w * nudge).to_le_bytes()
+                })
+                .collect();
+            StTensor { name, dtype: "F16", shape: vec![rows, cols], data }
+        };
+        // the same random stream is consumed identically so only the nudge differs
+        let a = t("model.layers.0.self_attn.q_proj.weight", 128, 128);
+        let b = t("model.layers.0.mlp.up_proj.weight", 256, 128);
+        std::fs::write(dir.join("model.safetensors"), safetensors(&[a, b], &[("format", "pt")])).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    };
+    let (base, ft) = (e.work.path().join("delta-base"), e.work.path().join("delta-ft"));
+    make(&base, 0.0);
+    make(&ft, 0.0015);
+    (base, ft)
+}
+
+#[test]
+fn a_fine_tune_ships_as_a_small_delta_and_rebuilds_bit_for_bit() {
+    let e = env();
+    let (base, ft) = finetune_pair(&e);
+    e.ok(&["import", base.to_str().unwrap(), "--name", "base", "--revision", "1"]);
+    let out = e.ok(&["import", ft.to_str().unwrap(), "--name", "ft", "--revision", "1"]);
+    let ft_root = root_of(&out);
+
+    let delta = e.work.path().join("ft.wsdp");
+    let created = e.ok(&["delta", "create", "base", "ft", "--out", delta.to_str().unwrap()]);
+    assert!(created.contains("2 as deltas"), "{created}");
+    let target_size = std::fs::metadata(ft.join("model.safetensors")).unwrap().len() + std::fs::metadata(ft.join("config.json")).unwrap().len();
+    let delta_size = std::fs::metadata(&delta).unwrap().len();
+    assert!(delta_size < target_size * 7 / 10, "delta {delta_size} B vs target {target_size} B");
+
+    let rebuilt = e.work.path().join("rebuilt");
+    e.ok(&["delta", "apply", "base", delta.to_str().unwrap(), "--out", rebuilt.to_str().unwrap()]);
+    for f in ["model.safetensors", "config.json"] {
+        assert_eq!(std::fs::read(rebuilt.join(f)).unwrap(), std::fs::read(ft.join(f)).unwrap(), "{f} must be bit-identical");
+    }
+
+    // registering links the rebuilt files and verifies against the original manifest
+    let reg = e.ok(&["delta", "apply", "base", delta.to_str().unwrap(), "--out", rebuilt.to_str().unwrap(), "--register"]);
+    assert!(reg.contains(&ft_root), "{reg}");
+    assert!(e.ok(&["verify", &ft_root[..12]]).contains("result      ok"));
+}
+
+#[test]
+fn corrupt_or_foreign_deltas_are_rejected() {
+    let e = env();
+    let (base, ft) = finetune_pair(&e);
+    e.ok(&["import", base.to_str().unwrap(), "--name", "base", "--revision", "1"]);
+    e.ok(&["import", ft.to_str().unwrap(), "--name", "ft", "--revision", "1"]);
+    let delta = e.work.path().join("ft.wsdp");
+    e.ok(&["delta", "create", "base", "ft", "--out", delta.to_str().unwrap()]);
+    let out = e.work.path().join("out");
+
+    // flip a byte in the blob area: the end-to-end hash must catch it
+    let mut bytes = std::fs::read(&delta).unwrap();
+    let n = bytes.len();
+    bytes[n - 100] ^= 0xFF;
+    let bad = e.work.path().join("bad.wsdp");
+    std::fs::write(&bad, &bytes).unwrap();
+    assert!(!e.run(&["delta", "apply", "base", bad.to_str().unwrap(), "--out", out.to_str().unwrap()]).status.success());
+    // not a delta at all
+    let junk = e.work.path().join("junk");
+    std::fs::write(&junk, b"hello").unwrap();
+    assert!(e.fail(&["delta", "apply", "base", junk.to_str().unwrap(), "--out", out.to_str().unwrap()]).contains("not a WeightSwarm delta"));
+    // applied to the wrong base the result cannot match the manifest
+    e.ok(&["import", e.work.path().join("model").to_str().map(|_| f16_model(&e)).unwrap().to_str().unwrap(), "--name", "other", "--revision", "1"]);
+    assert!(!e.run(&["delta", "apply", "other", delta.to_str().unwrap(), "--out", out.to_str().unwrap()]).status.success());
+}

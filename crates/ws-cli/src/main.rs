@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod delta_cmd;
 mod expertpack;
 mod foundry_cmd;
 mod plan_cmd;
@@ -117,6 +118,11 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Compressed differences between a fine-tune and its base.
+    Delta {
+        #[command(subcommand)]
+        cmd: DeltaCmd,
+    },
     /// The acceleration-lever registry: what exists, what applies, what is built.
     Levers {
         /// all | implemented | partial | planned | out-of-scope
@@ -252,6 +258,22 @@ enum Cmd {
         /// Sign the plan with this key file.
         #[arg(long)]
         sign: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeltaCmd {
+    /// Write the compressed difference of `target` from `base`.
+    Create { base: String, target: String, #[arg(long)] out: PathBuf },
+    /// Rebuild the target model's files from a delta and its base.
+    Apply {
+        base: String,
+        delta: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Register the rebuilt model (linked in place) in the store.
+        #[arg(long)]
+        register: bool,
     },
 }
 
@@ -864,6 +886,38 @@ async fn run(cli: Cli) -> Result<()> {
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
         }
+
+        Cmd::Delta { cmd } => match cmd {
+            DeltaCmd::Create { base, target, out } => {
+                let (br, tr) = (store.resolve(&base)?, store.resolve(&target)?);
+                let bp = WeightProvider::open_local(&store, &br, ProviderConfig::default())?;
+                let tp = WeightProvider::open_local(&store, &tr, ProviderConfig::default())?;
+                let started = Instant::now();
+                let c = delta_cmd::create(&bp, &br, &tp, &store.load_envelope(&tr)?, &out).await?;
+                println!("delta       {} ({:.1}% of the target's {})", human(c.delta_bytes), 100.0 * c.delta_bytes as f64 / c.target_bytes.max(1) as f64, human(c.target_bytes));
+                println!("tensors     {} as deltas, {} stored whole", c.delta_tensors, c.full_tensors);
+                println!("time        {:.2}s", started.elapsed().as_secs_f64());
+            }
+            DeltaCmd::Apply { base, delta, out, register } => {
+                let br = store.resolve(&base)?;
+                let bp = WeightProvider::open_local(&store, &br, ProviderConfig::default())?;
+                let (env, expected_base) = delta_cmd::apply(&bp, &delta, &out).await?;
+                if expected_base != br {
+                    eprintln!("warning: this delta was made against base {expected_base}, not {br}");
+                }
+                println!("rebuilt     {}@{} into {}", env.manifest.name, env.manifest.revision, out.display());
+                if register {
+                    let root = store.save_envelope(&env)?;
+                    let abs = out.canonicalize()?;
+                    let r = import_path(&abs, &ImportOptions { name: env.manifest.name.clone(), revision: env.manifest.revision.clone(), license: env.manifest.license.clone(), source: env.manifest.provenance.source.clone(), created_unix: env.manifest.provenance.created_unix, base: env.manifest.base.clone() }, &mut NullSink)?;
+                    if r.manifest.root_id()? != root {
+                        return Err(Error::Integrity { id: root, reason: "rebuilt files do not re-import to the target manifest".into() });
+                    }
+                    store.save_link(&LinkRecord { manifest: root, base: abs, files: r.files.iter().map(|f| LinkFile { path: f.rel.clone(), size: f.size, mtime_ns: f.mtime_ns }).collect() })?;
+                    println!("registered  {root}");
+                }
+            }
+        },
 
         Cmd::Levers { filter, for_model, json } => {
             let text = match for_model {
