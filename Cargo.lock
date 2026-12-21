@@ -1896,6 +1896,7 @@ dependencies = [
  "serde",
  "thiserror",
  "ws-core",
+ "ws-telemetry",
 ]
 
 [[package]]
