@@ -7,6 +7,7 @@
 //! exact speculative sampling. It is a real engine — small and unfused, not
 //! a replacement for GPU runtimes.
 
+pub mod batch;
 pub mod config;
 pub mod engine;
 pub mod gguf;
@@ -25,7 +26,7 @@ pub use config::Config;
 pub use engine::{Engine, GenParams, Stats};
 pub use kv::{KvCache, KvFormat};
 pub use matrix::Matrix;
-pub use model::{Model, Want};
+pub use model::{Model, Slot, Want};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;
 

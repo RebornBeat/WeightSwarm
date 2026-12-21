@@ -67,6 +67,58 @@ impl Matrix {
         }
     }
 
+    fn matmul_rows(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
+        match self {
+            Matrix::F32 { cols, data, .. } => {
+                for b in 0..batch {
+                    let x = &xs[b * cols..(b + 1) * cols];
+                    for r in 0..n {
+                        let row = &data[(first + r) * cols..(first + r + 1) * cols];
+                        out[b * n + r] = row.iter().zip(x).map(|(a, v)| a * v).sum();
+                    }
+                }
+            }
+            Matrix::Quant(q) => q.matmul_rows(xs, batch, first, n, out),
+        }
+    }
+
+    /// `Y = X·Wᵀ` for `batch` input vectors laid out back to back
+    /// (`xs: batch × cols`, `ys: batch × rows`). Quantized weights are decoded
+    /// once for the whole batch. Each output is bit-identical to what
+    /// [`matvec`](Self::matvec) gives for that input alone.
+    pub fn matmul(&self, xs: &[f32], batch: usize, ys: &mut [f32], threads: usize) {
+        let (rows, cols) = (self.rows(), self.cols());
+        assert_eq!(xs.len(), batch * cols);
+        assert_eq!(ys.len(), batch * rows);
+        if batch == 1 {
+            return self.matvec(xs, ys, threads);
+        }
+        if threads <= 1 || rows * cols * batch.min(4) < (1 << 18) {
+            return self.matmul_rows(xs, batch, 0, rows, ys);
+        }
+        let per = rows.div_ceil(threads);
+        let parts: Vec<(usize, Vec<f32>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..rows)
+                .step_by(per)
+                .map(|first| {
+                    let n = per.min(rows - first);
+                    s.spawn(move || {
+                        let mut local = vec![0.0f32; batch * n];
+                        self.matmul_rows(xs, batch, first, n, &mut local);
+                        (first, local)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("matmul worker")).collect()
+        });
+        for (first, local) in parts {
+            let n = local.len() / batch;
+            for b in 0..batch {
+                ys[b * rows + first..b * rows + first + n].copy_from_slice(&local[b * n..(b + 1) * n]);
+            }
+        }
+    }
+
     /// `y = W·x`, split across `threads` when the matrix is big enough to pay for it.
     pub fn matvec(&self, x: &[f32], y: &mut [f32], threads: usize) {
         assert_eq!(x.len(), self.cols());
@@ -109,6 +161,24 @@ mod tests {
             m.matvec(&x, &mut a, 1);
             m.matvec(&x, &mut b, 4);
             assert_eq!(a, b, "splitting rows must not change a single bit");
+        }
+    }
+
+    #[test]
+    fn batched_matmul_matches_independent_matvecs_bit_for_bit() {
+        let (rows, cols, batch) = (600, 512, 6);
+        let w = data(rows * cols, 5);
+        let xs = data(batch * cols, 6);
+        for m in [Matrix::from_f32(rows, cols, w.clone()), Matrix::quantized(rows, cols, &w, Format::Q8_0), Matrix::quantized(rows, cols, &w, Format::Q4_0)] {
+            for threads in [1, 4] {
+                let mut ys = vec![0.0; batch * rows];
+                m.matmul(&xs, batch, &mut ys, threads);
+                for b in 0..batch {
+                    let mut y = vec![0.0; rows];
+                    m.matvec(&xs[b * cols..(b + 1) * cols], &mut y, 1);
+                    assert_eq!(&ys[b * rows..(b + 1) * rows], &y[..], "input {b}, {threads} threads");
+                }
+            }
         }
     }
 

@@ -328,6 +328,48 @@ impl QuantMatrix {
     }
 }
 
+impl QuantMatrix {
+    /// Batched `Y = X·Wᵀ` for rows `first_row .. first_row + n_rows`: `xs` holds
+    /// `batch` input vectors back to back (`batch × cols`) and `out` receives
+    /// `batch × n_rows` values (`out[b * n_rows + r]`). Each weight block is
+    /// decoded once and applied to every input, so the cost of reading and
+    /// unpacking the weights is shared across the batch. Per-input results are
+    /// bit-identical to [`matvec_rows`](Self::matvec_rows).
+    pub fn matmul_rows(&self, xs: &[f32], batch: usize, first_row: usize, n_rows: usize, out: &mut [f32]) {
+        assert_eq!(xs.len(), batch * self.cols);
+        assert_eq!(out.len(), batch * n_rows);
+        assert!(first_row + n_rows <= self.rows, "row range out of bounds");
+        let rb = self.format.row_bytes(self.cols);
+        match self.format {
+            Format::F32 | Format::F16 => {
+                for b in 0..batch {
+                    let x = &xs[b * self.cols..(b + 1) * self.cols];
+                    self.matvec_rows(x, first_row, &mut out[b * n_rows..(b + 1) * n_rows]);
+                }
+            }
+            fmt => {
+                let bb = fmt.block_bytes();
+                let mut tmp = [0f32; BLOCK];
+                let mut acc = vec![0f32; batch];
+                for r in 0..n_rows {
+                    let row = &self.data[(first_row + r) * rb..(first_row + r + 1) * rb];
+                    acc.iter_mut().for_each(|a| *a = 0.0);
+                    for (bi, blk) in row.chunks_exact(bb).enumerate() {
+                        dequantize_block(fmt, blk, &mut tmp);
+                        for (b, a) in acc.iter_mut().enumerate() {
+                            let x = &xs[b * self.cols + bi * BLOCK..b * self.cols + (bi + 1) * BLOCK];
+                            *a += tmp.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
+                        }
+                    }
+                    for (b, a) in acc.iter().enumerate() {
+                        out[b * n_rows + r] = *a;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn dot_row(fmt: Format, row: &[u8], x: &[f32]) -> f32 {
     match fmt {
         Format::F32 => row.chunks_exact(4).zip(x).map(|(c, x)| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * x).sum(),
@@ -430,6 +472,23 @@ mod tests {
             assert!(z.iter().all(|x| *x == 0.0), "{f:?}");
             let c = QuantMatrix::quantize(f, &vec![0.5; 64], 64, None).dequantize();
             assert!(c.iter().all(|x| (x - 0.5).abs() < 0.06), "{f:?}: {:?}", &c[..4]);
+        }
+    }
+
+    #[test]
+    fn batched_matmul_is_bit_identical_to_repeated_matvec() {
+        let (rows, cols, batch) = (9, 96, 5);
+        let w = gaussian(rows * cols, 11);
+        let xs = gaussian(batch * cols, 12);
+        for fmt in [Format::Q8_0, Format::Q5_1, Format::Q5_0, Format::Q4_1, Format::Q4_0] {
+            let m = QuantMatrix::quantize(fmt, &w, cols, None);
+            let mut out = vec![0.0; batch * 7];
+            m.matmul_rows(&xs, batch, 2, 7, &mut out);
+            for b in 0..batch {
+                let mut y = vec![0.0; 7];
+                m.matvec_rows(&xs[b * cols..(b + 1) * cols], 2, &mut y);
+                assert_eq!(&out[b * 7..(b + 1) * 7], &y[..], "{fmt:?} input {b}");
+            }
         }
     }
 
