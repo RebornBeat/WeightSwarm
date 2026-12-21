@@ -5,10 +5,12 @@
 //! placement that best serve the stated objective — and say why. Predictions
 //! come from a roofline performance model; measured profiles override them.
 
+pub mod energy;
 pub mod hardware;
 pub mod model;
 pub mod perf;
 pub mod planner;
+pub mod topology;
 pub mod profiles;
 
 pub use hardware::{Device, DeviceKind, HardwareProfile};
