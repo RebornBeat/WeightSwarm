@@ -17,14 +17,14 @@ covered by `cargo test --workspace` and `cargo clippy --workspace
 | `ws-ffi` | C ABI (`include/weightswarm.h`) for llama.cpp-style runtimes; tested with real C compiled against the header |
 | `ws-erasure` | Reed-Solomon over GF(2^16) with Merkle-committed, self-verifying fragments (so a bad fragment is rejected *before* it can poison a decode) |
 | `ws-net` | QUIC transport with Ed25519 node identity (mutual TLS, `NodeId = H(pubkey)`), postcard wire protocol, peer scoring, Kademlia DHT with authenticated provider records and disjoint-path lookups |
-| `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair |
+| `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair, demand-driven hot-chunk replication, population telemetry over the swarm, curation governance (value score, tiers with hysteresis, signed lists) |
 | `ws-telemetry` | Bootstrap statistics and paired comparisons with a practical-significance margin, profile registry, k-anonymous poisoning-resistant population aggregation, expert histograms |
 | `ws-quant` | ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, GGUF writer, quantization tournament |
-| `ws-moe` | ExpertPack (aligned blocks, `O_DIRECT` with fallback, per-block digests), GDSF expert cache, online route predictors with calibration, confidence-aware prefetch controller, route census, nested-precision experts, policy simulator |
+| `ws-moe` | ExpertPack (aligned blocks, `O_DIRECT` with fallback, per-block digests), GDSF expert cache, online route predictors with calibration, confidence-aware prefetch controller, route census, nested-precision experts, hidden-state route learner, domain-conditioned tables, refinement-cache admission, policy simulator |
 | `ws-spec` | Exact speculative-sampling verification (distribution-preservation tested), n-gram and model drafters, method portfolio selection, adaptive draft length |
-| `ws-kv` | Local prefix/KV cache bridge: scoped chained block hashes, tiered cache with leaf-safe eviction and demotion |
-| `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management |
-| `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override |
+| `ws-kv` | Local prefix/KV cache bridge: scoped chained block hashes, tiered cache with leaf-safe eviction and demotion; per-layer KV quantization planned against attention-score error |
+| `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management, serving scheduler (chunked prefill, SLO-aware admission) with a simulator |
+| `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override; NUMA/PCIe topology, RAPL energy metering, exact multi-GPU partitioning, model cascades |
 | `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
 | `ws-cli` | The `weightswarm` binary |
 
@@ -78,8 +78,10 @@ logic; signed capsules.
 * **GPU kernels and runtime integration.** There is no CUDA/Metal/ROCm code
   and no llama.cpp/vLLM plugin; `ws-ffi` provides the weight-provider ABI a
   plugin would call. Levers that need a runtime (graph capture, H2D
-  staging rings, hidden-state routing prediction, EAGLE/Medusa heads,
-  batching schedulers) are listed as *planned* in the registry.
+  staging rings, EAGLE/Medusa heads) are listed as *planned* in the
+  registry. Scheduling, KV-format and route-prediction logic is built and
+  tested against simulators and synthetic routers, but a runtime must feed
+  it real hidden states and apply its plans.
 * **Measured results on real accelerators.** Performance figures for GPUs in
   `ws-infer` are roofline predictions from spec-sheet numbers, labelled as
   such. The CPU kernels, the simulator and the autotuner are measured here;
@@ -87,7 +89,9 @@ logic; signed capsules.
 * **Large-scale network behaviour.** The swarm is tested with tens of
   in-process nodes and multi-process daemons on loopback, not with real
   NATs, churn at scale, or adversarial peers at scale.
-* **Population telemetry transport.** The aggregation and privacy logic
-  exists and is tested; nodes do not yet exchange reports over the network.
+* **Telemetry at scale.** Reports flow over the swarm (one vote per
+  authenticated node, validated, rate-limited, optional strict-privacy
+  switch) and priors resist a lone liar; Sybil-resistance beyond that
+  depends on the invite-tree credentials and is untested at scale.
 
 `weightswarm levers --filter planned` is the authoritative list.
