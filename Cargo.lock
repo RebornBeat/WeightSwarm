@@ -1873,6 +1873,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "ws-core",
+ "ws-moe",
  "ws-provider",
  "ws-quant",
  "ws-runtime",

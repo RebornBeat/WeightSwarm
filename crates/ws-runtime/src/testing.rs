@@ -55,9 +55,51 @@ pub fn random_tensors(cfg: &Config, seed: u64, scheme: Scheme) -> TensorSet {
             t.push((n.layer(i, n.q_norm), vec![cfg.head_dim as u64], norm(cfg.head_dim, &mut r)));
             t.push((n.layer(i, n.k_norm), vec![cfg.head_dim as u64], norm(cfg.head_dim, &mut r)));
         }
-        mat(&mut t, scheme, n.layer(i, n.gate), cfg.ffn, cfg.dim, 0.3, &mut r);
-        mat(&mut t, scheme, n.layer(i, n.up), cfg.ffn, cfg.dim, 0.3, &mut r);
-        mat(&mut t, scheme, n.layer(i, n.down), cfg.dim, cfg.ffn, 0.3, &mut r);
+        match cfg.arch.moe.as_ref().filter(|m| m.layers.get(i).copied().unwrap_or(false)) {
+            None => {
+                mat(&mut t, scheme, n.layer(i, n.gate), cfg.ffn, cfg.dim, 0.3, &mut r);
+                mat(&mut t, scheme, n.layer(i, n.up), cfg.ffn, cfg.dim, 0.3, &mut r);
+                mat(&mut t, scheme, n.layer(i, n.down), cfg.dim, cfg.ffn, 0.3, &mut r);
+            }
+            Some(moe) => {
+                let layout = crate::loader::effective_layout(cfg, scheme);
+                let (router, per, _, shared, shared_gate) = crate::loader::moe_suffixes(layout);
+                mat(&mut t, scheme, n.layer(i, router), moe.experts, cfg.dim, 1.2, &mut r);
+                let (e, ff, d) = (moe.experts, moe.expert_ff, cfg.dim);
+                let mut stacked = |name: String, shape: Vec<u64>, r: &mut Lcg| {
+                    let len: u64 = shape.iter().product();
+                    t.push((name, shape, (0..len).map(|_| r.next() * 0.3).collect()));
+                };
+                match layout {
+                    crate::config::MoeLayout::Qwen | crate::config::MoeLayout::Mixtral => {
+                        for x in 0..e {
+                            for (k, suffix) in per.iter().enumerate() {
+                                let (rows, cols) = if k == 2 { (d, ff) } else { (ff, d) };
+                                stacked(n.layer(i, &suffix.replace("{e}", &x.to_string())), vec![rows as u64, cols as u64], &mut r);
+                            }
+                        }
+                    }
+                    crate::config::MoeLayout::GraniteFused => {
+                        stacked(n.layer(i, per[0]), vec![e as u64, 2 * ff as u64, d as u64], &mut r);
+                        stacked(n.layer(i, per[2]), vec![e as u64, d as u64, ff as u64], &mut r);
+                    }
+                    crate::config::MoeLayout::Gguf => {
+                        stacked(n.layer(i, per[0]), vec![d as u64, ff as u64, e as u64], &mut r);
+                        stacked(n.layer(i, per[1]), vec![d as u64, ff as u64, e as u64], &mut r);
+                        stacked(n.layer(i, per[2]), vec![ff as u64, d as u64, e as u64], &mut r);
+                    }
+                }
+                if let Some(w) = moe.shared_ff {
+                    for (k, suffix) in shared.iter().enumerate() {
+                        let (rows, cols) = if k == 2 { (d, w) } else { (w, d) };
+                        mat(&mut t, scheme, n.layer(i, suffix), rows, cols, 0.3, &mut r);
+                    }
+                    if moe.shared_gated {
+                        mat(&mut t, scheme, n.layer(i, shared_gate), 1, d, 0.5, &mut r);
+                    }
+                }
+            }
+        }
     }
     t.push((n.final_norm.into(), vec![cfg.dim as u64], norm(cfg.dim, &mut r)));
     if !cfg.tie_embeddings {
@@ -81,6 +123,32 @@ impl TensorSet {
         self.tensors.iter().find(|t| t.0 == name).map(|t| t.2.clone())
     }
 
+    /// The raw values of expert `e` in MoE layer `layer` as `(gate, up, down)`, whatever the stored layout.
+    pub fn expert_values(&self, layer: usize, e: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let c = &self.cfg;
+        let moe = c.arch.moe.as_ref().expect("a MoE configuration");
+        let n = self.scheme.names();
+        let layout = crate::loader::effective_layout(c, self.scheme);
+        let (_, per, _, _, _) = crate::loader::moe_suffixes(layout);
+        let (ff, d) = (moe.expert_ff, c.dim);
+        match layout {
+            crate::config::MoeLayout::Qwen | crate::config::MoeLayout::Mixtral => {
+                let g = |k: usize| self.get(&n.layer(layer, &per[k].replace("{e}", &e.to_string()))).to_vec();
+                (g(0), g(1), g(2))
+            }
+            crate::config::MoeLayout::GraniteFused => {
+                let inp = self.get(&n.layer(layer, per[0]));
+                let out = self.get(&n.layer(layer, per[2]));
+                let base = e * 2 * ff * d;
+                (inp[base..base + ff * d].to_vec(), inp[base + ff * d..base + 2 * ff * d].to_vec(), out[e * d * ff..(e + 1) * d * ff].to_vec())
+            }
+            crate::config::MoeLayout::Gguf => {
+                let s = |k: usize| self.get(&n.layer(layer, per[k]))[e * ff * d..(e + 1) * ff * d].to_vec();
+                (s(0), s(1), s(2))
+            }
+        }
+    }
+
     /// Builds the model directly, bypassing the provider.
     pub fn model(&self, quantize: Option<Format>, threads: usize) -> Model {
         let (c, n) = (&self.cfg, self.scheme.names());
@@ -88,6 +156,29 @@ impl TensorSet {
             (Some(f), true) => Matrix::quantized(rows, cols, self.get(name), f),
             _ => Matrix::from_f32(rows, cols, self.get(name).to_vec()),
         };
+        let mat_from = |v: &[f32], rows: usize, cols: usize| match quantize {
+            Some(f) => Matrix::quantized(rows, cols, v, f),
+            None => Matrix::from_f32(rows, cols, v.to_vec()),
+        };
+        let moe_layers: Vec<bool> = (0..c.layers).map(|i| c.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false))).collect();
+        let resident: Option<std::sync::Arc<crate::model::ResidentExperts>> = c.arch.moe.as_ref().map(|moe| {
+            std::sync::Arc::new(crate::model::ResidentExperts(
+                (0..c.layers)
+                    .map(|i| {
+                        if !moe_layers[i] {
+                            return Vec::new();
+                        }
+                        (0..moe.experts)
+                            .map(|e| {
+                                let (g, u, dn) = self.expert_values(i, e);
+                                std::sync::Arc::new(crate::model::Expert { gate: mat_from(&g, moe.expert_ff, c.dim), up: mat_from(&u, moe.expert_ff, c.dim), down: mat_from(&dn, c.dim, moe.expert_ff) })
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ))
+        });
+        let layout_names = c.arch.moe.as_ref().map(|_| crate::loader::moe_suffixes(crate::loader::effective_layout(c, self.scheme)));
         let layers = (0..c.layers)
             .map(|i| Layer {
                 attn_norm: self.get(&n.layer(i, n.attn_norm)).to_vec(),
@@ -104,13 +195,29 @@ impl TensorSet {
                 bv: self.maybe(&n.layer(i, n.bv)),
                 q_norm: c.arch.qk_norm.then(|| self.get(&n.layer(i, n.q_norm)).to_vec()),
                 k_norm: c.arch.qk_norm.then(|| self.get(&n.layer(i, n.k_norm)).to_vec()),
-                gate: m(&n.layer(i, n.gate), c.ffn, c.dim, true),
-                up: m(&n.layer(i, n.up), c.ffn, c.dim, true),
-                down: m(&n.layer(i, n.down), c.dim, c.ffn, true),
+                ffn: if moe_layers[i] {
+                    let moe = c.arch.moe.as_ref().expect("checked");
+                    let (router, _, _, shared, shared_gate) = layout_names.expect("a MoE layout");
+                    crate::model::Ffn::Moe(crate::model::MoeFfn {
+                        layer: i,
+                        router: m(&n.layer(i, router), moe.experts, c.dim, false),
+                        experts: resident.clone().expect("experts"),
+                        shared: moe.shared_ff.map(|w| crate::model::SharedExpert {
+                            expert: crate::model::Expert { gate: m(&n.layer(i, shared[0]), w, c.dim, true), up: m(&n.layer(i, shared[1]), w, c.dim, true), down: m(&n.layer(i, shared[2]), c.dim, w, true) },
+                            gate: moe.shared_gated.then(|| m(&n.layer(i, shared_gate), 1, c.dim, false)),
+                        }),
+                    })
+                } else {
+                    crate::model::Ffn::Dense { gate: m(&n.layer(i, n.gate), c.ffn, c.dim, true), up: m(&n.layer(i, n.up), c.ffn, c.dim, true), down: m(&n.layer(i, n.down), c.dim, c.ffn, true) }
+                },
             })
             .collect();
         let output = (!c.tie_embeddings).then(|| m(n.output, c.vocab, c.dim, false));
-        Model::new(c.clone(), m(n.embed, c.vocab, c.dim, false), layers, self.get(n.final_norm).to_vec(), output, threads).expect("synthetic model is consistent")
+        let model = Model::new(c.clone(), m(n.embed, c.vocab, c.dim, false), layers, self.get(n.final_norm).to_vec(), output, threads).expect("synthetic model is consistent");
+        match resident {
+            Some(r) => model.with_experts(r),
+            None => model,
+        }
     }
 
     /// A safetensors file holding every tensor (`dtype` "F32", "F16" or "BF16").

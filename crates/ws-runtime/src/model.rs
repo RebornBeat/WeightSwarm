@@ -5,6 +5,61 @@ use crate::config::Activation;
 use crate::{Config, Error, Result};
 use std::sync::Arc;
 
+/// One feed-forward expert (a SwiGLU/GeGLU block).
+pub struct Expert {
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+}
+
+impl Expert {
+    pub fn bytes(&self) -> usize {
+        self.gate.bytes() + self.up.bytes() + self.down.bytes()
+    }
+}
+
+/// Where the experts of a mixture-of-experts model come from. A streaming source loads only the
+/// experts the router picks, keeps the useful ones within a budget, and may read ahead.
+pub trait ExpertSource: Send + Sync {
+    fn get(&self, layer: usize, expert: usize) -> Result<Arc<Expert>>;
+    /// The experts chosen for each token at `layer`, reported after routing so a source can learn
+    /// routes and prefetch for the next layer.
+    fn observe(&self, _layer: usize, _chosen: &[Vec<usize>]) {}
+    /// Bytes of expert weights currently held in memory.
+    fn resident_bytes(&self) -> usize;
+}
+
+/// Every expert in memory, indexed `[layer][expert]` (`None` for dense layers).
+pub struct ResidentExperts(pub Vec<Vec<Arc<Expert>>>);
+
+impl ExpertSource for ResidentExperts {
+    fn get(&self, layer: usize, expert: usize) -> Result<Arc<Expert>> {
+        self.0.get(layer).and_then(|l| l.get(expert)).cloned().ok_or_else(|| Error::Config(format!("no expert {expert} in layer {layer}")))
+    }
+    fn resident_bytes(&self) -> usize {
+        self.0.iter().flatten().map(|e| e.bytes()).sum()
+    }
+}
+
+/// An always-on expert added to the routed ones.
+pub struct SharedExpert {
+    pub expert: Expert,
+    /// `[1, dim]`: the output is scaled by `sigmoid(gate · x)` (Qwen 2 MoE).
+    pub gate: Option<Matrix>,
+}
+
+pub struct MoeFfn {
+    pub layer: usize,
+    pub router: Matrix,
+    pub experts: Arc<dyn ExpertSource>,
+    pub shared: Option<SharedExpert>,
+}
+
+pub enum Ffn {
+    Dense { gate: Matrix, up: Matrix, down: Matrix },
+    Moe(MoeFfn),
+}
+
 pub struct Layer {
     pub attn_norm: Vec<f32>,
     pub wq: Matrix,
@@ -12,9 +67,7 @@ pub struct Layer {
     pub wv: Matrix,
     pub wo: Matrix,
     pub ffn_norm: Vec<f32>,
-    pub gate: Matrix,
-    pub up: Matrix,
-    pub down: Matrix,
+    pub ffn: Ffn,
     /// Norm on the attention output before it joins the residual stream (Gemma 2/3).
     pub post_attn_norm: Option<Vec<f32>>,
     /// Norm on the FFN output before it joins the residual stream (Gemma 2/3).
@@ -56,7 +109,11 @@ impl LayerSource for Resident {
 
 impl Layer {
     pub fn bytes(&self) -> usize {
-        [&self.wq, &self.wk, &self.wv, &self.wo, &self.gate, &self.up, &self.down].iter().map(|m| m.bytes()).sum::<usize>()
+        [&self.wq, &self.wk, &self.wv, &self.wo].iter().map(|m| m.bytes()).sum::<usize>()
+            + match &self.ffn {
+                Ffn::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+                Ffn::Moe(m) => m.router.bytes() + m.shared.as_ref().map_or(0, |s| s.expert.bytes() + s.gate.as_ref().map_or(0, |g| g.bytes())),
+            }
             + 4 * (self.attn_norm.len() + self.ffn_norm.len() + [&self.post_attn_norm, &self.post_ffn_norm, &self.q_norm, &self.k_norm].iter().map(|v| v.as_ref().map_or(0, |v| v.len())).sum::<usize>())
     }
 
@@ -67,9 +124,29 @@ impl Layer {
         shape(&self.wk, cfg.kv_dim(), cfg.dim, "wk")?;
         shape(&self.wv, cfg.kv_dim(), cfg.dim, "wv")?;
         shape(&self.wo, cfg.dim, cfg.q_dim(), "wo")?;
-        shape(&self.gate, cfg.ffn, cfg.dim, "gate")?;
-        shape(&self.up, cfg.ffn, cfg.dim, "up")?;
-        shape(&self.down, cfg.dim, cfg.ffn, "down")?;
+        match (&self.ffn, cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false))) {
+            (Ffn::Dense { gate, up, down }, false) => {
+                shape(gate, cfg.ffn, cfg.dim, "gate")?;
+                shape(up, cfg.ffn, cfg.dim, "up")?;
+                shape(down, cfg.dim, cfg.ffn, "down")?;
+            }
+            (Ffn::Moe(m), true) => {
+                let moe = cfg.arch.moe.as_ref().expect("checked");
+                shape(&m.router, moe.experts, cfg.dim, "router")?;
+                if let Some(sh) = &m.shared {
+                    let w = moe.shared_ff.ok_or_else(|| Error::Config(format!("layer {i} has a shared expert the configuration does not describe")))?;
+                    shape(&sh.expert.gate, w, cfg.dim, "shared gate")?;
+                    shape(&sh.expert.up, w, cfg.dim, "shared up")?;
+                    shape(&sh.expert.down, cfg.dim, w, "shared down")?;
+                    if let Some(g) = &sh.gate {
+                        shape(g, 1, cfg.dim, "shared expert gate")?;
+                    }
+                } else if moe.shared_ff.is_some() {
+                    return Err(Error::Config(format!("layer {i} lacks its shared expert")));
+                }
+            }
+            _ => return Err(Error::Config(format!("layer {i}: the feed-forward kind does not match the configuration"))),
+        }
         if self.attn_norm.len() != cfg.dim || self.ffn_norm.len() != cfg.dim {
             return Err(Error::Config(format!("layer {i} norm weights have the wrong length")));
         }
@@ -108,6 +185,8 @@ impl Layer {
 
 pub struct Model {
     pub cfg: Config,
+    /// Shared by every MoE layer; kept here for memory accounting and statistics.
+    pub experts: Option<Arc<dyn ExpertSource>>,
     pub embed: Matrix,
     pub source: Box<dyn LayerSource>,
     pub final_norm: Vec<f32>,
@@ -188,7 +267,13 @@ impl Model {
         }
         let freqs_local = rope_freqs(rotary, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
         let rope_mscale = cfg.arch.longrope.as_ref().map_or(1.0, |l| l.attention_factor);
-        Ok(Model { cfg, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
+        Ok(Model { cfg, experts: None, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
+    }
+
+    /// Attaches the model's expert store (for memory accounting).
+    pub fn with_experts(mut self, experts: Arc<dyn ExpertSource>) -> Model {
+        self.experts = Some(experts);
+        self
     }
 
     /// Layer `i` (shared; streamed models load it on demand).
@@ -198,7 +283,7 @@ impl Model {
 
     /// Resident weight bytes.
     pub fn bytes(&self) -> usize {
-        self.source.resident_bytes() + self.embed.bytes() + self.output.as_ref().map_or(0, |m| m.bytes())
+        self.source.resident_bytes() + self.experts.as_ref().map_or(0, |e| e.resident_bytes()) + self.embed.bytes() + self.output.as_ref().map_or(0, |m| m.bytes())
     }
 
     /// Runs one new token for each sequence in `slots` through every layer
@@ -343,26 +428,30 @@ impl Model {
                     s.row2.copy_from_slice(xb);
                     rmsnorm(xb, &s.row2, pn, c.arch.post_norm_eps.unwrap_or(c.norm_eps));
                 }
-                s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v);
+                let rs = c.arch.residual_scale.unwrap_or(1.0);
+                s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v * rs);
             }
             // feed-forward
             for b in 0..bn {
                 rmsnorm(&mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &l.ffn_norm, c.norm_eps);
             }
-            l.gate.matmul(&s.xb[..bn * dim], bn, &mut s.hb[..bn * c.ffn], self.threads);
-            l.up.matmul(&s.xb[..bn * dim], bn, &mut s.hb2[..bn * c.ffn], self.threads);
-            match c.arch.activation {
-                Activation::Silu => s.hb[..bn * c.ffn].iter_mut().zip(&s.hb2[..bn * c.ffn]).for_each(|(g, u)| *g = silu(*g) * u),
-                Activation::GeluTanh => s.hb[..bn * c.ffn].iter_mut().zip(&s.hb2[..bn * c.ffn]).for_each(|(g, u)| *g = gelu_tanh(*g) * u),
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    gate.matmul(&s.xb[..bn * dim], bn, &mut s.hb[..bn * c.ffn], self.threads);
+                    up.matmul(&s.xb[..bn * dim], bn, &mut s.hb2[..bn * c.ffn], self.threads);
+                    activate(c.arch.activation, &mut s.hb[..bn * c.ffn], &s.hb2[..bn * c.ffn]);
+                    down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
+                }
+                Ffn::Moe(m) => self.moe_forward(m, bn, &mut s.xb[..bn * dim])?,
             }
-            l.down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
             for b in 0..bn {
                 let xb = &mut s.xb[b * dim..(b + 1) * dim];
                 if let Some(pn) = &l.post_ffn_norm {
                     s.row2.copy_from_slice(xb);
                     rmsnorm(xb, &s.row2, pn, c.arch.post_norm_eps.unwrap_or(c.norm_eps));
                 }
-                s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v);
+                let rs = c.arch.residual_scale.unwrap_or(1.0);
+                s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v * rs);
             }
         }
         for (ci, n) in seen.iter().enumerate() {
@@ -371,6 +460,75 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// The routed (and shared) feed-forward of a mixture-of-experts layer. `x` holds the `bn` normalised
+    /// token vectors on entry and the block's output on return. Tokens that chose the same expert are
+    /// processed together, so each expert's weights are decoded once per pass.
+    fn moe_forward(&self, m: &MoeFfn, bn: usize, x: &mut [f32]) -> Result<()> {
+        let c = &self.cfg;
+        let moe = c.arch.moe.as_ref().expect("a MoE layer implies a MoE configuration");
+        let dim = c.dim;
+        let mut logits = vec![0f32; bn * moe.experts];
+        m.router.matmul(x, bn, &mut logits, self.threads);
+        // route: softmax over all experts, keep the top-k, optionally renormalise
+        let mut picks: Vec<Vec<(usize, f32)>> = Vec::with_capacity(bn);
+        for l in logits.chunks_exact_mut(moe.experts) {
+            softmax(l);
+            let mut idx: Vec<usize> = (0..moe.experts).collect();
+            idx.sort_by(|a, b| l[*b].total_cmp(&l[*a]).then(a.cmp(b)));
+            idx.truncate(moe.top_k);
+            let total: f32 = idx.iter().map(|i| l[*i]).sum();
+            picks.push(idx.iter().map(|i| (*i, if moe.norm_topk { l[*i] / total } else { l[*i] })).collect());
+        }
+        m.experts.observe(m.layer, &picks.iter().map(|p| p.iter().map(|(e, _)| *e).collect()).collect::<Vec<Vec<usize>>>());
+        let mut acc = vec![0f32; bn * dim];
+        let mut by_expert: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
+        for (b, p) in picks.iter().enumerate() {
+            for (e, w) in p {
+                by_expert.entry(*e).or_default().push((b, *w));
+            }
+        }
+        for (e, tokens) in by_expert {
+            let ex = m.experts.get(m.layer, e)?;
+            let n = tokens.len();
+            let mut xs = vec![0f32; n * dim];
+            for (i, (b, _)) in tokens.iter().enumerate() {
+                xs[i * dim..(i + 1) * dim].copy_from_slice(&x[b * dim..(b + 1) * dim]);
+            }
+            let out = self.run_expert(&ex, &xs, n);
+            for (i, (b, w)) in tokens.iter().enumerate() {
+                acc[b * dim..(b + 1) * dim].iter_mut().zip(&out[i * dim..(i + 1) * dim]).for_each(|(a, v)| *a += w * v);
+            }
+        }
+        if let Some(sh) = &m.shared {
+            let out = self.run_expert(&sh.expert, x, bn);
+            let scale: Vec<f32> = match &sh.gate {
+                Some(g) => {
+                    let mut gl = vec![0f32; bn];
+                    g.matmul(x, bn, &mut gl, self.threads);
+                    gl.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect()
+                }
+                None => vec![1.0; bn],
+            };
+            for b in 0..bn {
+                acc[b * dim..(b + 1) * dim].iter_mut().zip(&out[b * dim..(b + 1) * dim]).for_each(|(a, v)| *a += scale[b] * v);
+            }
+        }
+        x.copy_from_slice(&acc);
+        Ok(())
+    }
+
+    fn run_expert(&self, ex: &Expert, xs: &[f32], n: usize) -> Vec<f32> {
+        let ff = ex.gate.rows();
+        let mut h = vec![0f32; n * ff];
+        let mut u = vec![0f32; n * ff];
+        ex.gate.matmul(xs, n, &mut h, self.threads);
+        ex.up.matmul(xs, n, &mut u, self.threads);
+        activate(self.cfg.arch.activation, &mut h, &u);
+        let mut out = vec![0f32; n * self.cfg.dim];
+        ex.down.matmul(&h, n, &mut out, self.threads);
+        out
     }
 
     /// Output logits for the hidden states in `s.x` at `rows`.
@@ -430,6 +588,14 @@ impl Model {
         self.step_batch(&mut caches, &items, &mut s)?;
         let rows: Vec<usize> = (0..slots.len()).collect();
         Ok(self.logits_batch(&mut s, &rows))
+    }
+}
+
+/// `gate ← act(gate) · up`, element-wise.
+fn activate(a: Activation, gate: &mut [f32], up: &[f32]) {
+    match a {
+        Activation::Silu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = silu(*g) * u),
+        Activation::GeluTanh => gate.iter_mut().zip(up).for_each(|(g, u)| *g = gelu_tanh(*g) * u),
     }
 }
 

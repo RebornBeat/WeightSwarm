@@ -1,10 +1,11 @@
 //! Building a [`Model`] from tensors served by a [`WeightProvider`].
 
 use crate::matrix::Matrix;
-use crate::model::{Layer, LayerSource, Model};
+use crate::model::{Expert, ExpertSource, Ffn, Layer, LayerSource, Model, MoeFfn, ResidentExperts, SharedExpert};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::config::MoeLayout;
 use crate::{Config, Error, Result};
 use ws_core::manifest::{Manifest, TensorEntry};
 use ws_provider::{ReadOptions, WeightProvider};
@@ -244,11 +245,30 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
         return Err(Error::MissingTensor(n.output.into()));
     };
 
+    // mixture-of-experts: every expert is read up front and shared by all layers
+    let experts: Option<Arc<dyn ExpertSource>> = match &cfg.arch.moe {
+        Some(m) => {
+            let mut per_layer = Vec::with_capacity(cfg.layers);
+            for i in 0..cfg.layers {
+                if m.layers.get(i).copied().unwrap_or(false) {
+                    per_layer.push(futures::future::try_join_all((0..m.experts).map(|e| load_expert(p, cfg, scheme, q, i, e))).await?.into_iter().map(Arc::new).collect());
+                } else {
+                    per_layer.push(Vec::new());
+                }
+            }
+            Some(Arc::new(ResidentExperts(per_layer)))
+        }
+        None => None,
+    };
     let mut layers = Vec::with_capacity(cfg.layers);
     for i in 0..cfg.layers {
-        layers.push(load_layer(p, cfg, scheme, q, i, opts.adapter.as_deref()).await?);
+        layers.push(load_layer(p, cfg, scheme, q, i, opts.adapter.as_deref(), experts.as_ref()).await?);
     }
-    Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)
+    let model = Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)?;
+    Ok(match experts {
+        Some(e) => model.with_experts(e),
+        None => model,
+    })
 }
 
 /// Reads the model's own description of itself: GGUF metadata, a stored
@@ -309,7 +329,8 @@ fn split_rows(e: &TensorEntry, bytes: &bytes::Bytes, scheme: Scheme, counts: &[u
 }
 
 /// Reads layer `i`'s tensors into a [`Layer`] (norm offsets not yet folded in).
-pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize, adapter: Option<&crate::lora::Adapter>) -> Result<Layer> {
+#[allow(clippy::too_many_arguments)]
+pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize, adapter: Option<&crate::lora::Adapter>, experts: Option<&Arc<dyn ExpertSource>>) -> Result<Layer> {
     let n = scheme.names();
     let a = &cfg.arch;
     let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
@@ -324,7 +345,9 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let has = |name: &str| p.manifest().tensor(name).is_some();
     let (qkv_name, gu_name) = (n.layer(i, n.qkv), n.layer(i, n.gate_up));
     let (fused_qkv, fused_gu) = (!has(&names[1]) && has(&qkv_name), !has(&names[6]) && has(&gu_name));
-    let direct: Vec<&String> = names.iter().enumerate().filter(|(k, _)| !(fused_qkv && (1..=3).contains(k)) && !(fused_gu && (6..=7).contains(k))).map(|(_, nm)| nm).collect();
+    let moe_layer = a.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
+    let skipped = |k: usize| (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k));
+    let direct: Vec<&String> = names.iter().enumerate().filter(|(k, _)| !skipped(*k)).map(|(_, nm)| nm).collect();
     let (direct_got, extra) = futures::future::try_join(futures::future::try_join_all(direct.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
     let mut direct_got = direct_got.into_iter();
     let mut cut_qkv = if fused_qkv {
@@ -339,19 +362,23 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     } else {
         Vec::new().into_iter()
     };
-    let got: Vec<(TensorEntry, bytes::Bytes)> = (0..names.len())
+    let got: Vec<Option<(TensorEntry, bytes::Bytes)>> = (0..names.len())
         .map(|k| {
-            if fused_qkv && (1..=3).contains(&k) {
-                cut_qkv.next().expect("three parts")
+            if moe_layer && (6..=8).contains(&k) {
+                None
+            } else if fused_qkv && (1..=3).contains(&k) {
+                cut_qkv.next()
             } else if fused_gu && (6..=7).contains(&k) {
-                cut_gu.next().expect("two parts")
+                cut_gu.next()
             } else {
-                direct_got.next().expect("one tensor per direct name")
+                direct_got.next()
             }
         })
         .collect();
+    let part = |k: usize| got[k].as_ref().ok_or_else(|| bad(&names[k], "is not present for this layer kind"));
     let mat = |k: usize| -> Result<Matrix> {
-        let m = matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true)?;
+        let (e, b) = part(k)?;
+        let m = matrix(&names[k], e, b, scheme, q, true)?;
         Ok(match adapter.and_then(|a| a.updates.get(&names[k])) {
             Some(l) => Matrix::Adapted { base: Box::new(m), lora: Box::new(l.clone()) },
             None => m,
@@ -381,15 +408,18 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     };
     let (bq, bk, bv) = (bias(&bias_specs[0])?, bias(&bias_specs[1])?, bias(&bias_specs[2])?);
     Ok(Layer {
-        attn_norm: vector(&names[0], &got[0].0, &got[0].1, cfg.dim)?,
+        attn_norm: vector(&names[0], &part(0)?.0, &part(0)?.1, cfg.dim)?,
         wq: mat(1)?,
         wk: mat(2)?,
         wv: mat(3)?,
         wo: mat(4)?,
-        ffn_norm: vector(&names[5], &got[5].0, &got[5].1, cfg.dim)?,
-        gate: mat(6)?,
-        up: mat(7)?,
-        down: mat(8)?,
+        ffn_norm: vector(&names[5], &part(5)?.0, &part(5)?.1, cfg.dim)?,
+        ffn: if moe_layer {
+            let src = experts.ok_or_else(|| Error::Config("a mixture-of-experts layer needs an expert source".into()))?;
+            Ffn::Moe(load_moe_ffn(p, cfg, scheme, q, i, src.clone()).await?)
+        } else {
+            Ffn::Dense { gate: mat(6)?, up: mat(7)?, down: mat(8)? }
+        },
         post_attn_norm,
         post_ffn_norm,
         q_norm,
@@ -424,6 +454,7 @@ pub struct StreamedLayers {
     scheme: Scheme,
     quantize: Option<Format>,
     adapter: Option<Arc<crate::lora::Adapter>>,
+    experts: Option<Arc<dyn ExpertSource>>,
     handle: tokio::runtime::Handle,
     budget: usize,
     depth: usize,
@@ -434,13 +465,15 @@ pub struct StreamedLayers {
 
 impl StreamedLayers {
     /// Must be created inside a tokio runtime (it keeps a handle for fetching).
-    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, adapter: Option<Arc<crate::lora::Adapter>>, budget: usize, depth: usize) -> StreamedLayers {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, adapter: Option<Arc<crate::lora::Adapter>>, experts: Option<Arc<dyn ExpertSource>>, budget: usize, depth: usize) -> StreamedLayers {
         StreamedLayers {
             provider,
             cfg,
             scheme,
             quantize,
             adapter,
+            experts,
             handle: tokio::runtime::Handle::current(),
             budget,
             depth,
@@ -468,12 +501,12 @@ impl StreamedLayers {
     }
 
     fn start(&self, i: usize, cell: LayerCell) -> impl std::future::Future<Output = std::result::Result<Arc<Layer>, String>> + Send + 'static {
-        let (p, cfg, scheme, q, ad) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize, self.adapter.clone());
+        let (p, cfg, scheme, q, ad, ex) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize, self.adapter.clone(), self.experts.clone());
         let (state, loads, peak) = (self.state.clone(), self.loads.clone(), self.peak.clone());
         async move {
             cell.get_or_init(|| async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                let mut l = load_layer(&p, &cfg, scheme, q, i, ad.as_deref()).await.map_err(|e| e.to_string())?;
+                let mut l = load_layer(&p, &cfg, scheme, q, i, ad.as_deref(), ex.as_ref()).await.map_err(|e| e.to_string())?;
                 l.validate(&cfg, i).map_err(|e| e.to_string())?;
                 if cfg.arch.norm_plus_one {
                     l.fold_norm_offset();
@@ -556,6 +589,16 @@ impl LayerSource for StreamedLayers {
 /// Builds a model whose layers stream from `provider` within `budget` bytes.
 /// The embedding and output matrices are loaded now and stay resident.
 pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize) -> Result<(Model, Arc<StreamedLayers>)> {
+    load_streamed_with(p, cfg, opts, budget, depth, budget).await
+}
+
+/// Like [`load_streamed`] with a separate memory budget for the expert cache of mixture-of-experts models.
+pub async fn load_streamed_with(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize, expert_budget: usize) -> Result<(Model, Arc<StreamedLayers>)> {
+    load_streamed_moe(p, cfg, opts, budget, depth, expert_budget).await.map(|(m, l, _)| (m, l))
+}
+
+/// As [`load_streamed_with`], also returning the expert store (for statistics) when the model is a mixture of experts.
+pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize, expert_budget: usize) -> Result<(Model, Arc<StreamedLayers>, Option<Arc<StreamedExperts>>)> {
     let cfg = &with_rope_factors(p, cfg).await?;
     let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
     let n = scheme.names();
@@ -575,8 +618,9 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
     for i in 0..cfg.layers {
         let fused_qkv = p.manifest().tensor(&n.layer(i, n.qkv)).is_some();
         let fused_gu = p.manifest().tensor(&n.layer(i, n.gate_up)).is_some();
+        let moe_layer = cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
         for (k, t) in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down].into_iter().enumerate() {
-            if (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) {
+            if (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
                 continue;
             }
             let name = n.layer(i, t);
@@ -588,7 +632,9 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
     if let Some(a) = &opts.adapter {
         check_adapter(p, cfg, scheme, a)?;
     }
-    let layers = Arc::new(StreamedLayers::new(p.clone(), cfg.clone(), scheme, opts.quantize, opts.adapter.clone(), budget, depth));
+    let streamed_experts: Option<Arc<StreamedExperts>> = cfg.arch.moe.as_ref().map(|_| Arc::new(StreamedExperts::new(p.clone(), cfg.clone(), scheme, opts.quantize, expert_budget, 2)));
+    let experts: Option<Arc<dyn ExpertSource>> = streamed_experts.clone().map(|e| e as Arc<dyn ExpertSource>);
+    let layers = Arc::new(StreamedLayers::new(p.clone(), cfg.clone(), scheme, opts.quantize, opts.adapter.clone(), experts.clone(), budget, depth));
     struct Shared(Arc<StreamedLayers>);
     impl LayerSource for Shared {
         fn count(&self) -> usize {
@@ -602,7 +648,11 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
         }
     }
     let model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
-    Ok((model, layers))
+    let model = match experts {
+        Some(e) => model.with_experts(e),
+        None => model,
+    };
+    Ok((model, layers, streamed_experts))
 }
 
 /// Every update must target a layer matrix of this base model with matching
@@ -664,4 +714,226 @@ pub async fn load_adapter(p: &WeightProvider) -> Result<crate::lora::Adapter> {
         return Err(Error::Config("the adapter contains no lora_A / lora_B tensors".into()));
     }
     Ok(crate::lora::Adapter { updates, rank, scale })
+}
+
+// ───────────────────────── mixture-of-experts loading ─────────────────────────
+
+#[doc(hidden)]
+pub fn moe_suffixes(layout: MoeLayout) -> (&'static str, [&'static str; 3], &'static str, [&'static str; 3], &'static str) {
+    // (router, [gate, up, down] per expert with `{e}` for the index, shared prefix, shared [gate, up, down], shared-gate)
+    match layout {
+        MoeLayout::Qwen => ("mlp.gate.weight", ["mlp.experts.{e}.gate_proj.weight", "mlp.experts.{e}.up_proj.weight", "mlp.experts.{e}.down_proj.weight"], "", ["mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"], "mlp.shared_expert_gate.weight"),
+        MoeLayout::Mixtral => ("block_sparse_moe.gate.weight", ["block_sparse_moe.experts.{e}.w1.weight", "block_sparse_moe.experts.{e}.w3.weight", "block_sparse_moe.experts.{e}.w2.weight"], "", ["", "", ""], ""),
+        MoeLayout::GraniteFused => ("block_sparse_moe.router.layer.weight", ["block_sparse_moe.input_linear.weight", "", "block_sparse_moe.output_linear.weight"], "", ["", "", ""], ""),
+        MoeLayout::Gguf => ("ffn_gate_inp.weight", ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"], "", ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"], "ffn_gate_inp_shexp.weight"),
+    }
+}
+
+/// The layout as stored: GGUF files always use ggml names whatever the config says.
+#[doc(hidden)]
+pub fn effective_layout(cfg: &Config, scheme: Scheme) -> MoeLayout {
+    if scheme == Scheme::Gguf { MoeLayout::Gguf } else { cfg.arch.moe.as_ref().map_or(MoeLayout::Qwen, |m| m.layout) }
+}
+
+/// One expert's 2-D slice of a stacked tensor (`[E, a, b]` in safetensors, `[b, a, E]` in GGUF), read by byte range.
+async fn read_expert_slice(p: &WeightProvider, name: &str, e: usize, experts: usize, scheme: Scheme) -> Result<(TensorEntry, bytes::Bytes)> {
+    let t = p.manifest().tensor(name).ok_or_else(|| Error::MissingTensor(name.into()))?.clone();
+    if t.shape.len() != 3 {
+        return Err(bad(name, format!("expected a stacked 3-D expert tensor, found shape {:?}", t.shape)));
+    }
+    let (count, rest): (u64, Vec<u64>) = if scheme == Scheme::Gguf { (t.shape[2], t.shape[..2].to_vec()) } else { (t.shape[0], t.shape[1..].to_vec()) };
+    if count as usize != experts || t.len % count != 0 {
+        return Err(bad(name, format!("stacks {count} experts, the configuration says {experts}")));
+    }
+    let per = t.len / count;
+    let file = &p.manifest().files[t.file as usize].path;
+    let bytes = p.read_range(file, t.offset + e as u64 * per, per, ReadOptions::default()).await?.to_bytes();
+    let mut part = t;
+    part.shape = rest;
+    part.len = per;
+    Ok((part, bytes))
+}
+
+/// Loads expert `e` of MoE layer `layer`, whatever the checkpoint's layout.
+pub async fn load_expert(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, layer: usize, e: usize) -> Result<Expert> {
+    let moe = cfg.arch.moe.as_ref().ok_or_else(|| Error::Config("not a mixture-of-experts configuration".into()))?;
+    let n = scheme.names();
+    let layout = effective_layout(cfg, scheme);
+    let (_, per, _, _, _) = moe_suffixes(layout);
+    let (dim, ff) = (cfg.dim, moe.expert_ff);
+    let check = |m: Matrix, rows: usize, cols: usize, what: &str| -> Result<Matrix> {
+        if (m.rows(), m.cols()) == (rows, cols) {
+            Ok(m)
+        } else {
+            Err(Error::Config(format!("layer {layer} expert {e} {what} is {}×{}, expected {rows}×{cols}", m.rows(), m.cols())))
+        }
+    };
+    match layout {
+        MoeLayout::Qwen | MoeLayout::Mixtral => {
+            let names: Vec<String> = per.iter().map(|s| n.layer(layer, &s.replace("{e}", &e.to_string()))).collect();
+            let got = futures::future::try_join_all(names.iter().map(|nm| read(p, nm))).await?;
+            let m = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+            Ok(Expert { gate: check(m(0)?, ff, dim, "gate")?, up: check(m(1)?, ff, dim, "up")?, down: check(m(2)?, dim, ff, "down")? })
+        }
+        MoeLayout::GraniteFused => {
+            let (inp, out) = (n.layer(layer, per[0]), n.layer(layer, per[2]));
+            let ((ie, ib), (oe, ob)) = futures::future::try_join(read_expert_slice(p, &inp, e, moe.experts, scheme), read_expert_slice(p, &out, e, moe.experts, scheme)).await?;
+            let halves = split_rows(&ie, &ib, scheme, &[ff, ff])?;
+            Ok(Expert { gate: check(matrix(&inp, &halves[0].0, &halves[0].1, scheme, q, true)?, ff, dim, "gate")?, up: check(matrix(&inp, &halves[1].0, &halves[1].1, scheme, q, true)?, ff, dim, "up")?, down: check(matrix(&out, &oe, &ob, scheme, q, true)?, dim, ff, "down")? })
+        }
+        MoeLayout::Gguf => {
+            let names: Vec<String> = per.iter().map(|s| n.layer(layer, s)).collect();
+            let got = futures::future::try_join_all(names.iter().map(|nm| read_expert_slice(p, nm, e, moe.experts, scheme))).await?;
+            let m = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+            Ok(Expert { gate: check(m(0)?, ff, dim, "gate")?, up: check(m(1)?, ff, dim, "up")?, down: check(m(2)?, dim, ff, "down")? })
+        }
+    }
+}
+
+async fn load_moe_ffn(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, layer: usize, experts: Arc<dyn ExpertSource>) -> Result<MoeFfn> {
+    let moe = cfg.arch.moe.as_ref().ok_or_else(|| Error::Config("not a mixture-of-experts configuration".into()))?;
+    let n = scheme.names();
+    let (router_suffix, _, _, shared, shared_gate) = moe_suffixes(effective_layout(cfg, scheme));
+    let router_name = n.layer(layer, router_suffix);
+    let (e, b) = read(p, &router_name).await?;
+    let router = matrix(&router_name, &e, &b, scheme, q, false)?;
+    let shared = match moe.shared_ff {
+        Some(w) => {
+            let names: Vec<String> = shared.iter().map(|s| n.layer(layer, s)).collect();
+            if names.iter().any(|s| s.ends_with('.')) || shared[0].is_empty() {
+                return Err(Error::Config("this checkpoint layout has no shared expert".into()));
+            }
+            let got = futures::future::try_join_all(names.iter().map(|nm| read(p, nm))).await?;
+            let m = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+            let _ = w;
+            let gate = if moe.shared_gated && !shared_gate.is_empty() {
+                let gn = n.layer(layer, shared_gate);
+                let (ge, gb) = read(p, &gn).await?;
+                Some(matrix(&gn, &ge, &gb, scheme, None, false)?)
+            } else {
+                None
+            };
+            Some(SharedExpert { expert: Expert { gate: m(0)?, up: m(1)?, down: m(2)? }, gate })
+        }
+        None => None,
+    };
+    Ok(MoeFfn { layer, router, experts, shared })
+}
+
+/// Experts streamed on demand through the provider. Only the experts the router picks are read;
+/// a GDSF cache ([`ws_moe::cache::ExpertCache`]) keeps the useful ones within a byte budget, and
+/// after each layer's routing the next layer's likely experts are prefetched by an online
+/// frequency model of past routes.
+pub struct StreamedExperts {
+    provider: WeightProvider,
+    cfg: Config,
+    scheme: Scheme,
+    quantize: Option<Format>,
+    handle: tokio::runtime::Handle,
+    cache: Arc<Mutex<ws_moe::cache::ExpertCache<Arc<Expert>>>>,
+    inflight: Arc<Mutex<std::collections::HashSet<(usize, usize)>>>,
+    predictor: Mutex<ws_moe::predict::FrequencyModel>,
+    prefetch_width: usize,
+    loads: Arc<AtomicUsize>,
+    prefetched: Arc<AtomicUsize>,
+}
+
+impl StreamedExperts {
+    /// Must be created inside a tokio runtime.
+    pub fn new(provider: WeightProvider, cfg: Config, scheme: Scheme, quantize: Option<Format>, budget: usize, prefetch_width: usize) -> StreamedExperts {
+        let moe = cfg.arch.moe.as_ref().expect("a MoE configuration");
+        let predictor = ws_moe::predict::FrequencyModel::new(cfg.layers, moe.experts, 0.999);
+        StreamedExperts {
+            provider,
+            cfg,
+            scheme,
+            quantize,
+            handle: tokio::runtime::Handle::current(),
+            cache: Arc::new(Mutex::new(ws_moe::cache::ExpertCache::new(budget as u64))),
+            inflight: Arc::new(Mutex::new(Default::default())),
+            predictor: Mutex::new(predictor),
+            prefetch_width,
+            loads: Arc::new(AtomicUsize::new(0)),
+            prefetched: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Experts read from the provider (demand and prefetch).
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+
+    /// How many of those were prefetches.
+    pub fn prefetched(&self) -> usize {
+        self.prefetched.load(Ordering::SeqCst)
+    }
+
+    pub fn cache_stats(&self) -> ws_moe::cache::CacheStats {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).stats()
+    }
+
+    fn fetch(&self, layer: usize, expert: usize) -> impl std::future::Future<Output = Result<Arc<Expert>>> + Send + 'static {
+        let (p, cfg, scheme, q) = (self.provider.clone(), self.cfg.clone(), self.scheme, self.quantize);
+        let (cache, loads) = (self.cache.clone(), self.loads.clone());
+        async move {
+            loads.fetch_add(1, Ordering::SeqCst);
+            let ex = Arc::new(load_expert(&p, &cfg, scheme, q, layer, expert).await?);
+            let bytes = ex.bytes() as u64;
+            let _ = cache.lock().unwrap_or_else(|p| p.into_inner()).insert(ws_moe::ExpertKey::new(layer, expert), ex.clone(), bytes, bytes as f64, 1.0);
+            Ok(ex)
+        }
+    }
+
+    fn block<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        if tokio::runtime::Handle::try_current().is_ok() { tokio::task::block_in_place(|| self.handle.block_on(f)) } else { self.handle.block_on(f) }
+    }
+}
+
+impl ExpertSource for StreamedExperts {
+    fn get(&self, layer: usize, expert: usize) -> Result<Arc<Expert>> {
+        let key = ws_moe::ExpertKey::new(layer, expert);
+        loop {
+            if let Some(e) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+                return Ok(e.clone());
+            }
+            // claim the read; if a prefetch (or another thread) already holds it, wait for that instead of reading twice
+            if self.inflight.lock().unwrap_or_else(|p| p.into_inner()).insert((layer, expert)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let result = self.block(self.fetch(layer, expert));
+        self.inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&(layer, expert));
+        result
+    }
+
+    fn observe(&self, layer: usize, chosen: &[Vec<usize>]) {
+        let moe = self.cfg.arch.moe.as_ref().expect("a MoE configuration");
+        let mut pred = self.predictor.lock().unwrap_or_else(|p| p.into_inner());
+        for c in chosen {
+            pred.observe(layer, c);
+        }
+        // read ahead: the next MoE layer's most frequently chosen experts that are not resident
+        let Some(next) = (layer + 1..self.cfg.layers).find(|l| moe.layers.get(*l).copied().unwrap_or(false)) else { return };
+        let probs = pred.probs(next);
+        drop(pred);
+        let mut order: Vec<usize> = (0..probs.len()).collect();
+        order.sort_by(|a, b| probs[*b].total_cmp(&probs[*a]).then(a.cmp(b)));
+        for e in order.into_iter().take(self.prefetch_width) {
+            if self.cache.lock().unwrap_or_else(|p| p.into_inner()).contains(&ws_moe::ExpertKey::new(next, e)) || !self.inflight.lock().unwrap_or_else(|p| p.into_inner()).insert((next, e)) {
+                continue;
+            }
+            let (fut, inflight, prefetched) = (self.fetch(next, e), self.inflight.clone(), self.prefetched.clone());
+            self.handle.spawn(async move {
+                if fut.await.is_ok() {
+                    prefetched.fetch_add(1, Ordering::SeqCst);
+                }
+                inflight.lock().unwrap_or_else(|p| p.into_inner()).remove(&(next, e));
+            });
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).used_bytes() as usize
+    }
 }

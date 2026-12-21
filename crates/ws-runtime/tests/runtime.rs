@@ -54,7 +54,9 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
         .collect();
     for li in 0..c.layers {
         let g = |s: &str| set.get(&n.layer(li, s)).to_vec();
-        let (wq, wk, wv, wo, wg, wu, wd) = (g(n.q), g(n.k), g(n.v), g(n.o), g(n.gate), g(n.up), g(n.down));
+        let moe_layer = a.moe.as_ref().is_some_and(|m| m.layers[li]);
+        let (wq, wk, wv, wo) = (g(n.q), g(n.k), g(n.v), g(n.o));
+        let (wg, wu, wd) = if moe_layer { (Vec::new(), Vec::new(), Vec::new()) } else { (g(n.gate), g(n.up), g(n.down)) };
         let an = g(n.attn_norm);
         let fnw = g(if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm });
         let local = match (a.sliding_window, &a.local_layers) {
@@ -142,26 +144,56 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                 o = norm_with(&o, &g(n.post_attn), post_eps, plus);
             }
             for (xa, b) in x[pos].iter_mut().zip(&o) {
-                *xa += b;
+                *xa += b * a.residual_scale.unwrap_or(1.0);
             }
             let h = norm(&x[pos], &fnw);
-            let (gt, up) = (mv(&wg, c.ffn, c.dim, &h), mv(&wu, c.ffn, c.dim, &h));
-            let act: Vec<f32> = gt
-                .iter()
-                .zip(&up)
-                .map(|(gv, u)| {
-                    (match a.activation {
-                        Activation::Silu => gv / (1.0 + (-gv).exp()),
-                        Activation::GeluTanh => gelu(*gv),
-                    }) * u
-                })
-                .collect();
-            let mut d = mv(&wd, c.dim, c.ffn, &act);
+            let swiglu = |wg: &[f32], wu: &[f32], wd: &[f32], ff: usize, h: &[f32]| -> Vec<f32> {
+                let (gt, up) = (mv(wg, ff, c.dim, h), mv(wu, ff, c.dim, h));
+                let act: Vec<f32> = gt
+                    .iter()
+                    .zip(&up)
+                    .map(|(gv, u)| {
+                        (match a.activation {
+                            Activation::Silu => gv / (1.0 + (-gv).exp()),
+                            Activation::GeluTanh => gelu(*gv),
+                        }) * u
+                    })
+                    .collect();
+                mv(wd, c.dim, ff, &act)
+            };
+            let mut d = if moe_layer {
+                let moe = a.moe.as_ref().unwrap();
+                let (router, _, _, shared, shared_gate) = ws_runtime::loader::moe_suffixes(ws_runtime::loader::effective_layout(c, set.scheme));
+                let logits = mv(&g(router), moe.experts, c.dim, &h);
+                let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
+                let ex: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
+                let z: f32 = ex.iter().sum();
+                let probs: Vec<f32> = ex.iter().map(|v| v / z).collect();
+                let mut order: Vec<usize> = (0..moe.experts).collect();
+                order.sort_by(|p, q| probs[*q].total_cmp(&probs[*p]).then(p.cmp(q)));
+                order.truncate(moe.top_k);
+                let norm_sum: f32 = order.iter().map(|e| probs[*e]).sum();
+                let mut out = vec![0.0f32; c.dim];
+                for e in &order {
+                    let w = if moe.norm_topk { probs[*e] / norm_sum } else { probs[*e] };
+                    let (eg, eu, ed) = set.expert_values(li, *e);
+                    let y = swiglu(&eg, &eu, &ed, moe.expert_ff, &h);
+                    out.iter_mut().zip(&y).for_each(|(o, v)| *o += w * v);
+                }
+                if let Some(wd_) = moe.shared_ff {
+                    let y = swiglu(&g(shared[0]), &g(shared[1]), &g(shared[2]), wd_, &h);
+                    let s = if moe.shared_gated { 1.0 / (1.0 + (-mv(&g(shared_gate), 1, c.dim, &h)[0]).exp()) } else { 1.0 };
+                    out.iter_mut().zip(&y).for_each(|(o, v)| *o += s * v);
+                }
+                out
+            } else {
+                swiglu(&wg, &wu, &wd, c.ffn, &h)
+            };
             if a.post_norms {
                 d = norm_with(&d, &g(n.post_ffn), post_eps, plus);
             }
             for (xa, b) in x[pos].iter_mut().zip(&d) {
-                *xa += b;
+                *xa += b * a.residual_scale.unwrap_or(1.0);
             }
         }
     }
@@ -979,4 +1011,41 @@ fn phi3_configs_parse_longrope_and_partial_rotary() {
     assert!((lr.attention_factor - (1.0f32 + (32f32).ln() / (4096f32).ln()).sqrt()).abs() < 1e-5);
     assert_eq!(c.arch.rotary_dim, Some(2));
     assert!(Config::from_hf_json(r#"{"model_type":"phi3","vocab_size":10,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":8,"rope_scaling":{"type":"yarn"}}"#).is_err());
+}
+
+fn moe_config(kind: &str) -> Config {
+    use ws_runtime::config::{Arch, Moe, MoeLayout};
+    let layers = 4;
+    let mk = |layout, norm_topk, shared_ff: Option<usize>, shared_gated, dense: &[usize]| Moe { experts: 6, top_k: 2, norm_topk, expert_ff: 24, shared_ff, shared_gated, layout, layers: (0..layers).map(|i| !dense.contains(&i)).collect() };
+    let (arch, ffn) = match kind {
+        "qwen3" => (Arch { qk_norm: true, moe: Some(mk(MoeLayout::Qwen, true, None, false, &[0])), ..Arch::default() }, 40),
+        "qwen2" => (Arch { moe: Some(mk(MoeLayout::Qwen, false, Some(16), true, &[])), ..Arch::default() }, 40),
+        "mixtral" => (Arch { moe: Some(mk(MoeLayout::Mixtral, true, None, false, &[])), ..Arch::default() }, 24),
+        "granite" => (Arch { moe: Some(mk(MoeLayout::GraniteFused, true, None, false, &[])), embed_scale: Some(2.0), attn_scale: Some(0.2), residual_scale: Some(0.5), output_multiplier: Some(0.25), ..Arch::default() }, 24),
+        _ => unreachable!(),
+    };
+    Config { layers, ffn, arch, ..tiny_config() }
+}
+
+#[test]
+fn mixture_of_experts_layers_match_the_reference_in_every_layout() {
+    for kind in ["qwen3", "qwen2", "mixtral", "granite"] {
+        let cfg = moe_config(kind);
+        let set = random_tensors(&cfg, 91, Scheme::Hf);
+        let model = set.model(None, 1);
+        let toks = prompt(12, cfg.vocab, 41);
+        let got = model.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap();
+        let want = reference_logits(&set, &toks);
+        for (p, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(max_abs_diff(g, w) < 3e-3, "{kind} position {p}: {}", max_abs_diff(g, w));
+        }
+        // batched decoding of independent sequences equals running each alone (experts are grouped per pass)
+        let mut a = KvCache::new(&cfg, KvFormat::F32);
+        let mut b = KvCache::new(&cfg, KvFormat::F32);
+        model.forward(&toks[..5], &mut a, Want::None).unwrap();
+        model.forward(&toks[..8], &mut b, Want::None).unwrap();
+        let both = model.decode_batch(&mut [ws_runtime::Slot { cache: &mut a, token: toks[5] }, ws_runtime::Slot { cache: &mut b, token: toks[8] }]).unwrap();
+        assert_eq!(both[0], got[5], "{kind}: sequence A inside a batch");
+        assert_eq!(both[1], got[8], "{kind}: sequence B inside a batch");
+    }
 }

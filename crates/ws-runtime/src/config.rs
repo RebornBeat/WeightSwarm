@@ -44,6 +44,10 @@ pub struct Arch {
     pub rope_linear_factor: f32,
     /// Llama 3.1-style wavelength-dependent RoPE scaling.
     pub rope_llama3: Option<Llama3Rope>,
+    /// Mixture-of-experts feed-forward layers.
+    pub moe: Option<Moe>,
+    /// The attention and feed-forward branch outputs are multiplied by this before joining the residual (Granite).
+    pub residual_scale: Option<f32>,
     /// Only this many dimensions of each head are rotated (partial rotary, e.g. Phi-4-mini).
     pub rotary_dim: Option<usize>,
     /// LongRoPE (Phi-3 `su`/`longrope`): per-frequency divisors, a short and a long set.
@@ -78,6 +82,37 @@ pub struct LongRope {
     pub attention_factor: f32,
 }
 
+/// How a mixture-of-experts checkpoint names and stores its experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeLayout {
+    /// `mlp.gate` router, `mlp.experts.{e}.{gate,up,down}_proj`, optional `mlp.shared_expert*` (Qwen 2/3 MoE).
+    Qwen,
+    /// `block_sparse_moe.gate` router, `experts.{e}.{w1,w3,w2}` (Mixtral).
+    Mixtral,
+    /// `block_sparse_moe.router.layer`, fused `input_linear` `[E, 2·ff, dim]` / `output_linear` `[E, dim, ff]` (Granite MoE).
+    GraniteFused,
+    /// ggml naming: `ffn_gate_inp`, fused `ffn_{gate,up,down}_exps`, optional `*_shexp`.
+    Gguf,
+}
+
+/// Mixture-of-experts feed-forward blocks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moe {
+    pub experts: usize,
+    pub top_k: usize,
+    /// Renormalise the selected experts' routing weights to sum to 1.
+    pub norm_topk: bool,
+    /// Hidden width of one expert.
+    pub expert_ff: usize,
+    /// Width of the always-on shared expert, when there is one.
+    pub shared_ff: Option<usize>,
+    /// The shared expert's output is scaled by `sigmoid(shared_gate · x)` (Qwen 2 MoE).
+    pub shared_gated: bool,
+    pub layout: MoeLayout,
+    /// Which layers use experts; the others keep an ordinary dense FFN of width `Config::ffn`.
+    pub layers: Vec<bool>,
+}
+
 /// `rope_type: "llama3"` parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Llama3Rope {
@@ -110,7 +145,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
     }
 }
 
@@ -245,6 +280,39 @@ impl Config {
                 let hd = num("head_dim").unwrap_or(dim / heads.max(1));
                 arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
             }
+        } else if matches!(model_type, "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe") {
+            let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+            let layers_n = need("num_hidden_layers")?;
+            let (experts, layout, expert_ff, norm_default) = match model_type {
+                "mixtral" => (num("num_local_experts").or(num("num_experts")), MoeLayout::Mixtral, need("intermediate_size")?, true),
+                "granitemoe" => (num("num_local_experts").or(num("num_experts")), MoeLayout::GraniteFused, need("intermediate_size")?, true),
+                _ => (num("num_experts"), MoeLayout::Qwen, need("moe_intermediate_size")?, model_type == "qwen3_moe"),
+            };
+            let experts = experts.ok_or_else(|| Error::Config("config.json lacks the number of experts".into()))?;
+            let top_k = need("num_experts_per_tok")?;
+            if top_k == 0 || top_k > experts {
+                return Err(Error::Config(format!("num_experts_per_tok {top_k} must be between 1 and {experts}")));
+            }
+            let step = num("decoder_sparse_step").unwrap_or(1).max(1);
+            let dense: Vec<usize> = v.get("mlp_only_layers").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
+            let layers = (0..layers_n).map(|i| !dense.contains(&i) && (i + 1) % step == 0).collect();
+            arch.moe = Some(Moe {
+                experts,
+                top_k,
+                norm_topk: v.get("norm_topk_prob").and_then(|b| b.as_bool()).unwrap_or(norm_default),
+                expert_ff,
+                shared_ff: num("shared_expert_intermediate_size").filter(|n| *n > 0),
+                shared_gated: model_type == "qwen2_moe",
+                layout,
+                layers,
+            });
+            arch.qk_norm = model_type == "qwen3_moe";
+            if model_type == "granitemoe" {
+                arch.embed_scale = f32of("embedding_multiplier");
+                arch.attn_scale = f32of("attention_multiplier");
+                arch.residual_scale = f32of("residual_multiplier");
+                arch.output_multiplier = f32of("logits_scaling").filter(|x| *x > 0.0).map(|x| 1.0 / x);
+            }
         } else if model_type == "muse_glimmer_text" {
             let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
             arch.norm_plus_one = true;
@@ -264,7 +332,7 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
@@ -288,6 +356,7 @@ impl Config {
                 other => return Err(Error::Config(format!("rope scaling '{other}' is not supported"))),
             }
         }
+        let ffn_width = if arch.moe.is_some() && num("intermediate_size").is_none() { arch.moe.as_ref().map_or(0, |m| m.expert_ff) } else { need("intermediate_size")? };
         let cfg = Config {
             arch,
             vocab: need("vocab_size")?,
@@ -296,7 +365,7 @@ impl Config {
             heads,
             kv_heads: num("num_key_value_heads").unwrap_or(heads),
             head_dim: num("head_dim").unwrap_or(dim / heads.max(1)),
-            ffn: need("intermediate_size")?,
+            ffn: ffn_width,
             norm_eps: v.get("rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
             rope_theta: v.get("rope_theta").or_else(|| v.pointer("/rope_parameters/rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10_000.0) as f32,
             max_seq: num("max_position_embeddings").unwrap_or(4096),

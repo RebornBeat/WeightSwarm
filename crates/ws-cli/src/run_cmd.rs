@@ -12,6 +12,7 @@ use ws_spec::draft::NgramDrafter;
 
 pub struct RunArgs {
     pub ctx: Option<usize>,
+    pub expert_budget: Option<u64>,
     pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
     pub prompt: String,
     pub max_new: usize,
@@ -53,6 +54,7 @@ pub struct LoadArgs {
     pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
     /// Context window to allocate (default: the model's, capped at 8192).
     pub ctx: Option<usize>,
+    pub expert_budget: Option<u64>,
 }
 
 pub struct Loaded {
@@ -112,7 +114,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
     println!("model       {} layers, dim {}, {} heads ({} kv), vocab {}", cfg.layers, cfg.dim, cfg.heads, cfg.kv_heads, cfg.vocab);
     let model = match a.stream_budget {
         Some(budget) => {
-            let (m, _) = ws_runtime::loader::load_streamed(provider, &cfg, &opts, budget as usize, a.prefetch).await.map_err(err)?;
+            let (m, _) = ws_runtime::loader::load_streamed_with(provider, &cfg, &opts, budget as usize, a.prefetch, a.expert_budget.unwrap_or(budget) as usize).await.map_err(err)?;
             println!("streaming   layers on demand within {:.0} MiB, {} ahead", budget as f64 / 1048576.0, a.prefetch);
             Arc::new(m)
         }
@@ -124,7 +126,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch, ctx: a.ctx, adapter: a.adapter.clone() }).await?;
+    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch, ctx: a.ctx, expert_budget: a.expert_budget, adapter: a.adapter.clone() }).await?;
     let tok = loaded.tokenizer()?;
     let (model, cfg) = (loaded.model, loaded.cfg);
     let prompt = tok.encode_prompt(&a.prompt);

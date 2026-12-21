@@ -31,7 +31,7 @@ pub use config::Config;
 pub use engine::{Engine, GenParams, Stats};
 pub use kv::{KvCache, KvFormat};
 pub use matrix::Matrix;
-pub use model::{Model, Slot, Want};
+pub use model::{Expert, ExpertSource, Ffn, Model, MoeFfn, ResidentExperts, SharedExpert, Slot, Want};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;
 

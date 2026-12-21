@@ -216,10 +216,27 @@ impl Header {
                 arch.rope_layers = Some(local.clone());
                 arch.local_layers = crate::config::LocalLayers::List(local);
             }
-        } else if arch_name == "qwen3" {
-            arch.qk_norm = true;
+        } else if matches!(arch_name, "qwen3" | "qwen3moe" | "qwen2moe") {
+            arch.qk_norm = arch_name != "qwen2moe";
         } else if !matches!(arch_name, "llama" | "mistral" | "qwen2") {
             return Err(Error::Config(format!("GGUF architecture '{arch_name}' is not supported")));
+        }
+        // mixture of experts: llama.cpp stores Mixtral as `llama` with an expert count, Qwen MoE under its own name
+        if let Some(experts) = self.u64(&key("expert_count")).filter(|n| *n > 0) {
+            let layers_n = need("block_count")?;
+            let top_k = self.u64(&key("expert_used_count")).ok_or_else(|| Error::Config(format!("GGUF lacks '{}'", key("expert_used_count"))))? as usize;
+            let expert_ff = self.u64(&key("expert_feed_forward_length")).map(|v| v as usize).unwrap_or(need("feed_forward_length")?);
+            let dense_lead = self.u64(&key("leading_dense_block_count")).unwrap_or(0) as usize;
+            arch.moe = Some(crate::config::Moe {
+                experts: experts as usize,
+                top_k,
+                norm_topk: self.bool(&key("expert_weights_norm")).unwrap_or(matches!(arch_name, "llama" | "mistral" | "qwen3moe")),
+                expert_ff,
+                shared_ff: self.u64(&key("expert_shared_feed_forward_length")).filter(|n| *n > 0).map(|v| v as usize),
+                shared_gated: arch_name == "qwen2moe",
+                layout: crate::config::MoeLayout::Gguf,
+                layers: (0..layers_n).map(|i| i >= dense_lead).collect(),
+            });
         }
         let cfg = Config {
             arch,
@@ -402,6 +419,33 @@ mod tests {
         assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && !a.is_local(7));
         assert!(!a.rope_layers.as_ref().unwrap()[3], "global layers have no RoPE");
         assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
+    }
+
+    #[test]
+    fn expert_counts_in_a_header_describe_a_mixture_of_experts() {
+        let bytes = write(
+            &[
+                ("general.architecture", Value::Str("qwen3moe".into())),
+                ("qwen3moe.block_count", Value::U64(6)),
+                ("qwen3moe.embedding_length", Value::U64(64)),
+                ("qwen3moe.attention.head_count", Value::U64(4)),
+                ("qwen3moe.attention.head_count_kv", Value::U64(2)),
+                ("qwen3moe.attention.key_length", Value::U64(16)),
+                ("qwen3moe.feed_forward_length", Value::U64(128)),
+                ("qwen3moe.expert_count", Value::U64(8)),
+                ("qwen3moe.expert_used_count", Value::U64(2)),
+                ("qwen3moe.expert_feed_forward_length", Value::U64(32)),
+                ("qwen3moe.leading_dense_block_count", Value::U64(1)),
+            ],
+            &[],
+        );
+        let c = parse_header(&bytes).unwrap().config(100).unwrap();
+        let m = c.arch.moe.as_ref().unwrap();
+        assert_eq!((m.experts, m.top_k, m.expert_ff, m.norm_topk, m.shared_ff), (8, 2, 32, true, None));
+        assert_eq!(m.layers, vec![false, true, true, true, true, true], "the first block stays dense");
+        assert!(c.arch.qk_norm && !c.rope_interleaved);
+        let plain = write(&[("general.architecture", Value::Str("llama".into())), ("llama.block_count", Value::U64(2)), ("llama.embedding_length", Value::U64(64)), ("llama.attention.head_count", Value::U64(4)), ("llama.feed_forward_length", Value::U64(128))], &[]);
+        assert!(parse_header(&plain).unwrap().config(10).unwrap().arch.moe.is_none());
     }
 
     #[test]

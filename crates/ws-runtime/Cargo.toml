@@ -15,6 +15,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time"] }
 ws-core.workspace = true
+ws-moe.workspace = true
 ws-provider.workspace = true
 ws-quant.workspace = true
 ws-spec.workspace = true
