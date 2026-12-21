@@ -268,7 +268,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(103, "Hierarchical KV residency and adaptive prefix eviction", Ly::Kv, S::Core, I, "ws-kv::cache", []),
     lever!(104, "Per-layer K/V mixed-precision quantization", Ly::Kv, S::Conditional, P, "ws-kv::quant::plan_layers (exact per-layer allocation); the runtime stores the cache", [LongContext]),
     lever!(105, "CPU matrix-engine-aware KV layout (TileKV class)", Ly::Kv, S::Conditional, L, "CPU-specific kernels", [CpuOnly]),
-    lever!(106, "Multi-instance/local-workgroup KV residency", Ly::Kv, S::Research, L, "private LAN only; not built", []),
+    lever!(106, "Multi-instance/local-workgroup KV residency", Ly::Kv, S::Research, P, "ws-kv::workgroup (scoped directory, longest-prefix lookup, fetch-vs-recompute); block transfer between machines is not wired", []),
     lever!(107, "Model cascade / specialist router", Ly::Workflow, S::Research, I, "ws-infer::cascade (threshold calibration + online recalibration)", []),
     lever!(108, "Context compaction and prompt reuse", Ly::Kv, S::Conditional, L, "application-level", []),
     lever!(109, "CPU BitNet-specific execution", Ly::Kernel, S::Conditional, P, "ws-quant::ternary (2-bit packed, multiplication-free matvec); no BitNet model loader", [CpuOnly]),

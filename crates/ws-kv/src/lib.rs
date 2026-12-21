@@ -10,6 +10,7 @@ pub mod blocks;
 pub mod cache;
 pub mod quant;
 pub mod scope;
+pub mod workgroup;
 
 pub use blocks::{BlockHash, chain_hashes};
 pub use cache::{Lease, Match, PrefixCache, TierSpec};
