@@ -162,6 +162,31 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         prefetch: usize,
     },
+    /// Compare a model's logits on fixed token ids with another implementation's.
+    Check {
+        reference: String,
+        /// Comma-separated token ids.
+        #[arg(long, value_delimiter = ',', required = true)]
+        tokens: Vec<u32>,
+        /// JSON `{"top": [[token, logit], ...]}` from the reference implementation.
+        #[arg(long)]
+        expect: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Largest accepted absolute logit difference.
+        #[arg(long, default_value_t = 0.05)]
+        tolerance: f32,
+        #[arg(long)]
+        heads: Option<usize>,
+        #[arg(long)]
+        quantize: Option<String>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Talk to a stored model interactively (reads lines from stdin).
     Chat {
         reference: String,
@@ -1001,6 +1026,12 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+        }
+
+        Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0 } }).await?;
         }
 
         Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {

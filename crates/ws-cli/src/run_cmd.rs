@@ -51,8 +51,14 @@ pub struct LoadArgs {
 
 pub struct Loaded {
     pub model: Arc<ws_runtime::Model>,
-    pub tokenizer: Arc<Tokenizer>,
+    pub tokenizer: Option<Arc<Tokenizer>>,
     pub cfg: Config,
+}
+
+impl Loaded {
+    pub fn tokenizer(&self) -> Result<Arc<Tokenizer>> {
+        self.tokenizer.clone().ok_or_else(|| err("no tokenizer: pass --tokenizer, or import a model directory containing tokenizer.json, or use a GGUF file that embeds one"))
+    }
 }
 
 pub fn parse_kv(s: &str) -> Result<KvFormat> {
@@ -82,11 +88,11 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
     };
     cfg.max_seq = cfg.max_seq.min(8192); // the KV cache grows with use; cap what is reserved up front
     let tok = match (&a.tokenizer, embedded_tok) {
-        (Some(p), _) => Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?,
-        (None, Some(t)) => t,
+        (Some(p), _) => Some(Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?),
+        (None, Some(t)) => Some(t),
         (None, None) => match manifest_file(provider, "tokenizer.json").await.and_then(|b| String::from_utf8(b).ok()) {
-            Some(t) => Tokenizer::from_hf_json(&t).map_err(err)?,
-            None => return Err(err("no tokenizer: pass --tokenizer, or import a model directory containing tokenizer.json, or use a GGUF file that embeds one")),
+            Some(t) => Some(Tokenizer::from_hf_json(&t).map_err(err)?),
+            None => None,
         },
     };
     let quantize = match a.quantize.as_deref() {
@@ -104,12 +110,14 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
         None => Arc::new(load_model(provider, &cfg, &opts).await.map_err(err)?),
     };
     println!("loaded      {:.1} MiB resident in {:.2}s", model.bytes() as f64 / 1048576.0, started.elapsed().as_secs_f64());
-    Ok(Loaded { model, tokenizer: Arc::new(tok), cfg })
+    Ok(Loaded { model, tokenizer: tok.map(Arc::new), cfg })
 }
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let Loaded { model, tokenizer: tok, cfg } = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch }).await?;
+    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch }).await?;
+    let tok = loaded.tokenizer()?;
+    let (model, cfg) = (loaded.model, loaded.cfg);
     let prompt = tok.encode_prompt(&a.prompt);
     if prompt.is_empty() {
         return Err(err("the prompt is empty"));
@@ -155,7 +163,8 @@ pub struct ServeArgs {
 
 pub async fn serve(provider: &WeightProvider, reference: &str, a: ServeArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let Loaded { model, tokenizer, .. } = load(provider, &a.load).await?;
+    let loaded = load(provider, &a.load).await?;
+    let (model, tokenizer) = (loaded.model.clone(), loaded.tokenizer()?);
     let listener = tokio::net::TcpListener::bind(&a.addr).await?;
     let addr = listener.local_addr()?;
     let cfg = ws_runtime::server::ServerConfig { model_name: a.name.unwrap_or_else(|| reference.to_string()), max_concurrent: a.max_concurrent, kv, api_key: a.api_key, speculative: a.speculative, ..Default::default() };
@@ -188,7 +197,8 @@ pub struct ChatArgs {
 pub async fn chat(provider: &WeightProvider, a: ChatArgs) -> Result<()> {
     use ws_runtime::chat::{ChatTemplate, Message};
     let kv = parse_kv(&a.kv)?;
-    let Loaded { model, tokenizer: tok, .. } = load(provider, &a.load).await?;
+    let loaded = load(provider, &a.load).await?;
+    let (model, tok) = (loaded.model.clone(), loaded.tokenizer()?);
     let template = ChatTemplate::detect(&tok);
     eprintln!("chat        {template:?} format; /reset starts over, /exit (or end of input) quits");
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -240,4 +250,55 @@ pub async fn chat(provider: &WeightProvider, a: ChatArgs) -> Result<()> {
     })
     .await
     .map_err(err)?
+}
+
+pub struct CheckArgs {
+    pub tokens: Vec<u32>,
+    pub expect: Option<PathBuf>,
+    pub top: usize,
+    pub tolerance: f32,
+    pub load: LoadArgs,
+}
+
+/// Runs a forward pass on fixed token ids and prints (or checks) the top
+/// logits, so a model's output can be compared with another implementation's.
+pub async fn check(provider: &WeightProvider, a: CheckArgs) -> Result<()> {
+    let Loaded { model, cfg, .. } = load(provider, &a.load).await.map_err(|e| err(format!("could not load the model: {e}")))?;
+    if a.tokens.iter().any(|t| *t as usize >= cfg.vocab) {
+        return Err(err(format!("a token id is outside the vocabulary of {}", cfg.vocab)));
+    }
+    let tokens = a.tokens.clone();
+    let logits = tokio::task::spawn_blocking(move || {
+        let mut cache = ws_runtime::KvCache::new(&model.cfg, KvFormat::F32);
+        model.forward(&tokens, &mut cache, ws_runtime::Want::Last).map(|mut v| v.remove(0))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|x, y| logits[*y].total_cmp(&logits[*x]).then(x.cmp(y)));
+    let top: Vec<(usize, f32)> = idx.iter().take(a.top).map(|i| (*i, logits[*i])).collect();
+    println!("top {} logits after {} tokens:", top.len(), a.tokens.len());
+    for (i, l) in &top {
+        println!("  {i:>8}  {l:>12.5}");
+    }
+    let Some(path) = a.expect else { return Ok(()) };
+    // expected: {"top": [[token, logit], ...]} from a reference implementation
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?).map_err(err)?;
+    let want: Vec<(usize, f32)> = v.get("top").and_then(|t| t.as_array()).ok_or_else(|| err("expected file needs a \"top\" array of [token, logit] pairs"))?.iter().filter_map(|p| Some((p.get(0)?.as_u64()? as usize, p.get(1)?.as_f64()? as f32))).collect();
+    if want.is_empty() {
+        return Err(err("the expected file lists no tokens"));
+    }
+    let mut worst = 0f32;
+    for (t, l) in &want {
+        worst = worst.max((logits.get(*t).copied().unwrap_or(f32::NAN) - l).abs());
+    }
+    let top1_ok = top.first().map(|x| x.0) == want.first().map(|x| x.0);
+    let overlap = want.iter().filter(|(t, _)| top.iter().any(|(u, _)| u == t)).count();
+    println!("compared with the reference: top-1 {} · {overlap}/{} of its top tokens in ours · worst logit difference {worst:.5} (tolerance {})", if top1_ok { "matches" } else { "DIFFERS" }, want.len(), a.tolerance);
+    if !top1_ok || worst.is_nan() || worst > a.tolerance {
+        return Err(err("the model's output does not match the reference within tolerance"));
+    }
+    println!("ok");
+    Ok(())
 }

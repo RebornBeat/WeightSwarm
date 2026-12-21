@@ -869,3 +869,28 @@ fn chat_answers_each_line_from_stdin_and_remembers_the_conversation() {
     assert_eq!(replies, 3, "{stdout}");
     assert!(stderr.contains("reused from the cache"), "turn two must reuse turn one's cache: {stderr}");
 }
+
+#[test]
+fn check_compares_logits_with_a_reference_and_fails_on_mismatch() {
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let cfg = tiny_config();
+    let dir = e.work.path().join("checkmodel");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), random_tensors(&cfg, 12, Scheme::Hf).safetensors("F32")).unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "chk", "--revision", "r1"]);
+    // the first run prints our top logits; feed those back as the "reference"
+    let out = e.ok(&["check", "chk", "--tokens", "1,2,3,4", "--heads", "4", "--top", "5"]);
+    let top: Vec<(u64, f64)> = out.lines().filter(|l| l.starts_with("  ")).map(|l| { let mut it = l.split_whitespace(); (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap()) }).collect();
+    assert_eq!(top.len(), 5);
+    let good = e.work.path().join("good.json");
+    std::fs::write(&good, serde_json::json!({"top": top}).to_string()).unwrap();
+    let ok = e.ok(&["check", "chk", "--tokens", "1,2,3,4", "--heads", "4", "--expect", good.to_str().unwrap(), "--tolerance", "0.001"]);
+    assert!(ok.contains("top-1 matches") && ok.trim_end().ends_with("ok"), "{ok}");
+    // a reference that disagrees fails the command
+    let bad = e.work.path().join("bad.json");
+    std::fs::write(&bad, serde_json::json!({"top": top.iter().map(|(t, l)| (*t, l + 1.0)).collect::<Vec<_>>()}).to_string()).unwrap();
+    assert!(e.fail(&["check", "chk", "--tokens", "1,2,3,4", "--heads", "4", "--expect", bad.to_str().unwrap()]).contains("does not match"));
+    assert!(e.fail(&["check", "chk", "--tokens", "9999", "--heads", "4"]).contains("vocabulary"));
+}

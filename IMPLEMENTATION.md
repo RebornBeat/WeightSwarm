@@ -88,6 +88,26 @@ readers against hand-packed blocks. None of it has been compared with
 llama.cpp or Hugging Face output on a real checkpoint yet; that comparison
 needs a real model file and is the first thing to do when one is available.
 
+**Closing the verification gap on a real checkpoint** (needs the model files and
+Python with `transformers`; run once per architecture family):
+
+```python
+import json, torch
+from transformers import AutoModelForCausalLM
+m = AutoModelForCausalLM.from_pretrained("PATH_OR_ID", torch_dtype=torch.float32)
+ids = torch.tensor([[2, 651, 6037, 576]])          # any fixed token ids
+top = m(ids).logits[0, -1].topk(10)
+json.dump({"top": [[int(i), float(v)] for v, i in zip(top.values, top.indices)]}, open("expected.json", "w"))
+```
+
+```
+weightswarm import PATH --name model --revision r1
+weightswarm check model --tokens 2,651,6037,576 --expect expected.json --tolerance 0.05
+```
+
+`check` fails if the top-1 token differs or any listed logit is off by more than
+the tolerance (use a looser one for bf16/quantized files).
+
 **Not built — these need things this repository does not contain:**
 
 * **GPU kernels and runtime integration.** There is no CUDA/Metal/ROCm code
