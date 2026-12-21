@@ -199,6 +199,23 @@ impl Header {
                 }
                 _ => arch.sliding_window = None,
             }
+        } else if arch_name == "muse-glimmer" {
+            // the converter bakes the +1 of the centered norms and the query scale (3.87 in attn_q_norm) into the
+            // weights, so every norm is an ordinary weighted one; only the structure is declared here
+            arch.embed_norm = true; // idempotent if the converter already normalised the embedding rows
+            arch.qk_norm = true;
+            arch.gated_attention = true;
+            arch.post_norms = true;
+            arch.post_norm_eps = Some(1e-8);
+            arch.output_multiplier = self.f64(&key("logit_scale")).map(|x| x as f32);
+            arch.logit_softcap = self.f64(&key("final_logit_softcapping")).map(|x| x as f32);
+            arch.sliding_window = self.u64(&key("attention.sliding_window")).map(|v| v as usize);
+            if let Some(Value::Array(p)) = self.get(&key("attention.sliding_window_pattern")) {
+                let local: Vec<bool> = p.iter().map(|v| matches!(v, Value::Bool(true)) || matches!(v, Value::U64(x) if *x != 0)).collect();
+                // RoPE is applied on sliding-window layers only; global layers carry no positional rotation
+                arch.rope_layers = Some(local.clone());
+                arch.local_layers = crate::config::LocalLayers::List(local);
+            }
         } else if arch_name == "qwen3" {
             arch.qk_norm = true;
         } else if !matches!(arch_name, "llama" | "mistral" | "qwen2") {
@@ -218,7 +235,7 @@ impl Header {
             max_seq: self.u64(&key("context_length")).map_or(4096, |v| v as usize),
             // llama.cpp rotates adjacent pairs for Llama-family models (whose q/k weights the converter
             // permutes to suit it) and split halves (NEOX style) for Gemma
-            rope_interleaved: !(arch_name.starts_with("gemma") || arch_name.starts_with("qwen")),
+            rope_interleaved: !(arch_name.starts_with("gemma") || arch_name.starts_with("qwen") || arch_name == "muse-glimmer"),
             tie_embeddings: false,
         };
         cfg.validate()?;
@@ -354,6 +371,37 @@ mod tests {
         assert_eq!((c.layers, c.dim, c.heads, c.kv_heads, c.head_dim, c.ffn, c.max_seq, c.vocab), (4, 64, 8, 2, 8, 128, 2048, 1000));
         assert_eq!((c.rope_theta, c.rope_interleaved), (500000.0, true), "llama: adjacent pairs");
         assert!((c.norm_eps - 1e-6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_muse_glimmer_header_maps_onto_the_architecture() {
+        let pattern: Vec<Value> = (0..8).map(|i| Value::Bool((i + 1) % 4 != 0)).collect();
+        let bytes = write(
+            &[
+                ("general.architecture", Value::Str("muse-glimmer".into())),
+                ("muse-glimmer.block_count", Value::U64(8)),
+                ("muse-glimmer.embedding_length", Value::U64(6656)),
+                ("muse-glimmer.attention.head_count", Value::U64(32)),
+                ("muse-glimmer.attention.head_count_kv", Value::U64(2)),
+                ("muse-glimmer.attention.key_length", Value::U64(128)),
+                ("muse-glimmer.feed_forward_length", Value::U64(19968)),
+                ("muse-glimmer.rope.freq_base", Value::F64(500000.0)),
+                ("muse-glimmer.attention.layer_norm_rms_epsilon", Value::F64(1e-5)),
+                ("muse-glimmer.attention.sliding_window", Value::U64(2048)),
+                ("muse-glimmer.attention.sliding_window_pattern", Value::Array(pattern)),
+                ("muse-glimmer.final_logit_softcapping", Value::F64(20.0)),
+                ("muse-glimmer.logit_scale", Value::F64(0.19611613)),
+                ("muse-glimmer.context_length", Value::U64(1048576)),
+            ],
+            &[],
+        );
+        let c = parse_header(&bytes).unwrap().config(202048).unwrap();
+        let a = &c.arch;
+        assert!(a.gated_attention && a.qk_norm && a.post_norms && a.embed_norm && !a.norm_plus_one && !a.final_norm_plain);
+        assert_eq!((c.head_dim, c.kv_heads, c.rope_interleaved, a.sliding_window, a.logit_softcap), (128, 2, false, Some(2048), Some(20.0)));
+        assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && !a.is_local(7));
+        assert_eq!(a.rope_layers.as_ref().unwrap()[3], false, "global layers have no RoPE");
+        assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
     }
 
     #[test]
