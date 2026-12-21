@@ -218,6 +218,12 @@ impl Header {
             }
         } else if matches!(arch_name, "qwen3" | "qwen3moe" | "qwen2moe") {
             arch.qk_norm = arch_name != "qwen2moe";
+        } else if arch_name == "granite" {
+            // llama.cpp: Granite is Llama with four scalars; `logit_scale` divides the logits
+            arch.embed_scale = self.f64(&key("embedding_scale")).map(|x| x as f32);
+            arch.residual_scale = self.f64(&key("residual_scale")).map(|x| x as f32);
+            arch.attn_scale = self.f64(&key("attention.scale")).map(|x| x as f32);
+            arch.output_multiplier = self.f64(&key("logit_scale")).filter(|x| *x > 0.0).map(|x| (1.0 / x) as f32);
         } else if !matches!(arch_name, "llama" | "mistral" | "qwen2") {
             return Err(Error::Config(format!("GGUF architecture '{arch_name}' is not supported")));
         }
@@ -388,6 +394,28 @@ mod tests {
         assert_eq!((c.layers, c.dim, c.heads, c.kv_heads, c.head_dim, c.ffn, c.max_seq, c.vocab), (4, 64, 8, 2, 8, 128, 2048, 1000));
         assert_eq!((c.rope_theta, c.rope_interleaved), (500000.0, true), "llama: adjacent pairs");
         assert!((c.norm_eps - 1e-6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_granite_file_carries_its_four_scalars() {
+        let h = write(
+            &[
+                ("general.architecture", Value::Str("granite".into())),
+                ("granite.block_count", Value::U64(2)),
+                ("granite.embedding_length", Value::U64(64)),
+                ("granite.attention.head_count", Value::U64(4)),
+                ("granite.feed_forward_length", Value::U64(128)),
+                ("granite.embedding_scale", Value::F64(12.0)),
+                ("granite.residual_scale", Value::F64(0.22)),
+                ("granite.attention.scale", Value::F64(0.0078125)),
+                ("granite.logit_scale", Value::F64(8.0)),
+            ],
+            &[],
+        );
+        let c = parse_header(&h).unwrap().config(100).unwrap();
+        assert_eq!((c.arch.embed_scale, c.arch.attn_scale), (Some(12.0), Some(0.0078125)));
+        assert_eq!(c.arch.output_multiplier, Some(0.125));
+        assert!((c.arch.residual_scale.unwrap() - 0.22).abs() < 1e-6);
     }
 
     #[test]
