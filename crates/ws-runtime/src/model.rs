@@ -190,22 +190,29 @@ impl Model {
     /// Runs one new token for each sequence in `slots` through every layer
     /// (each at its own cache position), leaving the final hidden states in
     /// `s.x`. Weight matrices are applied to all sequences at once.
-    fn step_batch(&self, slots: &mut [Slot<'_>], s: &mut Scratch) -> Result<()> {
+    fn step_batch(&self, caches: &mut [&mut KvCache], items: &[(usize, u32)], s: &mut Scratch) -> Result<()> {
         let c = &self.cfg;
-        let bn = slots.len();
-        for sl in slots.iter() {
-            let pos = sl.cache.len();
-            if pos >= c.max_seq.min(sl.cache.capacity()) {
+        let bn = items.len();
+        // an item's position is its cache's length plus the number of earlier items on the same cache,
+        // so one sequence may contribute several consecutive tokens (prompt chunks) to a single pass
+        let base: Vec<usize> = caches.iter().map(|k| k.len()).collect();
+        let mut seen = vec![0usize; caches.len()];
+        let mut positions = Vec::with_capacity(bn);
+        for (ci, token) in items {
+            let pos = base[*ci] + seen[*ci];
+            if pos >= c.max_seq.min(caches[*ci].capacity()) {
                 return Err(Error::Context(format!("context is full ({pos} positions)")));
             }
-            if sl.token as usize >= c.vocab {
-                return Err(Error::Context(format!("token {} is outside the vocabulary of {}", sl.token, c.vocab)));
+            if *token as usize >= c.vocab {
+                return Err(Error::Context(format!("token {token} is outside the vocabulary of {}", c.vocab)));
             }
+            positions.push(pos);
+            seen[*ci] += 1;
         }
         let (dim, qd, kvd) = (c.dim, c.q_dim(), c.kv_dim());
-        for (b, sl) in slots.iter().enumerate() {
+        for (b, (_, token)) in items.iter().enumerate() {
             let x = &mut s.x[b * dim..(b + 1) * dim];
-            self.embed.row(sl.token as usize, x);
+            self.embed.row(*token as usize, x);
             if let Some(k) = c.arch.embed_scale {
                 x.iter_mut().for_each(|v| *v *= k);
             }
@@ -235,8 +242,9 @@ impl Model {
                     }
                 }
             }
-            for (b, sl) in slots.iter_mut().enumerate() {
-                let pos = sl.cache.len();
+            for (b, (ci, _)) in items.iter().enumerate() {
+                let pos = positions[b];
+                let cache: &mut KvCache = &mut *caches[*ci];
                 // sliding-window layers see only the most recent `window` positions
                 let first = match (local, c.arch.sliding_window) {
                     (true, Some(w)) => (pos + 1).saturating_sub(w),
@@ -270,7 +278,7 @@ impl Model {
                     rope(q, c.heads, c.head_dim, pos, freqs, c.rope_interleaved);
                     rope(k, c.kv_heads, c.head_dim, pos, freqs, c.rope_interleaved);
                 }
-                sl.cache.push(li, k, v);
+                cache.push(li, k, v);
                 let n = pos + 1;
                 for h in 0..c.heads {
                     let kvh = h / group;
@@ -278,10 +286,10 @@ impl Model {
                     let scores = &mut s.scores[..n - first];
                     for (i, sc) in scores.iter_mut().enumerate() {
                         let t = first + i;
-                        let raw = match sl.cache.row_f32(li, true, t, kvh) {
+                        let raw = match cache.row_f32(li, true, t, kvh) {
                             Some(kr) => dot(qh, kr),
                             None => {
-                                sl.cache.read(li, true, t, kvh, &mut s.row);
+                                cache.read(li, true, t, kvh, &mut s.row);
                                 dot(qh, &s.row)
                             }
                         } * scale;
@@ -295,10 +303,10 @@ impl Model {
                     out.fill(0.0);
                     for (i, w) in scores.iter().enumerate() {
                         let t = first + i;
-                        match sl.cache.row_f32(li, false, t, kvh) {
+                        match cache.row_f32(li, false, t, kvh) {
                             Some(vr) => out.iter_mut().zip(vr).for_each(|(o, x)| *o += w * x),
                             None => {
-                                sl.cache.read(li, false, t, kvh, &mut s.row);
+                                cache.read(li, false, t, kvh, &mut s.row);
                                 out.iter_mut().zip(&s.row).for_each(|(o, x)| *o += w * x);
                             }
                         }
@@ -339,20 +347,24 @@ impl Model {
                 s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v);
             }
         }
-        for sl in slots.iter_mut() {
-            sl.cache.commit();
+        for (ci, n) in seen.iter().enumerate() {
+            for _ in 0..*n {
+                caches[ci].commit();
+            }
         }
         Ok(())
     }
 
-    /// Output logits for the first `bn` hidden states in `s.x`.
-    fn logits_batch(&self, s: &mut Scratch, bn: usize) -> Vec<Vec<f32>> {
+    /// Output logits for the hidden states in `s.x` at `rows`.
+    fn logits_batch(&self, s: &mut Scratch, rows: &[usize]) -> Vec<Vec<f32>> {
         let (dim, vocab) = (self.cfg.dim, self.cfg.vocab);
-        for b in 0..bn {
-            rmsnorm(&mut s.xb[b * dim..(b + 1) * dim], &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.cfg.norm_eps);
+        let bn = rows.len();
+        let mut normed = vec![0.0f32; bn * dim];
+        for (i, b) in rows.iter().enumerate() {
+            rmsnorm(&mut normed[i * dim..(i + 1) * dim], &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.cfg.norm_eps);
         }
         let mut out = vec![0.0; bn * vocab];
-        self.output.as_ref().unwrap_or(&self.embed).matmul(&s.xb[..bn * dim], bn, &mut out, self.threads);
+        self.output.as_ref().unwrap_or(&self.embed).matmul(&normed, bn, &mut out, self.threads);
         if let Some(m) = self.cfg.arch.output_multiplier {
             out.iter_mut().for_each(|v| *v *= m);
         }
@@ -365,13 +377,22 @@ impl Model {
     /// Feeds `tokens` after whatever the cache holds and returns the logits
     /// requested by `want` (none, the last position, or one per token).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, want: Want) -> Result<Vec<Vec<f32>>> {
-        let mut s = Scratch::new(&self.cfg, 1);
+        // prompt tokens go through in chunks: each chunk reads every layer's weights once
+        const CHUNK: usize = 64;
         let mut out = Vec::new();
-        for (i, t) in tokens.iter().enumerate() {
-            self.step_batch(&mut [Slot { cache: &mut *cache, token: *t }], &mut s)?;
-            let last = i + 1 == tokens.len();
-            if want == Want::All || (want == Want::Last && last) {
-                out.extend(self.logits_batch(&mut s, 1));
+        let mut s = Scratch::new(&self.cfg, CHUNK.min(tokens.len().max(1)));
+        let chunks: Vec<&[u32]> = tokens.chunks(CHUNK).collect();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let items: Vec<(usize, u32)> = chunk.iter().map(|t| (0, *t)).collect();
+            self.step_batch(&mut [&mut *cache], &items, &mut s)?;
+            let rows: Vec<usize> = match want {
+                Want::None => Vec::new(),
+                Want::All => (0..chunk.len()).collect(),
+                Want::Last if ci + 1 == chunks.len() => vec![chunk.len() - 1],
+                Want::Last => Vec::new(),
+            };
+            if !rows.is_empty() {
+                out.extend(self.logits_batch(&mut s, &rows));
             }
         }
         Ok(out)
@@ -386,8 +407,11 @@ impl Model {
             return Ok(Vec::new());
         }
         let mut s = Scratch::new(&self.cfg, slots.len());
-        self.step_batch(slots, &mut s)?;
-        Ok(self.logits_batch(&mut s, slots.len()))
+        let items: Vec<(usize, u32)> = slots.iter().enumerate().map(|(i, sl)| (i, sl.token)).collect();
+        let mut caches: Vec<&mut KvCache> = slots.iter_mut().map(|sl| &mut *sl.cache).collect();
+        self.step_batch(&mut caches, &items, &mut s)?;
+        let rows: Vec<usize> = (0..slots.len()).collect();
+        Ok(self.logits_batch(&mut s, &rows))
     }
 }
 
