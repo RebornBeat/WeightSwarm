@@ -1,6 +1,6 @@
 # WeightSwarm — Master Prompt
 
-*Last reviewed: 2026-12-21 (OLMo, StableLM, LayerNorm, parallel residual, Granite dense, SmolLM3, docs/ guides, connection cap, doctor, Prometheus metrics, LoRA merge-on-load, fuzz tests, early-exit self-speculation, thread pool added; hostile-input rule: every parser has a mutation test).*
+*Last reviewed: 2026-12-21 (Starcoder2, Phi-2, plain MLP, OLMo, StableLM, LayerNorm, parallel residual, Granite dense, SmolLM3, docs/ guides, connection cap, doctor, Prometheus metrics, LoRA merge-on-load, fuzz tests, early-exit self-speculation, thread pool added; hostile-input rule: every parser has a mutation test).*
 
 Give this whole file to any capable coding model (or human) as its standing
 instructions, then attach the context files listed in §2. It is written to be

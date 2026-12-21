@@ -57,6 +57,8 @@ pub struct MoeFfn {
 
 pub enum Ffn {
     Dense { gate: Matrix, up: Matrix, down: Matrix },
+    /// No gate: `down(act(up(x)))`.
+    Plain { up: Matrix, down: Matrix },
     Moe(MoeFfn),
 }
 
@@ -70,6 +72,10 @@ pub struct Layer {
     /// LayerNorm biases (StableLM); `None` for RMS-norm families.
     pub attn_norm_bias: Option<Vec<f32>>,
     pub ffn_norm_bias: Option<Vec<f32>>,
+    /// Biases on the attention output and the plain MLP's two projections (Starcoder2, Phi-2).
+    pub bo: Option<Vec<f32>>,
+    pub b_up: Option<Vec<f32>>,
+    pub b_down: Option<Vec<f32>>,
     pub ffn: Ffn,
     /// Norm on the attention output before it joins the residual stream (Gemma 2/3).
     pub post_attn_norm: Option<Vec<f32>>,
@@ -115,6 +121,7 @@ impl Layer {
         [&self.wq, &self.wk, &self.wv, &self.wo].iter().map(|m| m.bytes()).sum::<usize>()
             + match &self.ffn {
                 Ffn::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+                Ffn::Plain { up, down } => up.bytes() + down.bytes(),
                 Ffn::Moe(m) => m.router.bytes() + m.shared.as_ref().map_or(0, |s| s.expert.bytes() + s.gate.as_ref().map_or(0, |g| g.bytes())),
             }
             + 4 * (self.attn_norm.len() + self.ffn_norm.len() + [&self.post_attn_norm, &self.post_ffn_norm, &self.q_norm, &self.k_norm].iter().map(|v| v.as_ref().map_or(0, |v| v.len())).sum::<usize>())
@@ -130,6 +137,10 @@ impl Layer {
         match (&self.ffn, cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false))) {
             (Ffn::Dense { gate, up, down }, false) => {
                 shape(gate, cfg.ffn, cfg.dim, "gate")?;
+                shape(up, cfg.ffn, cfg.dim, "up")?;
+                shape(down, cfg.dim, cfg.ffn, "down")?;
+            }
+            (Ffn::Plain { up, down }, false) => {
                 shape(up, cfg.ffn, cfg.dim, "up")?;
                 shape(down, cfg.dim, cfg.ffn, "down")?;
             }
@@ -194,6 +205,8 @@ pub struct Model {
     pub source: Box<dyn LayerSource>,
     pub final_norm: Vec<f32>,
     pub final_norm_bias: Option<Vec<f32>>,
+    /// A bias on the output head (Phi-2).
+    pub output_bias: Option<Vec<f32>>,
     /// `None` when the embedding matrix is tied to the output.
     pub output: Option<Matrix>,
     pub threads: usize,
@@ -271,7 +284,7 @@ impl Model {
         }
         let freqs_local = rope_freqs(rotary, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
         let rope_mscale = cfg.arch.longrope.as_ref().map_or(1.0, |l| l.attention_factor);
-        Ok(Model { cfg, experts: None, embed, source, final_norm, final_norm_bias: None, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
+        Ok(Model { cfg, experts: None, embed, source, final_norm, final_norm_bias: None, output_bias: None, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
     }
 
     /// Attaches the model's expert store (for memory accounting).
@@ -431,6 +444,9 @@ impl Model {
                 s.att[..bn * qd].iter_mut().zip(&s.gate[..bn * qd]).for_each(|(a, gv)| *a *= 1.0 / (1.0 + (-gv).exp()));
             }
             l.wo.matmul(&s.att[..bn * qd], bn, &mut s.xb[..bn * dim], self.threads);
+            if let Some(bo) = &l.bo {
+                s.xb[..bn * dim].chunks_exact_mut(dim).for_each(|row| row.iter_mut().zip(bo).for_each(|(x, y)| *x += y));
+            }
             if c.arch.parallel_residual {
                 // attention and feed-forward both read the block's input: norm it for the feed-forward now
                 for b in 0..bn {
@@ -460,6 +476,17 @@ impl Model {
                     up.matmul(&s.xb[..bn * dim], bn, &mut s.hb2[..bn * c.ffn], self.threads);
                     activate(c.arch.activation, &mut s.hb[..bn * c.ffn], &s.hb2[..bn * c.ffn]);
                     down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
+                }
+                Ffn::Plain { up, down } => {
+                    up.matmul(&s.xb[..bn * dim], bn, &mut s.hb[..bn * c.ffn], self.threads);
+                    if let Some(bu) = &l.b_up {
+                        s.hb[..bn * c.ffn].chunks_exact_mut(c.ffn).for_each(|row| row.iter_mut().zip(bu).for_each(|(x, y)| *x += y));
+                    }
+                    activate_plain(c.arch.activation, &mut s.hb[..bn * c.ffn]);
+                    down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
+                    if let Some(bd) = &l.b_down {
+                        s.xb[..bn * dim].chunks_exact_mut(dim).for_each(|row| row.iter_mut().zip(bd).for_each(|(x, y)| *x += y));
+                    }
                 }
                 Ffn::Moe(m) => self.moe_forward(m, bn, &mut s.xb[..bn * dim])?,
             }
@@ -560,6 +587,9 @@ impl Model {
         }
         let mut out = vec![0.0; bn * vocab];
         self.output.as_ref().unwrap_or(&self.embed).matmul(&normed, bn, &mut out, self.threads);
+        if let Some(bias) = &self.output_bias {
+            out.chunks_exact_mut(vocab).for_each(|row| row.iter_mut().zip(bias).for_each(|(o, b)| *o += b));
+        }
         if let Some(m) = self.cfg.arch.output_multiplier {
             out.iter_mut().for_each(|v| *v *= m);
         }
@@ -641,6 +671,16 @@ fn norm(c: &Config, out: &mut [f32], x: &[f32], w: &[f32], bias: Option<&[f32]>)
         layernorm(out, x, w, bias, c.norm_eps)
     } else {
         rmsnorm(out, x, w, c.norm_eps)
+    }
+}
+
+/// `x ← act(x)`, element-wise (feed-forwards without a gate).
+fn activate_plain(a: Activation, x: &mut [f32]) {
+    match a {
+        Activation::Silu => x.iter_mut().for_each(|v| *v = silu(*v)),
+        Activation::GeluTanh => x.iter_mut().for_each(|v| *v = gelu_tanh(*v)),
+        Activation::Gelu => x.iter_mut().for_each(|v| *v = gelu(*v)),
+        Activation::Relu => x.iter_mut().for_each(|v| *v = v.max(0.0)),
     }
 }
 

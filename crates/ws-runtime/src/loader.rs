@@ -60,6 +60,17 @@ impl Names {
 }
 
 impl Scheme {
+    /// The names for a model of this architecture: the scheme's, with the family's own conventions applied.
+    pub fn names_for(self, arch: &crate::config::Arch) -> Names {
+        use crate::config::TensorStyle;
+        let n = self.names();
+        match (self, arch.tensor_style) {
+            (Scheme::Hf | Scheme::HfNested, TensorStyle::Starcoder2) => Names { up: "mlp.c_fc.weight", down: "mlp.c_proj.weight", ..n },
+            (Scheme::Hf | Scheme::HfNested, TensorStyle::Phi) => Names { o: "self_attn.dense.weight", up: "mlp.fc1.weight", down: "mlp.fc2.weight", final_norm: "model.final_layernorm.weight", ..n },
+            _ => n,
+        }
+    }
+
     pub fn names(self) -> Names {
         match self {
             Scheme::Hf => Names {
@@ -254,7 +265,7 @@ async fn with_rope_factors(p: &WeightProvider, cfg: &Config) -> Result<Config> {
 pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) -> Result<Model> {
     let cfg = &with_rope_factors(p, cfg).await?;
     let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
-    let n = scheme.names();
+    let n = scheme.names_for(&cfg.arch);
     let q = opts.quantize;
 
     if let Some(a) = &opts.adapter {
@@ -293,6 +304,9 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     }
     let mut model = Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)?;
     model.final_norm_bias = final_norm_bias;
+    if cfg.arch.tensor_style == crate::config::TensorStyle::Phi {
+        model.output_bias = optional_vector(p, "lm_head.bias", cfg.vocab).await?;
+    }
     Ok(match experts {
         Some(e) => model.with_experts(e),
         None => model,
@@ -359,7 +373,7 @@ fn split_rows(e: &TensorEntry, bytes: &bytes::Bytes, scheme: Scheme, counts: &[u
 /// Reads layer `i`'s tensors into a [`Layer`] (norm offsets not yet folded in).
 #[allow(clippy::too_many_arguments)]
 pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize, adapter: Option<&crate::lora::Adapter>, experts: Option<&Arc<dyn ExpertSource>>) -> Result<Layer> {
-    let n = scheme.names();
+    let n = scheme.names_for(&cfg.arch);
     let a = &cfg.arch;
     let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
     let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
@@ -377,7 +391,8 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let weightless = a.norm_weightless;
     // a parallel block has one norm: there is no separate pre-feed-forward tensor
     let shared_norm = a.parallel_residual;
-    let skipped = |k: usize| (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k));
+    let plain = a.plain_mlp;
+    let skipped = |k: usize| (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) || (plain && k == 6) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k));
     let direct: Vec<&String> = names.iter().enumerate().filter(|(k, _)| !skipped(*k)).map(|(_, nm)| nm).collect();
     let (direct_got, extra) = futures::future::try_join(futures::future::try_join_all(direct.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
     let mut direct_got = direct_got.into_iter();
@@ -395,7 +410,7 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     };
     let got: Vec<Option<(TensorEntry, bytes::Bytes)>> = (0..names.len())
         .map(|k| {
-            if (moe_layer && (6..=8).contains(&k)) || (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) {
+            if (moe_layer && (6..=8).contains(&k)) || (weightless && (k == 0 || k == 5)) || (shared_norm && k == 5) || (plain && k == 6) {
                 None
             } else if fused_qkv && (1..=3).contains(&k) {
                 cut_qkv.next()
@@ -446,10 +461,19 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     } else {
         (None, None)
     };
+    // projection biases of the families that have them on the output and MLP too
+    let (bo, b_up, b_down) = if a.layer_norm {
+        (optional_vector(p, &norm_bias_name(&names[4]), cfg.dim).await?, if plain { optional_vector(p, &norm_bias_name(&names[7]), cfg.ffn).await? } else { None }, if plain { optional_vector(p, &norm_bias_name(&names[8]), cfg.dim).await? } else { None })
+    } else {
+        (None, None, None)
+    };
     Ok(Layer {
         attn_norm: if weightless { vec![1.0; cfg.dim] } else { vector(&names[0], &part(0)?.0, &part(0)?.1, cfg.dim)? },
         attn_norm_bias,
         ffn_norm_bias,
+        bo,
+        b_up,
+        b_down,
         wq: mat(1)?,
         wk: mat(2)?,
         wv: mat(3)?,
@@ -465,7 +489,7 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
             let src = experts.ok_or_else(|| Error::Config("a mixture-of-experts layer needs an expert source".into()))?;
             Ffn::Moe(load_moe_ffn(p, cfg, scheme, q, i, src.clone()).await?)
         } else {
-            Ffn::Dense { gate: mat(6)?, up: mat(7)?, down: mat(8)? }
+            if plain { Ffn::Plain { up: mat(7)?, down: mat(8)? } } else { Ffn::Dense { gate: mat(6)?, up: mat(7)?, down: mat(8)? } }
         },
         post_attn_norm,
         post_ffn_norm,
@@ -648,7 +672,7 @@ pub async fn load_streamed_with(p: &WeightProvider, cfg: &Config, opts: &LoadOpt
 pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize, expert_budget: usize) -> Result<(Model, Arc<StreamedLayers>, Option<Arc<StreamedExperts>>)> {
     let cfg = &with_rope_factors(p, cfg).await?;
     let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
-    let n = scheme.names();
+    let n = scheme.names_for(&cfg.arch);
     let (e, b) = read(p, n.embed).await?;
     let embed = matrix(n.embed, &e, &b, scheme, opts.quantize, false)?;
     let (final_norm, final_norm_bias) = load_final_norm(p, cfg, n.final_norm).await?;
@@ -666,7 +690,7 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
         let fused_gu = p.manifest().tensor(&n.layer(i, n.gate_up)).is_some();
         let moe_layer = cfg.arch.moe.as_ref().is_some_and(|m| m.layers.get(i).copied().unwrap_or(false));
         for (k, t) in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down].into_iter().enumerate() {
-            if (cfg.arch.norm_weightless && (k == 0 || k == 5)) || (cfg.arch.parallel_residual && k == 5) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
+            if (cfg.arch.norm_weightless && (k == 0 || k == 5)) || (cfg.arch.parallel_residual && k == 5) || (cfg.arch.plain_mlp && k == 6) || (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) || (moe_layer && (6..=8).contains(&k)) {
                 continue;
             }
             let name = n.layer(i, t);
@@ -695,6 +719,9 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
     }
     let mut model = Model::with_source(cfg.clone(), embed, Box::new(Shared(layers.clone())), final_norm, output, opts.threads)?;
     model.final_norm_bias = final_norm_bias;
+    if cfg.arch.tensor_style == crate::config::TensorStyle::Phi {
+        model.output_bias = optional_vector(p, "lm_head.bias", cfg.vocab).await?;
+    }
     let model = match experts {
         Some(e) => model.with_experts(e),
         None => model,
@@ -705,7 +732,7 @@ pub async fn load_streamed_moe(p: &WeightProvider, cfg: &Config, opts: &LoadOpti
 /// Every update must target a layer matrix of this base model with matching
 /// dimensions. A silently ignored update would leave the adapter half-applied.
 fn check_adapter(p: &WeightProvider, cfg: &Config, scheme: Scheme, a: &crate::lora::Adapter) -> Result<()> {
-    let n = scheme.names();
+    let n = scheme.names_for(&cfg.arch);
     let layer_targets: std::collections::HashSet<String> = (0..cfg.layers).flat_map(|i| [n.q, n.k, n.v, n.o, n.gate, n.up, n.down].map(|s| n.layer(i, s))).collect();
     let mut keys: Vec<&String> = a.updates.keys().collect();
     keys.sort();

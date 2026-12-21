@@ -25,11 +25,23 @@ impl Activation {
     }
 }
 
+/// Tensor-name conventions that differ from Llama's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorStyle {
+    Standard,
+    /// `mlp.c_fc` / `mlp.c_proj`.
+    Starcoder2,
+    /// `self_attn.dense`, `mlp.fc1` / `mlp.fc2`, `model.final_layernorm`, a biased `lm_head`.
+    Phi,
+}
+
 /// Which layers use sliding-window attention.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalLayers {
     /// An explicit per-layer list (`true` = sliding window), as in `layer_types`.
     List(Vec<bool>),
+    /// Every layer (Mistral, Starcoder2).
+    All,
     /// Every layer except each `n`th (Gemma 3: global when `(i + 1) % n == 0`).
     AllButEvery(usize),
     /// Even layers are local, odd ones global (Gemma 2).
@@ -85,6 +97,10 @@ pub struct Arch {
     pub output_multiplier: Option<f32>,
     /// `LayerNorm` (mean-centred, optional bias) instead of RMS norm for the layer and final norms (StableLM, OLMo).
     pub layer_norm: bool,
+    /// The feed-forward has no gate: `down(act(up(x)))` (Starcoder2, Phi-2).
+    pub plain_mlp: bool,
+    /// How this family names its tensors where it differs from the Llama convention.
+    pub tensor_style: TensorStyle,
     /// Attention and the feed-forward both read the block input and are summed into the residual
     /// together (GPT-NeoX, StableLM-3B, Cohere); one norm serves both.
     pub parallel_residual: bool,
@@ -170,7 +186,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, layer_norm: false, parallel_residual: false, norm_weightless: false, clip_qkv: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, moe: None, residual_scale: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, layer_norm: false, plain_mlp: false, tensor_style: TensorStyle::Standard, parallel_residual: false, norm_weightless: false, clip_qkv: None, rope_freq_factors: None }
     }
 }
 
@@ -180,6 +196,7 @@ impl Arch {
         self.sliding_window.is_some()
             && match &self.local_layers {
                 LocalLayers::List(l) => l.get(i).copied().unwrap_or(false),
+                LocalLayers::All => true,
                 LocalLayers::AllButEvery(n) => !(i + 1).is_multiple_of((*n).max(1)),
                 LocalLayers::EvenOnly => i.is_multiple_of(2),
             }
@@ -353,12 +370,34 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3" | "olmo" | "stablelm") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" | "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "granite" | "smollm3" | "olmo" | "stablelm" | "starcoder2" | "phi") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
         } else if model_type == "granite" {
             set_granite_multipliers(&mut arch, &v);
+        } else if model_type == "starcoder2" {
+            arch.layer_norm = true;
+            arch.plain_mlp = true;
+            arch.tensor_style = TensorStyle::Starcoder2;
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            arch.local_layers = LocalLayers::All;
+        } else if model_type == "phi" {
+            if v.get("qk_layernorm").and_then(|b| b.as_bool()) == Some(true) {
+                return Err(Error::Config("Phi with query/key LayerNorm is not supported".into()));
+            }
+            arch.layer_norm = true;
+            arch.plain_mlp = true;
+            arch.parallel_residual = true;
+            arch.tensor_style = TensorStyle::Phi;
+            if let Some(p) = v.get("partial_rotary_factor").and_then(|x| x.as_f64()) {
+                let hd = num("head_dim").unwrap_or(dim / heads.max(1));
+                arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
+            }
+        } else if model_type == "mistral" {
+            // Mistral's sliding window applies to every layer
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            arch.local_layers = LocalLayers::All;
         } else if model_type == "olmo" {
             arch.layer_norm = true;
             arch.norm_weightless = true;
@@ -422,7 +461,7 @@ impl Config {
             kv_heads: num("num_key_value_heads").unwrap_or(heads),
             head_dim: num("head_dim").unwrap_or(dim / heads.max(1)),
             ffn: ffn_width,
-            norm_eps: v.get("rms_norm_eps").or_else(|| v.get("layer_norm_eps")).and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
+            norm_eps: v.get("rms_norm_eps").or_else(|| v.get("layer_norm_eps")).or_else(|| v.get("norm_epsilon")).and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
             rope_theta: v.get("rope_theta").or_else(|| v.pointer("/rope_parameters/rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10_000.0) as f32,
             max_seq: num("max_position_embeddings").unwrap_or(4096),
             rope_interleaved: false,
@@ -506,6 +545,14 @@ mod tests {
         assert!(st.arch.layer_norm && st.arch.parallel_residual);
         assert_eq!(st.arch.rotary_dim, Some(2));
         assert!(Config::from_hf_json(r#"{"model_type":"stablelm","qk_layernorm":true,"vocab_size":10,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":8}"#).is_err());
+        let sc = cfg(r#""model_type":"starcoder2","sliding_window":128,"norm_epsilon":1e-5"#);
+        assert!(sc.arch.layer_norm && sc.arch.plain_mlp && !sc.arch.parallel_residual);
+        assert_eq!((sc.arch.tensor_style, sc.arch.sliding_window), (TensorStyle::Starcoder2, Some(128)));
+        assert!((0..4).all(|i| sc.arch.is_local(i)), "every layer is windowed");
+        let phi = cfg(r#""model_type":"phi","partial_rotary_factor":0.5,"hidden_act":"gelu_new""#);
+        assert!(phi.arch.layer_norm && phi.arch.plain_mlp && phi.arch.parallel_residual);
+        assert_eq!((phi.arch.tensor_style, phi.arch.activation, phi.arch.rotary_dim), (TensorStyle::Phi, Activation::GeluTanh, Some(2)));
+        assert_eq!(cfg(r#""model_type":"mistral","sliding_window":null"#).arch.sliding_window, None);
         // sliding windows stay off unless the config switches them on
         assert_eq!(cfg(r#""model_type":"qwen2","sliding_window":64,"use_sliding_window":false"#).arch.sliding_window, None);
     }

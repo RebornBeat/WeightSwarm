@@ -63,6 +63,7 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
             (None, _) => false,
             (Some(_), LocalLayers::AllButEvery(k)) => (li + 1) % k != 0,
             (Some(_), LocalLayers::EvenOnly) => li % 2 == 0,
+            (Some(_), LocalLayers::All) => true,
             (Some(_), LocalLayers::List(l)) => l[li],
         };
         let use_rope = a.rope_layers.as_ref().is_none_or(|r| r[li]);
