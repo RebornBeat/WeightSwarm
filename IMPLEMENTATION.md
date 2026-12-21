@@ -1,0 +1,93 @@
+# WeightSwarm — Rust implementation guide
+
+This is the working implementation of the design in `README.md` (system),
+`inference/` (inference layer), `WeightSwarm_Full_Optimization_Review.md`
+(acceleration research) and `Roadmap.md` (build order). It is a Cargo
+workspace; everything below builds with `cargo build --release` and is
+covered by `cargo test --workspace` and `cargo clippy --workspace
+--all-targets -- -D warnings`.
+
+## Crates
+
+| Crate | Responsibility |
+|---|---|
+| `ws-core` | Content ids (BLAKE3), frozen-format content-defined chunker, manifests (deterministic, validated, path-safe), Ed25519 signing, safetensors + GGUF parsers, importer that cuts chunks on tensor boundaries |
+| `ws-store` | Crash-safe on-disk object store (L3), zero-copy link index over the user's own files, RAM LRU (L2), `ObjectSource` abstraction, GC with pin-protected eviction |
+| `ws-provider` | The weight provider: verified, single-flight, priority-laned (inference › prefetch › background › seeding) tensor streaming with deadlines, cancellation, residency states, prefetch, verify and exact export |
+| `ws-ffi` | C ABI (`include/weightswarm.h`) for llama.cpp-style runtimes; tested with real C compiled against the header |
+| `ws-erasure` | Reed-Solomon over GF(2^16) with Merkle-committed, self-verifying fragments (so a bad fragment is rejected *before* it can poison a decode) |
+| `ws-net` | QUIC transport with Ed25519 node identity (mutual TLS, `NodeId = H(pubkey)`), postcard wire protocol, peer scoring, Kademlia DHT with authenticated provider records and disjoint-path lookups |
+| `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair |
+| `ws-telemetry` | Bootstrap statistics and paired comparisons with a practical-significance margin, profile registry, k-anonymous poisoning-resistant population aggregation, expert histograms |
+| `ws-quant` | ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, GGUF writer, quantization tournament |
+| `ws-moe` | ExpertPack (aligned blocks, `O_DIRECT` with fallback, per-block digests), GDSF expert cache, online route predictors with calibration, confidence-aware prefetch controller, route census, nested-precision experts, policy simulator |
+| `ws-spec` | Exact speculative-sampling verification (distribution-preservation tested), n-gram and model drafters, method portfolio selection, adaptive draft length |
+| `ws-kv` | Local prefix/KV cache bridge: scoped chained block hashes, tiered cache with leaf-safe eviction and demotion |
+| `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management |
+| `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override |
+| `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
+| `ws-cli` | The `weightswarm` binary |
+
+## Using it
+
+```sh
+# models
+weightswarm import ./Llama-3-8B --name llama3 --revision f16        # zero-copy, served from your files
+weightswarm import ./model --name m --copy                           # copy into the store (pinned)
+weightswarm quantize llama3@f16 --format q4_0 --out llama3-q4.gguf   # real GGUF, recorded as a Variant
+weightswarm quantize llama3@f16 --budget 5GiB --out mixed.gguf       # optimal per-tensor mix within a size
+weightswarm list | show | verify | export | tensor | bench | gc
+
+# swarm
+weightswarm node --listen 0.0.0.0:7447 --seed <id>@host:7447 --lan   # serve and help other peers
+weightswarm pull <manifest-root> --seed <id>@host:7447               # fetch a model from peers
+weightswarm publish llama3@f16 --seed … --k 4 --n 8 --sign key       # erasure-code and diffuse
+
+# acceleration
+weightswarm probe                                                     # what this machine can do
+weightswarm plan llama3@f16 --profile interactive                     # which variant/backend/placement, and why
+weightswarm expertpack build mixtral@f16 --out m.expertpack           # aligned per-expert blocks
+weightswarm foundry analyze mixtral@f16                               # execution blueprint
+weightswarm foundry tune llama3@f16 --publish-with key                # keep only measured, significant wins
+weightswarm levers --filter planned                                   # the 120-lever coverage report
+weightswarm capsule sign|publish|select|revoke|list|show
+```
+
+## Design rules the code enforces
+
+* **Every byte is verified before use** (chunk hash, fragment Merkle proof,
+  manifest root, signature) and sources are never trusted.
+* **Inference stays local.** Nothing here sends prompts, KV state or
+  activations to peers; the KV bridge is private and scope-salted.
+* **Measured beats predicted.** The planner's roofline numbers are priors;
+  profile data replaces them. Benchmarks report paired, interleaved runs
+  with bootstrap intervals and a practical-significance margin.
+* **Honest bookkeeping.** `weightswarm levers` states, per lever, whether it
+  is implemented, partial, planned or out of scope — and where.
+
+## What is and is not built
+
+Built and tested end to end: content-addressed distribution with local,
+LAN and WAN sources; erasure-coded diffusion, reconstruction and repair;
+reciprocity gating; quantization to real GGUF files; mixed-precision
+allocation; expert packs; planner, workflow, KV, speculation and foundry
+logic; signed capsules.
+
+**Not built — these need things this repository does not contain:**
+
+* **GPU kernels and runtime integration.** There is no CUDA/Metal/ROCm code
+  and no llama.cpp/vLLM plugin; `ws-ffi` provides the weight-provider ABI a
+  plugin would call. Levers that need a runtime (graph capture, H2D
+  staging rings, hidden-state routing prediction, EAGLE/Medusa heads,
+  batching schedulers) are listed as *planned* in the registry.
+* **Measured results on real accelerators.** Performance figures for GPUs in
+  `ws-infer` are roofline predictions from spec-sheet numbers, labelled as
+  such. The CPU kernels, the simulator and the autotuner are measured here;
+  nothing claims a speedup over vLLM/SGLang/TensorRT-LLM.
+* **Large-scale network behaviour.** The swarm is tested with tens of
+  in-process nodes and multi-process daemons on loopback, not with real
+  NATs, churn at scale, or adversarial peers at scale.
+* **Population telemetry transport.** The aggregation and privacy logic
+  exists and is tested; nodes do not yet exchange reports over the network.
+
+`weightswarm levers --filter planned` is the authoritative list.
