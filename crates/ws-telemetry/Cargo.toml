@@ -1,0 +1,13 @@
+[package]
+name = "ws-telemetry"
+description = "Benchmark statistics, performance-profile registry, and privacy-preserving population aggregation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
