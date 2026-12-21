@@ -84,6 +84,29 @@ pub struct Ledger {
     path: Option<PathBuf>,
     accounts: Mutex<HashMap<NodeId, Account>>,
     revoked: Mutex<HashSet<NodeId>>,
+    /// Bytes admitted but not yet recorded, per peer. Counted as debt so a
+    /// burst of parallel requests cannot all pass the check before any of
+    /// them is accounted for.
+    pending: Mutex<HashMap<NodeId, u64>>,
+}
+
+/// An admission hold on `bytes` of upload; released on drop.
+pub struct Reservation<'a> {
+    ledger: &'a Ledger,
+    peer: NodeId,
+    bytes: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut p = self.ledger.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = p.get_mut(&self.peer) {
+            *v = v.saturating_sub(self.bytes);
+            if *v == 0 {
+                p.remove(&self.peer);
+            }
+        }
+    }
 }
 
 fn day_of(unix: u64) -> u64 {
@@ -92,7 +115,7 @@ fn day_of(unix: u64) -> u64 {
 
 impl Ledger {
     pub fn new(cfg: LedgerConfig) -> Self {
-        Ledger { cfg, path: None, accounts: Mutex::new(HashMap::new()), revoked: Mutex::new(HashSet::new()) }
+        Ledger { cfg, path: None, accounts: Mutex::new(HashMap::new()), revoked: Mutex::new(HashSet::new()), pending: Mutex::new(HashMap::new()) }
     }
 
     /// A ledger persisted to `path` (JSON, written atomically by `flush`).
@@ -102,7 +125,7 @@ impl Ledger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e),
         };
-        Ok(Ledger { cfg, path: Some(path), accounts: Mutex::new(accounts), revoked: Mutex::new(HashSet::new()) })
+        Ok(Ledger { cfg, path: Some(path), accounts: Mutex::new(accounts), revoked: Mutex::new(HashSet::new()), pending: Mutex::new(HashMap::new()) })
     }
 
     pub fn flush(&self) -> std::io::Result<()> {
@@ -158,18 +181,27 @@ impl Ledger {
         Ok(depth)
     }
 
+    /// Places a hold on `bytes` about to be served to `peer`.
+    pub fn reserve(&self, peer: NodeId, bytes: u64) -> Reservation<'_> {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()).entry(peer).or_default() += bytes;
+        Reservation { ledger: self, peer, bytes }
+    }
+
     pub fn standing(&self, peer: &NodeId, now: u64) -> Standing {
+        let in_flight = self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(peer).copied().unwrap_or(0);
         let m = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
         let default = Account { first_seen_unix: now, ..Default::default() };
         let a = m.get(peer).unwrap_or(&default);
         let cutoff = day_of(now).saturating_sub(self.cfg.window_days as u64);
         let (served, received) = a.days.iter().filter(|(d, _)| **d >= cutoff).fold((0u64, 0u64), |s, (_, v)| (s.0 + v.0, s.1 + v.1));
+        let settled_served = served;
+        let served = served + in_flight;
         let allowance = self.cfg.grace_bytes + a.credential_depth.map_or(0, |d| self.cfg.credential_bonus / d.max(1) as u64);
         let debt = served as i64 - received as i64;
         let strikes = a.challenges_failed + a.corrupt_deliveries;
         let class = if strikes >= self.cfg.max_strikes && a.challenges_failed >= a.challenges_ok.max(1) || a.corrupt_deliveries >= self.cfg.max_strikes {
             Class::Denied
-        } else if received >= served && received >= self.cfg.priority_min_served {
+        } else if received >= settled_served && received >= self.cfg.priority_min_served {
             Class::Priority
         } else if debt <= allowance as i64 {
             Class::Standard

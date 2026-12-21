@@ -11,6 +11,7 @@ blake3.workspace = true
 bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
+rand_core.workspace = true
 ed25519-dalek.workspace = true
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde.workspace = true
@@ -25,5 +26,6 @@ ws-store.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+ws-provider.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

@@ -49,6 +49,38 @@ pub fn fragments_for(me: &NodeId, chunk: &ObjectId, params: Params, nodes: &[Can
     (0..params.n).filter(|i| holders_of_fragment(chunk, *i, nodes, r).contains(me)).collect()
 }
 
+/// Assigns every fragment of a chunk to `r` distinct nodes, never giving one
+/// node more than `max_per_node` distinct fragments (use `k - 1` so no
+/// single peer can reconstruct a chunk by itself). Deterministic: every node
+/// computes the same assignment from the same candidate set. If the cap
+/// cannot be honoured (too few candidates) it is relaxed rather than leaving
+/// fragments unplaced.
+pub fn assign_fragments(chunk: &ObjectId, params: Params, nodes: &[Candidate], r: usize, max_per_node: usize) -> Vec<Vec<NodeId>> {
+    let r = r.max(1).min(nodes.len().max(1));
+    let mut cap = max_per_node.max(1);
+    while nodes.len() * cap < params.n as usize * r {
+        cap += 1; // relax: availability beats the soft anti-reconstruction rule
+    }
+    let mut load: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(params.n as usize);
+    for i in 0..params.n {
+        let mut ranked: Vec<(f64, NodeId)> = nodes.iter().map(|c| (score(chunk, i as u32, c), c.id)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut chosen = Vec::with_capacity(r);
+        for (_, id) in ranked {
+            if load.get(&id).copied().unwrap_or(0) < cap {
+                *load.entry(id).or_default() += 1;
+                chosen.push(id);
+                if chosen.len() == r {
+                    break;
+                }
+            }
+        }
+        out.push(chosen);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +149,34 @@ mod tests {
             }
         }
         assert!(moved > 0 && moved < total / 5);
+    }
+
+    #[test]
+    fn capped_assignment_never_lets_one_node_reconstruct() {
+        let c = cands(8, |_| 1.0);
+        let params = Params::new(4, 8).unwrap();
+        for seed in 0..50u32 {
+            let chunk = ObjectId::of(&seed.to_le_bytes());
+            let a = assign_fragments(&chunk, params, &c, 1, 3);
+            assert_eq!(a.len(), 8);
+            let mut load: std::collections::HashMap<NodeId, usize> = Default::default();
+            for holders in &a {
+                assert_eq!(holders.len(), 1);
+                *load.entry(holders[0]).or_default() += 1;
+            }
+            assert!(load.values().all(|l| *l <= 3), "{load:?}");
+            assert_eq!(a, assign_fragments(&chunk, params, &c, 1, 3), "must be deterministic");
+        }
+        // replicas land on distinct nodes
+        let a = assign_fragments(&ObjectId::of(b"r"), params, &c, 3, 6);
+        for holders in &a {
+            let u: std::collections::HashSet<_> = holders.iter().collect();
+            assert_eq!(u.len(), 3);
+        }
+        // too few nodes: the cap relaxes instead of dropping fragments
+        let few = cands(2, |_| 1.0);
+        let a = assign_fragments(&ObjectId::of(b"f"), params, &few, 1, 3);
+        assert!(a.iter().all(|h| h.len() == 1));
     }
 
     #[test]

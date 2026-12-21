@@ -190,7 +190,7 @@ impl ProviderStore {
 // ───────────────────────────── the DHT ─────────────────────────────
 
 pub struct Dht {
-    local: Contact,
+    local: Mutex<Contact>,
     table: Mutex<RoutingTable>,
     store: Mutex<ProviderStore>,
 }
@@ -204,7 +204,17 @@ pub struct LookupOptions {
 
 impl Dht {
     pub fn new(local: Contact) -> Self {
-        Dht { local, table: Mutex::new(RoutingTable::new(local.id)), store: Mutex::new(ProviderStore::default()) }
+        Dht { local: Mutex::new(local), table: Mutex::new(RoutingTable::new(local.id)), store: Mutex::new(ProviderStore::default()) }
+    }
+
+    fn local(&self) -> Contact {
+        *self.local.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Records the address the node actually bound to (known only after the
+    /// socket is open); provider records we publish about ourselves use it.
+    pub fn set_local_addr(&self, addr: std::net::SocketAddr) {
+        self.local.lock().unwrap_or_else(|p| p.into_inner()).addr = addr;
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, RoutingTable> {
@@ -215,7 +225,7 @@ impl Dht {
     }
 
     pub fn observe(&self, c: Contact) {
-        if c.id != self.local.id {
+        if c.id != self.local().id {
             self.table().observe(c);
         }
     }
@@ -270,7 +280,7 @@ impl Dht {
     /// Joins the network through `seeds`.
     pub async fn bootstrap(&self, node: &Node, seeds: &[Contact]) -> usize {
         for s in seeds {
-            if s.id != self.local.id {
+            if s.id != self.local().id {
                 match node.request(s, &Request::Ping { nonce: 0 }).await {
                     Ok(_) => self.observe(*s),
                     Err(e) => tracing::debug!(seed = %s.id, error = %e, "seed unreachable"),
@@ -278,7 +288,7 @@ impl Dht {
             }
         }
         // Looking up our own id fills the buckets nearest to us.
-        self.lookup_nodes(node, self.local.id.0, &LookupOptions { paths: 1 }).await;
+        self.lookup_nodes(node, self.local().id.0, &LookupOptions { paths: 1 }).await;
         self.routing_len()
     }
 
@@ -298,6 +308,9 @@ impl Dht {
 
     /// Announces that this node serves `key` to the nodes closest to it.
     pub async fn announce(&self, node: &Node, key: &ObjectId, kind: ProviderKind, ttl_secs: u32) -> usize {
+        // We serve this key ourselves, so our own store answers for it too.
+        let me = self.local();
+        self.store().add(*key, ProviderRecord { node: me.id, addr: me.addr, kind: kind.clone(), expires_unix: now_unix() + ttl_secs.min(MAX_TTL_SECS) as u64 });
         let closest = self.lookup_nodes(node, *key.as_bytes(), &LookupOptions { paths: 1 }).await;
         let mut ok = 0;
         let mut tasks = FuturesUnordered::new();
@@ -347,7 +360,7 @@ impl Dht {
                 let mut claimed = claimed.lock().unwrap_or_else(|p| p.into_inner());
                 let picked: Vec<Contact> = shortlist
                     .values()
-                    .filter(|(c, queried)| !queried && !failed.contains(&c.id) && !claimed.contains(&c.id) && c.id != self.local.id)
+                    .filter(|(c, queried)| !queried && !failed.contains(&c.id) && !claimed.contains(&c.id) && c.id != self.local().id)
                     .take(ALPHA)
                     .map(|(c, _)| *c)
                     .collect();
@@ -385,7 +398,7 @@ impl Dht {
                 self.observe(c);
                 records.extend(found);
                 for n in list {
-                    if n.id != self.local.id {
+                    if n.id != self.local().id {
                         shortlist.entry(n.id.distance(&target)).or_insert((n, false));
                     }
                 }

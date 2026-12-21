@@ -1742,6 +1742,7 @@ dependencies = [
  "futures",
  "hex",
  "postcard",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "tempfile",
@@ -1751,6 +1752,7 @@ dependencies = [
  "ws-core",
  "ws-erasure",
  "ws-net",
+ "ws-provider",
  "ws-store",
 ]
 

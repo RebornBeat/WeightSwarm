@@ -1,0 +1,357 @@
+//! The `Swarm` facade: one running node with its stores, DHT, service,
+//! ledger and sources.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::stream::StreamExt;
+use tokio::task::JoinHandle;
+use ws_core::signing::Envelope;
+use ws_core::{Error, Manifest, ObjectId, Result};
+use ws_erasure::{Fragment, Params};
+use ws_net::dht::{Dht, LookupOptions, now_unix, reannounce_interval};
+use ws_net::{Contact, Identity, Node, NodeConfig, ProviderKind, Request, Response};
+use ws_store::{ObjectSource, ObjectStore};
+
+use crate::fragstore::FragmentStore;
+use crate::lan::{Lan, LanConfig};
+use crate::ledger::{Ledger, LedgerConfig, Shaper};
+use crate::placement::assign_fragments;
+use crate::plan::{CommitmentBook, SignedPlan, TrustPolicy, build_plan};
+use crate::service::{PlanStore, Service, ServiceConfig};
+use crate::source::{FetchConfig, SwarmSource};
+use crate::trust::Credential;
+
+pub struct SwarmConfig {
+    pub listen: SocketAddr,
+    pub home: PathBuf,
+    pub trust: TrustPolicy,
+    pub ledger: LedgerConfig,
+    pub upload_bps: u64,
+    pub limited_bps: u64,
+    /// Fraction of upload bandwidth left while a local inference session runs.
+    pub inference_fraction: f64,
+    pub fetch: FetchConfig,
+    pub service: ServiceConfig,
+    pub provider_ttl: u32,
+    pub lan: Option<LanConfig>,
+    pub credential: Option<Credential>,
+    pub node: NodeConfig,
+}
+
+impl SwarmConfig {
+    pub fn new(home: PathBuf, trust: TrustPolicy) -> Self {
+        SwarmConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            home,
+            trust,
+            ledger: LedgerConfig::default(),
+            upload_bps: u64::MAX / 4,
+            limited_bps: 2 << 20,
+            inference_fraction: 0.25,
+            fetch: FetchConfig::default(),
+            service: ServiceConfig::default(),
+            provider_ttl: 3600,
+            lan: None,
+            credential: None,
+            node: NodeConfig::default(),
+        }
+    }
+}
+
+pub struct Swarm {
+    pub node: Arc<Node>,
+    pub dht: Arc<Dht>,
+    pub service: Arc<Service>,
+    pub store: ObjectStore,
+    pub frags: FragmentStore,
+    pub commitments: Arc<CommitmentBook>,
+    pub ledger: Arc<Ledger>,
+    pub shaper: Arc<Shaper>,
+    pub lan: Option<Arc<Lan>>,
+    fetch_cfg: FetchConfig,
+    credential: Option<Credential>,
+    provider_ttl: u32,
+}
+
+impl Swarm {
+    pub async fn start(identity: Identity, mut cfg: SwarmConfig) -> Result<Arc<Swarm>> {
+        let store = ObjectStore::open(&cfg.home)?;
+        let frags = FragmentStore::open(&cfg.home)?;
+        let plans = PlanStore::open(&cfg.home)?;
+        let commitments = Arc::new(CommitmentBook::new());
+        for p in plans.load_all()? {
+            if let Err(e) = commitments.add(&p, &cfg.trust) {
+                tracing::warn!(error = %e, "ignoring stored plan that no longer satisfies the trust policy");
+            }
+        }
+        let ledger = Arc::new(Ledger::open(cfg.ledger.clone(), cfg.home.join("ledger.json"))?);
+        let shaper = Arc::new(Shaper::new(cfg.upload_bps, cfg.limited_bps, cfg.inference_fraction));
+        let local = ws_store::local_sources(&store)?;
+        cfg.node.listen = cfg.listen;
+        let dht = Arc::new(Dht::new(Contact { id: identity.id, addr: cfg.listen }));
+        let mut service = Service::new(dht.clone(), store.clone(), local, frags.clone(), plans, commitments.clone(), cfg.trust.clone(), ledger.clone(), shaper.clone(), cfg.service);
+        service.provider_ttl = cfg.provider_ttl;
+        let service = Arc::new(service);
+        let node = Node::start(identity.clone(), cfg.node, service.clone()).await.map_err(|e| Error::Store(e.to_string()))?;
+        service.attach(&node);
+        dht.set_local_addr(node.local_addr());
+        let lan = match cfg.lan {
+            Some(l) => Some(Arc::new(Lan::start(identity, node.local_addr().port(), l).await?)),
+            None => None,
+        };
+        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl }))
+    }
+
+    pub fn contact(&self) -> Contact {
+        self.node.contact()
+    }
+
+    /// Joins the network and presents our credential to the seeds.
+    pub async fn join(&self, seeds: &[Contact]) -> usize {
+        let n = self.dht.bootstrap(&self.node, seeds).await;
+        if let Some(c) = &self.credential {
+            for s in seeds {
+                let _ = self.node.request(s, &Request::Present { credential: c.to_bytes() }).await;
+            }
+        }
+        n
+    }
+
+    /// The fetch sources this swarm offers a provider: LAN first, then WAN.
+    pub fn sources(&self) -> Vec<Arc<dyn ObjectSource>> {
+        let mut v: Vec<Arc<dyn ObjectSource>> = Vec::new();
+        if let Some(lan) = &self.lan {
+            v.push(Arc::new(SwarmSource::lan(self.node.clone(), lan.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone())));
+        }
+        v.push(Arc::new(SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone())));
+        v
+    }
+
+    /// Local sources plus swarm sources, for a provider that reads through
+    /// everything.
+    pub fn all_sources(&self) -> Result<Vec<Arc<dyn ObjectSource>>> {
+        let mut v = ws_store::local_sources(&self.store)?;
+        v.extend(self.sources());
+        Ok(v)
+    }
+
+    // ───────────────────────────── announcing ─────────────────────────────
+
+    pub async fn announce(&self, keys: &[ObjectId], kind: ProviderKind) -> usize {
+        let ttl = self.provider_ttl;
+        futures::stream::iter(keys.iter().copied())
+            .map(|k| {
+                let kind = kind.clone();
+                async move { self.dht.announce(&self.node, &k, kind, ttl).await.min(1) }
+            })
+            .buffer_unordered(16)
+            .fold(0, |a, b| async move { a + b })
+            .await
+    }
+
+    /// Announces a stored manifest and every chunk of it we can serve.
+    pub async fn announce_model(&self, root: &ObjectId) -> Result<usize> {
+        let env = self.store.load_envelope(root)?;
+        let sources = ws_store::local_sources(&self.store)?;
+        let held: Vec<ObjectId> = env.manifest.unique_chunk_ids().into_iter().filter(|id| sources.iter().any(|s| s.contains(id))).collect();
+        let mut n = self.announce(&[*root], ProviderKind::Whole).await;
+        n += self.announce(&held, ProviderKind::Whole).await;
+        Ok(n)
+    }
+
+    /// Announces everything we hold: manifests, whole chunks, fragments.
+    pub async fn announce_all(&self) -> Result<usize> {
+        let mut n = 0;
+        for (root, _) in self.store.list_manifests()? {
+            n += self.announce_model(&root).await?;
+        }
+        for chunk in self.frags.chunks()? {
+            let idx = self.frags.indexes(&chunk)?;
+            if !idx.is_empty() {
+                n += self.announce(&[chunk], ProviderKind::Fragments(idx)).await;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Re-announces holdings before their records lapse, persists the
+    /// ledger and drops expired provider records.
+    pub fn start_maintenance(self: &Arc<Self>) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let every = reannounce_interval(this.provider_ttl);
+            loop {
+                tokio::time::sleep(every).await;
+                let _ = this.announce_all().await;
+                this.dht.purge_expired();
+                let _ = this.ledger.flush();
+            }
+        })
+    }
+
+    // ─────────────────────────── pulling documents ───────────────────────────
+
+    /// Fetches a manifest by root id from the swarm, verifying that it
+    /// hashes to `root` (and, when `signers` is given, that enough trusted
+    /// keys signed it), then stores it.
+    pub async fn pull_manifest(&self, root: &ObjectId, signers: Option<(&[ws_core::PublicKey], usize)>) -> Result<Envelope> {
+        if let Ok(env) = self.store.load_envelope(root) {
+            return Ok(env);
+        }
+        let recs = self.dht.find_providers(&self.node, root, &LookupOptions { paths: 2 }).await;
+        for r in recs.into_iter().filter(|r| r.node != self.node.id()) {
+            let c = Contact { id: r.node, addr: r.addr };
+            let Ok(Response::Manifest(bytes)) = self.node.request(&c, &Request::GetManifest { root: *root }).await else { continue };
+            let Ok(env) = Envelope::from_json(&bytes) else { continue };
+            if env.root_id().ok().as_ref() != Some(root) {
+                self.ledger.record_corrupt(c.id, now_unix());
+                continue;
+            }
+            if let Some((keys, threshold)) = signers
+                && env.verify_trusted(keys, threshold).is_err()
+            {
+                continue;
+            }
+            self.store.save_envelope(&env)?;
+            return Ok(env);
+        }
+        Err(Error::Unavailable(*root))
+    }
+
+    /// Fetches the signed erasure plan for `manifest` and accepts it if it
+    /// satisfies this node's trust policy.
+    pub async fn pull_plan(&self, manifest: &ObjectId) -> Result<usize> {
+        let recs = self.dht.find_providers(&self.node, manifest, &LookupOptions { paths: 2 }).await;
+        for r in recs.into_iter().filter(|r| r.node != self.node.id()) {
+            let c = Contact { id: r.node, addr: r.addr };
+            let Ok(Response::Plan(bytes)) = self.node.request(&c, &Request::GetPlan { manifest: *manifest }).await else { continue };
+            let Ok(plan) = serde_json::from_slice::<SignedPlan>(&bytes) else { continue };
+            if plan.plan.manifest != *manifest {
+                continue;
+            }
+            if let Ok(n) = self.service.accept_plan(&plan) {
+                return Ok(n);
+            }
+        }
+        Err(Error::Unavailable(*manifest))
+    }
+
+    // ───────────────────────── fragments: diffusion ─────────────────────────
+
+    /// A dialable contact for `id`: a live connection's address, else the
+    /// DHT routing view.
+    pub(crate) fn contact_of(&self, id: &ws_net::NodeId) -> Option<Contact> {
+        self.node.known_contact(id).or_else(|| self.dht.closest_known(&id.0, 64).into_iter().find(|c| c.id == *id))
+    }
+
+    pub(crate) async fn place_fragment(&self, holder: &ws_net::NodeId, frag: &Fragment) -> bool {
+        if *holder == self.node.id() {
+            let c = self.commitments.get(&frag.chunk);
+            let frags = self.frags.clone();
+            let f = frag.clone();
+            let ok = tokio::task::spawn_blocking(move || frags.put(&f, c.as_ref())).await.is_ok_and(|r| r.is_ok());
+            return ok;
+        }
+        let Some(contact) = self.contact_of(holder) else { return false };
+        matches!(self.node.request(&contact, &Request::PutFragment { fragment: Box::new(frag.clone()) }).await, Ok(Response::Ok))
+    }
+
+    /// Erasure-codes every chunk of `manifest` (read from local sources),
+    /// builds and signs the plan, and distributes fragments to the DHT
+    /// neighbourhood of each chunk by rendezvous placement.
+    pub async fn diffuse(&self, manifest: &Manifest, params: Params, replication: usize, signer: Option<&ws_core::Keypair>) -> Result<SignedPlan> {
+        let handle = tokio::runtime::Handle::current();
+        let sources = ws_store::local_sources(&self.store)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(ObjectId, Vec<Fragment>)>(8);
+        let m = manifest.clone();
+        let created = now_unix();
+        let builder = tokio::task::spawn_blocking(move || {
+            let read = |id: &ObjectId| -> Result<Vec<u8>> {
+                handle.block_on(async {
+                    for s in &sources {
+                        if s.contains(id)
+                            && let Ok(Some(b)) = s.fetch(id, 0).await
+                            && ObjectId::of(&b) == *id
+                        {
+                            return Ok(b.to_vec());
+                        }
+                    }
+                    Err(Error::Unavailable(*id))
+                })
+            };
+            build_plan(&m, params, created, &read, |id, frags| tx.blocking_send((*id, frags)).map_err(|_| Error::Cancelled))
+        });
+        // Trust must cover the plan before holders will accept fragments, but
+        // the plan is only complete after every chunk is encoded. Holders
+        // therefore receive the plan first (below) via `accept_plan` once it
+        // is built; fragments wait in this queue until then.
+        let mut queued: Vec<(ObjectId, Vec<Fragment>)> = Vec::new();
+        while let Some(item) = rx.recv().await {
+            queued.push(item);
+        }
+        let plan = builder.await.map_err(|e| Error::Store(e.to_string()))??;
+        let mut signed = SignedPlan::unsigned(plan);
+        if let Some(k) = signer {
+            signed.sign(k)?;
+        }
+        self.service.accept_plan(&signed)?;
+        self.announce(&[signed.plan.manifest], ProviderKind::Whole).await;
+
+        // Holders only accept fragments covered by a plan they trust, so
+        // each one receives the signed plan before its first fragment.
+        let plan_bytes = serde_json::to_vec(&signed)?;
+        let informed: std::sync::Mutex<std::collections::HashSet<ws_net::NodeId>> = Default::default();
+        let results: Vec<usize> = futures::stream::iter(queued)
+            .map(|(chunk, frags)| {
+                let (plan_bytes, informed) = (&plan_bytes, &informed);
+                async move {
+                    let candidates = self.neighbourhood(&chunk).await;
+                    for cand in &candidates {
+                        let fresh = cand.id != self.node.id() && informed.lock().unwrap_or_else(|p| p.into_inner()).insert(cand.id);
+                        if fresh && let Some(c) = self.contact_of(&cand.id) {
+                            let _ = self.node.request(&c, &Request::PutPlan { plan: plan_bytes.clone() }).await;
+                        }
+                    }
+                    let assignment = assign_fragments(&chunk, params, &candidates, replication, (params.k as usize).saturating_sub(1));
+                    let mut placed = 0;
+                    for f in &frags {
+                        for h in &assignment[f.index as usize] {
+                            if self.place_fragment(h, f).await {
+                                placed += 1;
+                            }
+                        }
+                    }
+                    placed
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        tracing::info!(fragments = results.iter().sum::<usize>(), "diffusion complete");
+        Ok(signed)
+    }
+
+    /// Reconstructs a chunk from whatever is reachable: local sources, then
+    /// swarm sources.
+    pub async fn fetch_chunk_bytes(&self, chunk: &ObjectId) -> Result<Option<Vec<u8>>> {
+        for s in self.all_sources()? {
+            if let Ok(Some(b)) = s.fetch(chunk, 0).await
+                && ObjectId::of(&b) == *chunk
+            {
+                return Ok(Some(b.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn set_inference_active(&self, active: bool) {
+        self.shaper.set_inference_active(active);
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.ledger.flush();
+        self.node.shutdown().await;
+    }
+}

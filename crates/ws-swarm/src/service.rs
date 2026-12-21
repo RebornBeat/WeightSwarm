@@ -1,0 +1,300 @@
+//! The serving side of a node: answers peers' requests, gated by
+//! reciprocity and shaped by the upload budget.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
+
+use async_trait::async_trait;
+use ws_core::{Error, ObjectId, Result};
+use ws_net::dht::{Dht, now_unix};
+use ws_net::{Handler, Node, Peer, Request, Response};
+use ws_store::{ObjectSource, ObjectStore};
+
+use crate::fragstore::FragmentStore;
+use crate::ledger::{Class, Ledger, Shaper};
+use crate::plan::{CommitmentBook, SignedPlan, TrustPolicy};
+use crate::trust::Credential;
+
+/// Signed erasure plans on disk: `plans/<manifest>.json`.
+pub struct PlanStore {
+    dir: PathBuf,
+}
+
+impl PlanStore {
+    pub fn open(home: &Path) -> Result<Self> {
+        let dir = home.join("plans");
+        std::fs::create_dir_all(&dir)?;
+        Ok(PlanStore { dir })
+    }
+
+    pub fn save(&self, plan: &SignedPlan) -> Result<()> {
+        let path = self.dir.join(format!("{}.json", plan.plan.manifest));
+        let tmp = self.dir.join(format!(".{}.tmp", plan.plan.manifest));
+        std::fs::write(&tmp, serde_json::to_vec(plan)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load(&self, manifest: &ObjectId) -> Result<Option<SignedPlan>> {
+        match std::fs::read(self.dir.join(format!("{manifest}.json"))) {
+            Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn load_all(&self) -> Result<Vec<SignedPlan>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.dir)?.flatten() {
+            if e.path().extension().and_then(|x| x.to_str()) == Some("json")
+                && let Ok(b) = std::fs::read(e.path())
+                && let Ok(p) = serde_json::from_slice::<SignedPlan>(&b)
+            {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub struct ServiceConfig {
+    /// Total bytes of fragments this node agrees to store for others.
+    pub fragment_budget: u64,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        ServiceConfig { fragment_budget: 50 << 30 }
+    }
+}
+
+pub struct Service {
+    pub dht: Arc<Dht>,
+    pub store: ObjectStore,
+    pub local: Vec<Arc<dyn ObjectSource>>,
+    pub frags: FragmentStore,
+    pub plans: PlanStore,
+    pub commitments: Arc<CommitmentBook>,
+    pub trust: TrustPolicy,
+    pub ledger: Arc<Ledger>,
+    pub shaper: Arc<Shaper>,
+    pub cfg: ServiceConfig,
+    node: OnceLock<Weak<Node>>,
+    announce_pending: Arc<std::sync::Mutex<std::collections::HashSet<ObjectId>>>,
+    pub provider_ttl: u32,
+}
+
+impl Service {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dht: Arc<Dht>,
+        store: ObjectStore,
+        local: Vec<Arc<dyn ObjectSource>>,
+        frags: FragmentStore,
+        plans: PlanStore,
+        commitments: Arc<CommitmentBook>,
+        trust: TrustPolicy,
+        ledger: Arc<Ledger>,
+        shaper: Arc<Shaper>,
+        cfg: ServiceConfig,
+    ) -> Self {
+        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600 }
+    }
+
+    pub fn attach(&self, node: &Arc<Node>) {
+        let _ = self.node.set(Arc::downgrade(node));
+    }
+
+    /// Adds a verified plan to the commitment book and persists it.
+    pub fn accept_plan(&self, plan: &SignedPlan) -> Result<usize> {
+        let n = self.commitments.add(plan, &self.trust)?;
+        self.plans.save(plan)?;
+        Ok(n)
+    }
+
+    /// Reads a whole verified chunk from the local sources.
+    pub async fn read_local_chunk(&self, id: &ObjectId, len_hint: u32) -> Option<bytes::Bytes> {
+        for s in &self.local {
+            if !s.contains(id) {
+                continue;
+            }
+            if let Ok(Some(b)) = s.fetch(id, len_hint).await {
+                if ObjectId::of(&b) == *id {
+                    return Some(b);
+                }
+                s.report_corrupt(id).await;
+            }
+        }
+        None
+    }
+
+    /// Advertises this node as a source of the signed plan for `manifest`,
+    /// so the plan survives the publisher going offline.
+    fn announce_plan_holder(&self, manifest: ObjectId) {
+        let Some(node) = self.node.get().and_then(Weak::upgrade) else { return };
+        let (dht, ttl) = (self.dht.clone(), self.provider_ttl);
+        tokio::spawn(async move {
+            dht.announce(&node, &manifest, ws_net::ProviderKind::Whole, ttl).await;
+        });
+    }
+
+    /// Announces the fragments we hold for `chunk`, coalescing bursts of
+    /// puts into one announcement.
+    fn schedule_fragment_announce(&self, chunk: ObjectId) {
+        if !self.announce_pending.lock().unwrap_or_else(|p| p.into_inner()).insert(chunk) {
+            return;
+        }
+        let Some(node) = self.node.get().and_then(Weak::upgrade) else { return };
+        let (dht, frags, ttl) = (self.dht.clone(), self.frags.clone(), self.provider_ttl);
+        let pending = self.announce_pending.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&chunk);
+            let idx = tokio::task::spawn_blocking(move || frags.indexes(&chunk)).await;
+            if let Ok(Ok(idx)) = idx
+                && !idx.is_empty()
+            {
+                dht.announce(&node, &chunk, ws_net::ProviderKind::Fragments(idx), ttl).await;
+            }
+        });
+    }
+
+    /// Admission for a transfer of about `estimate` bytes. The hold keeps
+    /// concurrent requests from jointly overdrawing the peer's allowance.
+    fn admit(&self, peer: &Peer, estimate: u64) -> std::result::Result<(Class, crate::ledger::Reservation<'_>), Response> {
+        let hold = self.ledger.reserve(peer.id, estimate);
+        match self.ledger.class_of(&peer.id, now_unix()) {
+            Class::Denied => Err(Response::Denied("share ratio exhausted; contribute storage/bandwidth to continue".into())),
+            c => Ok((c, hold)),
+        }
+    }
+
+    async fn serve_chunk(&self, peer: Peer, id: ObjectId) -> Response {
+        let (class, _hold) = match self.admit(&peer, ws_core::chunker::AVG_CHUNK as u64) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let Some(data) = self.read_local_chunk(&id, 0).await else { return Response::NotFound };
+        self.shaper.wait(class, data.len() as u64).await;
+        self.ledger.record_served(peer.id, data.len() as u64, now_unix());
+        Response::Chunk(data.to_vec())
+    }
+
+    async fn serve_fragment(&self, peer: Peer, chunk: ObjectId, index: u16) -> Response {
+        let (class, _hold) = match self.admit(&peer, 16 * 1024) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let frags = self.frags.clone();
+        let got = tokio::task::spawn_blocking(move || frags.get(&chunk, index)).await;
+        let Ok(Ok(Some(f))) = got else { return Response::NotFound };
+        self.shaper.wait(class, f.data.len() as u64).await;
+        self.ledger.record_served(peer.id, f.data.len() as u64, now_unix());
+        Response::Fragment(Box::new(f))
+    }
+
+    async fn put_fragment(&self, peer: Peer, f: ws_erasure::Fragment) -> Response {
+        // Only fragments covered by a trusted plan are stored: the plan is
+        // the commitment that makes junk detectable.
+        let chunk_of = f.chunk;
+        let Some(c) = self.commitments.get(&f.chunk) else { return Response::Denied("no trusted plan covers this chunk".into()) };
+        if !f.verify(&c) {
+            self.ledger.record_corrupt(peer.id, now_unix());
+            return Response::Denied("fragment fails its commitment".into());
+        }
+        let frags = self.frags.clone();
+        let budget = self.cfg.fragment_budget;
+        let res = tokio::task::spawn_blocking(move || {
+            if frags.bytes().unwrap_or(0) + f.data.len() as u64 > budget {
+                return Err(Error::Store("fragment budget exhausted".into()));
+            }
+            frags.put(&f, Some(&c))
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {
+                self.schedule_fragment_announce(chunk_of);
+                Response::Ok
+            }
+            Ok(Err(Error::Store(_))) => Response::Busy { retry_ms: 60_000 },
+            Ok(Err(e)) => Response::Error(e.to_string()),
+            Err(e) => Response::Error(e.to_string()),
+        }
+    }
+}
+
+#[async_trait]
+impl Handler for Service {
+    async fn handle(&self, peer: Peer, req: Request) -> Response {
+        if let Some(r) = self.dht.handle(peer, &req) {
+            return r;
+        }
+        match req {
+            Request::Ping { nonce } => Response::Pong { nonce },
+            Request::WhoAmI => Response::YouAre { addr: peer.addr },
+            Request::GetChunk { id } => self.serve_chunk(peer, id).await,
+            Request::GetFragment { chunk, index } => self.serve_fragment(peer, chunk, index).await,
+            Request::Have { ids } => {
+                if ids.len() > 4096 {
+                    return Response::Error("too many ids".into());
+                }
+                Response::Have(ids.iter().map(|id| self.local.iter().any(|s| s.contains(id))).collect())
+            }
+            Request::GetManifest { root } => match self.store.load_envelope(&root).and_then(|e| e.to_json()) {
+                Ok(b) => Response::Manifest(b),
+                Err(_) => Response::NotFound,
+            },
+            Request::GetPlan { manifest } => match self.plans.load(&manifest) {
+                Ok(Some(p)) => serde_json::to_vec(&p).map_or_else(|e| Response::Error(e.to_string()), Response::Plan),
+                _ => Response::NotFound,
+            },
+            Request::PutPlan { plan } => match serde_json::from_slice::<SignedPlan>(&plan) {
+                Ok(p) => match self.accept_plan(&p) {
+                    Ok(_) => {
+                        // we can now serve this plan to others: say so
+                        self.announce_plan_holder(p.plan.manifest);
+                        Response::Ok
+                    }
+                    Err(e) => Response::Denied(e.to_string()),
+                },
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Request::PutFragment { fragment } => self.put_fragment(peer, *fragment).await,
+            Request::Present { credential } => match Credential::from_bytes(&credential) {
+                Ok(c) => match self.ledger.present(peer.id, &c, now_unix()) {
+                    Ok(_) => Response::Ok,
+                    Err(e) => Response::Denied(e.to_string()),
+                },
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Request::Challenge { chunk, index, nonce } => {
+                let frags = self.frags.clone();
+                match tokio::task::spawn_blocking(move || frags.get(&chunk, index)).await {
+                    Ok(Ok(Some(f))) => Response::Proof { fragment: Box::new(f), nonce },
+                    _ => Response::NotFound,
+                }
+            }
+            Request::Punch { target, requester } => {
+                let Some(node) = self.node.get().and_then(Weak::upgrade) else { return Response::Error("not ready".into()) };
+                // Only forward to nodes we hold a live connection to.
+                match node.known_contact(&target) {
+                    Some(t) => match node.request(&t, &Request::PunchNotify { requester }).await {
+                        Ok(_) => Response::Ok,
+                        Err(_) => Response::NotFound,
+                    },
+                    None => Response::NotFound,
+                }
+            }
+            Request::PunchNotify { requester } => {
+                let Some(node) = self.node.get().and_then(Weak::upgrade) else { return Response::Error("not ready".into()) };
+                // Dial the requester immediately: simultaneous outbound
+                // packets open the NAT pinhole in both directions.
+                tokio::spawn(async move {
+                    let _ = node.request(&requester, &Request::Ping { nonce: 0 }).await;
+                });
+                Response::Ok
+            }
+            _ => Response::Error("unsupported request".into()),
+        }
+    }
+}

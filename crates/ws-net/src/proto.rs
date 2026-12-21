@@ -56,6 +56,8 @@ pub enum Request {
     PutFragment { fragment: Box<Fragment> },
     /// Fetch the signed erasure plan (JSON) for a manifest.
     GetPlan { manifest: ObjectId },
+    /// Push a signed erasure plan (JSON) so the receiver can verify fragments.
+    PutPlan { plan: Vec<u8> },
     /// Present an invite-tree credential (postcard bytes).
     Present { credential: Vec<u8> },
     /// Ask a relay to tell `target` to dial `requester` (hole punching).

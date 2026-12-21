@@ -151,6 +151,11 @@ impl Node {
         self.conns.lock().unwrap_or_else(|p| p.into_inner()).insert(id, conn);
     }
 
+    /// A contact for a peer we currently hold a live connection to.
+    pub fn known_contact(&self, id: &NodeId) -> Option<Contact> {
+        self.cached(id).map(|c| Contact { id: *id, addr: c.remote_address() })
+    }
+
     fn forget(&self, id: &NodeId) {
         self.conns.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }

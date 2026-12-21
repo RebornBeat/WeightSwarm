@@ -169,7 +169,7 @@ pub fn build_plan(
         }
     });
     result?;
-    entries.sort_by(|a, b| a.chunk.cmp(&b.chunk));
+    entries.sort_by_key(|e| e.chunk);
     Ok(ErasurePlan { manifest: manifest.root_id()?, params, entries, created_unix })
 }
 
