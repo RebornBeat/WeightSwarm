@@ -231,7 +231,7 @@ mod tests {
                 .map(|i| {
                     let gb = 1 + rng() % 8;
                     let v = 1.0 + (rng() % 40) as f64;
-                    let dep = if i > 1 && rng() % 3 == 0 { vec![format!("a{}", rng() % i)] } else { vec![] };
+                    let dep = if i > 1 && rng().is_multiple_of(3) { vec![format!("a{}", rng() % i)] } else { vec![] };
                     Asset { id: format!("a{i}"), vram_bytes: gb << 30, ram_bytes: gb << 30, value_vram: v, value_ram: v * 0.4, requires: dep }
                 })
                 .collect();

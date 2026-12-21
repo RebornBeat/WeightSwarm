@@ -1,0 +1,14 @@
+[package]
+name = "ws-infer"
+description = "The WeightSwarm Execution Planner: hardware probing, performance model, objective profiles, explainable plans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ws-quant.workspace = true
+ws-spec.workspace = true
+ws-telemetry.workspace = true

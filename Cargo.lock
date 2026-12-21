@@ -1711,6 +1711,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-infer"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ws-quant",
+ "ws-spec",
+ "ws-telemetry",
+]
+
+[[package]]
 name = "ws-kv"
 version = "0.1.0"
 dependencies = [
