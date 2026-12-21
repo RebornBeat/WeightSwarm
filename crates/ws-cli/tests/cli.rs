@@ -514,3 +514,132 @@ fn probe_describes_this_machine() {
     e.ok(&["import", dir.to_str().unwrap(), "--name", "tiny", "--revision", "f16"]);
     assert!(e.ok(&["plan", "tiny", "--hardware", p.to_str().unwrap()]).contains("→"));
 }
+
+// ───────────────────────────── foundry & capsules ─────────────────────────────
+
+#[test]
+fn the_lever_registry_reports_honest_coverage() {
+    let e = env();
+    let all = e.ok(&["levers"]);
+    assert!(all.contains("of 120)"), "{}", all.lines().next().unwrap());
+    let implemented = e.ok(&["levers", "--filter", "implemented"]);
+    assert!(implemented.contains("ws-moe::pack") && implemented.contains("ws-quant::alloc"));
+    assert!(!implemented.contains("○"), "no planned lever may appear under 'implemented'");
+    let planned = e.ok(&["levers", "--filter", "planned"]);
+    assert!(planned.contains("○") && !planned.contains("●"));
+    let v: serde_json::Value = serde_json::from_str(&e.ok(&["levers", "--json"])).unwrap();
+    let c = &v["coverage"];
+    let total: u64 = ["implemented", "partial", "planned", "out_of_scope"].iter().map(|k| c[k].as_u64().unwrap()).sum();
+    assert_eq!(total, 120);
+    assert_eq!(v["levers"].as_array().unwrap().len(), 120);
+    assert!(e.fail(&["levers", "--filter", "nonsense"]).contains("unknown filter"));
+}
+
+fn moe_model(e: &Env) -> PathBuf {
+    let dir = e.work.path().join("moe-foundry");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tensors = Vec::new();
+    for x in 0..4 {
+        for role in ["gate_proj", "up_proj", "down_proj"] {
+            let name: &'static str = Box::leak(format!("model.layers.0.mlp.experts.{x}.{role}.weight").into_boxed_str());
+            tensors.push(StTensor { name, dtype: "F16", shape: vec![32, 32], data: random_bytes(32 * 32 * 2, x as u64) });
+        }
+    }
+    for p in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+        let name: &'static str = Box::leak(format!("model.layers.0.self_attn.{p}.weight").into_boxed_str());
+        tensors.push(StTensor { name, dtype: "F16", shape: vec![32, 32], data: random_bytes(32 * 32 * 2, 9) });
+    }
+    std::fs::write(dir.join("model.safetensors"), safetensors(&tensors, &[])).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"mixtral","num_hidden_layers":1,"num_attention_heads":8,"num_key_value_heads":2,"num_local_experts":4,"num_experts_per_tok":2}"#).unwrap();
+    dir
+}
+
+#[test]
+fn foundry_analyze_and_per_model_lever_applicability() {
+    let e = env();
+    let moe = moe_model(&e);
+    e.ok(&["import", moe.to_str().unwrap(), "--name", "moe", "--revision", "1"]);
+    let dense = e.work.path().join("dense-foundry");
+    std::fs::create_dir_all(&dense).unwrap();
+    let mut dt = Vec::new();
+    for p in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+        let name: &'static str = Box::leak(format!("model.layers.0.{p}.weight").into_boxed_str());
+        dt.push(StTensor { name, dtype: "F16", shape: vec![32, 32], data: random_bytes(32 * 32 * 2, 5) });
+    }
+    std::fs::write(dense.join("model.safetensors"), safetensors(&dt, &[])).unwrap();
+    std::fs::write(dense.join("config.json"), r#"{"model_type":"llama","num_hidden_layers":1,"num_attention_heads":8,"num_key_value_heads":8}"#).unwrap();
+    e.ok(&["import", dense.to_str().unwrap(), "--name", "dense", "--revision", "1"]);
+
+    let a = e.ok(&["foundry", "analyze", "moe"]);
+    assert!(a.contains("Moe") && a.contains("4 experts") && a.contains("Gqa"), "{a}");
+    let d = e.ok(&["foundry", "analyze", "dense"]);
+    assert!(d.contains("Dense") && !d.lines().any(|l| l.starts_with("ffn") && l.contains("experts")), "{d}");
+
+    let for_moe = e.ok(&["levers", "--for", "moe"]);
+    let for_dense = e.ok(&["levers", "--for", "dense"]);
+    assert!(for_moe.contains("Complete contiguous (layer, expert) ExecutionPack"), "MoE levers apply to the MoE model");
+    assert!(!for_dense.contains("Complete contiguous (layer, expert) ExecutionPack"), "…and not to a dense one");
+    assert!(for_dense.contains("apply to this model on this machine"));
+}
+
+#[test]
+fn foundry_tune_reports_honestly_and_capsules_flow_end_to_end() {
+    let e = env();
+    let dir = f16_model(&e);
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "m", "--revision", "1"]);
+    let key = e.work.path().join("pub.key");
+    let out = e.ok(&["keygen", key.to_str().unwrap()]);
+    let public = out.lines().find_map(|l| l.strip_prefix("public key  ")).unwrap().trim().to_string();
+
+    let t = e.ok(&["foundry", "tune", "m", "--format", "q4_0", "--rounds", "4", "--rows", "256", "--cols", "256"]);
+    assert!(t.contains("baseline") && t.contains("result"), "{t}");
+    // a tuned win (or the honest absence of one) never publishes without a key
+    assert!(!t.contains("registered"));
+
+    // author a recipe by hand, sign it, publish it, select it, revoke it
+    let model_root = {
+        let list: serde_json::Value = serde_json::from_str(&e.ok(&["list", "--json"])).unwrap();
+        list[0]["root"].as_str().unwrap().to_string()
+    };
+    let recipe = serde_json::json!({
+        "schema": 1, "model": model_root, "blueprint": "00".repeat(32), "family": "gqa", "model_core": "cpu-q4_0", "target": "decode",
+        "weight_repr": "Q4_0", "config": {"kernel": {"threads": 4, "rows_per_task": 32}},
+        "compat": {"hardware": [], "min_ram_bytes": 0, "min_vram_bytes": 0, "min_cores": 1, "os": [], "runtimes": []},
+        "evidence": {"workload": "w", "hardware_label": "cpu/1c", "metrics": {}, "speedup": {"ratio": 1.8, "ci_low": 1.6, "ci_high": 2.0, "significant": true, "pairs": 12}, "quality": 0.97, "samples": 12},
+        "created_unix": 5, "tool": "test", "fallback": null
+    });
+    let recipe_path = e.work.path().join("recipe.json");
+    std::fs::write(&recipe_path, recipe.to_string()).unwrap();
+    let signed_path = e.work.path().join("signed.json");
+    e.ok(&["capsule", "sign", recipe_path.to_str().unwrap(), "--key", key.to_str().unwrap(), "--out", signed_path.to_str().unwrap()]);
+
+    let wrong = Keypair_hex();
+    assert!(e.fail(&["capsule", "publish", signed_path.to_str().unwrap(), "--trust", &wrong]).contains("signature"));
+    let reg = e.ok(&["capsule", "publish", signed_path.to_str().unwrap(), "--trust", &public]);
+    let id = reg.trim().strip_prefix("registered  ").unwrap().to_string();
+    assert!(e.ok(&["capsule", "list"]).contains(&id[..12]));
+    assert!(e.ok(&["capsule", "show", &id[..10]]).contains("\"weight_repr\": \"Q4_0\""));
+
+    let hw = write_hw(&e, "", 0);
+    let hw = hw.to_str().unwrap();
+    let sel = e.ok(&["capsule", "select", "m", "--trust", &public, "--hardware", hw]);
+    assert!(sel.contains(&id) && sel.contains("\"threads\":4"), "{sel}");
+    // an untrusted selector sees nothing usable
+    assert!(e.ok(&["capsule", "select", "m", "--trust", &wrong, "--hardware", hw]).contains("none usable"));
+
+    e.ok(&["capsule", "revoke", &id[..10], "--reason", "regression"]);
+    assert!(e.ok(&["capsule", "list"]).contains("REVOKED: regression"));
+    assert!(e.ok(&["capsule", "select", "m", "--trust", &public, "--hardware", hw]).contains("none usable"));
+
+    // a recipe smuggling a command is refused at signing time
+    let mut evil = recipe.clone();
+    evil["config"] = serde_json::json!({"command": "rm -rf /"});
+    let evil_path = e.work.path().join("evil.json");
+    std::fs::write(&evil_path, evil.to_string()).unwrap();
+    assert!(e.fail(&["capsule", "sign", evil_path.to_str().unwrap(), "--key", key.to_str().unwrap(), "--out", signed_path.to_str().unwrap()]).contains("executable-looking"));
+}
+
+#[allow(non_snake_case)]
+fn Keypair_hex() -> String {
+    ws_core::Keypair::generate().public().to_hex()
+}

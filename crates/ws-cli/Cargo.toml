@@ -27,6 +27,7 @@ ws-swarm.workspace = true
 ws-quant.workspace = true
 ws-moe.workspace = true
 ws-infer.workspace = true
+ws-foundry.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
 
@@ -34,5 +35,6 @@ ws-telemetry.workspace = true
 tempfile.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
 half = "2"
+ws-foundry.workspace = true
 ws-moe.workspace = true
 ws-telemetry.workspace = true

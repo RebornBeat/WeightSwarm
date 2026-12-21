@@ -7,12 +7,15 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod expertpack;
+mod foundry_cmd;
 mod plan_cmd;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use ws_core::builder::{ImportOptions, NullSink, import_path};
 use ws_core::signing::{Envelope, Keypair, PublicKey};
+use ws_foundry::capsule::{Capsule, SignedCapsule};
+use ws_quant::formats::Format;
 use ws_core::{Error, ObjectId, Result};
 use ws_provider::{Lane, ProviderConfig, ReadOptions, WeightProvider};
 use ws_store::{LinkFile, LinkRecord, ObjectStore, StoreSink};
@@ -114,6 +117,27 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// The acceleration-lever registry: what exists, what applies, what is built.
+    Levers {
+        /// all | implemented | partial | planned | out-of-scope
+        #[arg(long)]
+        filter: Option<String>,
+        /// Show only levers that apply to this stored model on this machine.
+        #[arg(long = "for")]
+        for_model: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyse and tune models for this machine.
+    Foundry {
+        #[command(subcommand)]
+        cmd: FoundryCmd,
+    },
+    /// Signed execution recipes.
+    Capsule {
+        #[command(subcommand)]
+        cmd: CapsuleCmd,
+    },
     /// Describe this machine's compute and memory.
     Probe {
         #[arg(long)]
@@ -228,6 +252,76 @@ enum Cmd {
         /// Sign the plan with this key file.
         #[arg(long)]
         sign: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FoundryCmd {
+    /// Print a model's execution blueprint.
+    Analyze { reference: String },
+    /// Benchmark kernel schedules/formats on this machine and keep real wins only.
+    Tune {
+        reference: String,
+        /// Baseline weight format.
+        #[arg(long, default_value = "q4_0")]
+        format: String,
+        /// Also try these formats (comma-separated), subject to the error budget.
+        #[arg(long, value_delimiter = ',')]
+        also: Vec<String>,
+        #[arg(long)]
+        rows: Option<usize>,
+        #[arg(long)]
+        cols: Option<usize>,
+        #[arg(long, default_value_t = 12)]
+        rounds: usize,
+        /// Relative output error allowed for lossy candidates.
+        #[arg(long, default_value_t = 0.25)]
+        max_error: f64,
+        /// Sign a winning capsule with this key and register it.
+        #[arg(long)]
+        publish_with: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CapsuleCmd {
+    /// List registered capsules.
+    List,
+    /// Show one capsule (id prefix).
+    Show { id: String },
+    /// Verify and register a signed capsule file.
+    Publish {
+        file: PathBuf,
+        #[arg(long = "trust", required = true)]
+        trust: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        threshold: usize,
+    },
+    /// Sign a recipe (JSON) with a key, writing the signed capsule.
+    Sign {
+        recipe: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Choose the best usable capsule for a model on this machine.
+    Select {
+        reference: String,
+        #[arg(long, default_value = "decode")]
+        target: String,
+        #[arg(long = "trust", required = true)]
+        trust: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        threshold: usize,
+        #[arg(long)]
+        hardware: Option<PathBuf>,
+    },
+    /// Withdraw a capsule.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -769,6 +863,91 @@ async fn run(cli: Cli) -> Result<()> {
             println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
+        }
+
+        Cmd::Levers { filter, for_model, json } => {
+            let text = match for_model {
+                Some(r) => {
+                    let root = store.resolve(&r)?;
+                    let bp = foundry_cmd::blueprint(&store, &root)?;
+                    let hw = ws_infer::hardware::probe();
+                    foundry_cmd::levers_report(filter.as_deref(), Some((&bp, &hw)), json)?
+                }
+                None => foundry_cmd::levers_report(filter.as_deref(), None, json)?,
+            };
+            println!("{text}");
+        }
+
+        Cmd::Foundry { cmd } => match cmd {
+            FoundryCmd::Analyze { reference } => {
+                let root = store.resolve(&reference)?;
+                print!("{}", foundry_cmd::describe(&foundry_cmd::blueprint(&store, &root)?));
+            }
+            FoundryCmd::Tune { reference, format, also, rows, cols, rounds, max_error, publish_with } => {
+                let root = store.resolve(&reference)?;
+                let parse = |f: &str| Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")));
+                let opts = foundry_cmd::TuneOptions { rows, cols, format: parse(&format)?, rounds, also: also.iter().map(|f| parse(f)).collect::<Result<_>>()?, max_output_error: max_error };
+                let hw = ws_infer::hardware::probe();
+                let key = publish_with.as_deref().map(load_key).transpose()?;
+                let t = foundry_cmd::tune(&store, &root, &hw, &opts, key.as_ref(), now_unix())?;
+                print!("{}", t.text);
+                if let (Some(signed), Some(k)) = (t.signed, key) {
+                    let id = foundry_cmd::registry(&home)?.publish(&signed, &[k.public()], 1)?;
+                    println!("registered  {id}");
+                }
+            }
+        },
+
+        Cmd::Capsule { cmd } => {
+            let reg = foundry_cmd::registry(&home)?;
+            match cmd {
+                CapsuleCmd::List => {
+                    let all = reg.list()?;
+                    if all.is_empty() {
+                        println!("no capsules registered");
+                    }
+                    for s in all {
+                        let id = s.id()?;
+                        let sp = s.capsule.evidence.speedup.map_or("-".into(), |c| format!("{:.2}× (CI {:.2}–{:.2})", c.ratio, c.ci_low, c.ci_high));
+                        let rev = reg.revocation(&id).map_or(String::new(), |r| format!("  REVOKED: {r}"));
+                        println!("{}  {}/{}  {}  {}  {}{}", &id.to_hex()[..12], s.capsule.family, s.capsule.target, s.capsule.weight_repr, sp, s.capsule.evidence.hardware_label, rev);
+                    }
+                }
+                CapsuleCmd::Show { id } => {
+                    let found = reg.list()?.into_iter().find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
+                    let s = found.ok_or_else(|| Error::NotFound(format!("capsule '{id}'")))?;
+                    print_json(&s)?;
+                }
+                CapsuleCmd::Publish { file, trust, threshold } => {
+                    let s: SignedCapsule = serde_json::from_slice(&std::fs::read(&file)?)?;
+                    let id = reg.publish(&s, &foundry_cmd::parse_keys(&trust)?, threshold)?;
+                    println!("registered  {id}");
+                }
+                CapsuleCmd::Sign { recipe, key, out } => {
+                    let cap: Capsule = serde_json::from_slice(&std::fs::read(&recipe)?)?;
+                    let signed = SignedCapsule::sign(cap, &[&load_key(&key)?])?;
+                    std::fs::write(&out, serde_json::to_vec_pretty(&signed)?)?;
+                    println!("signed      {} → {}", signed.id()?, out.display());
+                }
+                CapsuleCmd::Select { reference, target, trust, threshold, hardware } => {
+                    let root = store.resolve(&reference)?;
+                    let hw = plan_cmd::load_hardware(hardware.as_deref())?;
+                    let env = foundry_cmd::environment(&hw);
+                    match reg.select(&root, &target, &env, &foundry_cmd::parse_keys(&trust)?, threshold)? {
+                        Some(s) => {
+                            println!("selected    {}", s.id()?);
+                            println!("recipe      {}", s.capsule.config);
+                        }
+                        None => println!("none usable; the planner's own defaults apply"),
+                    }
+                }
+                CapsuleCmd::Revoke { id, reason } => {
+                    let found = reg.list()?.into_iter().find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
+                    let s = found.ok_or_else(|| Error::NotFound(format!("capsule '{id}'")))?;
+                    reg.revoke(&s.id()?, &reason)?;
+                    println!("revoked     {}", s.id()?);
+                }
+            }
         }
 
         Cmd::Probe { json } => {
