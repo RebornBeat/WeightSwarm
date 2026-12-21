@@ -1848,6 +1848,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-workflow"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "ws-core",
+]
+
+[[package]]
 name = "x509-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

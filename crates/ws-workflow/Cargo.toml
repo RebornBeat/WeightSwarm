@@ -1,0 +1,11 @@
+[package]
+name = "ws-workflow"
+description = "Multi-model workflows: resident-set solver, staged handover, next-model prediction, adapter management"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+ws-core.workspace = true
