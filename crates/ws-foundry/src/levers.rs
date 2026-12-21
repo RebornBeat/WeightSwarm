@@ -279,7 +279,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(114, "Per-request speculative confidence calibration", Ly::Speculation, S::Core, I, "ws-spec::adaptive", [Resident]),
     lever!(115, "Cache-aware batch admission and SLO scheduler", Ly::Orchestration, S::Core, P, "ws-workflow::sched (SLO-aware admission + simulator); the runtime applies the plan", [Concurrent]),
     lever!(116, "Hardware-supported structured sparsity (N:M/2:4)", Ly::Compression, S::Research, P, "ws-quant::sparsity 2:4 packing; sparse tensor-core dispatch needs a GPU runtime", [Gpu]),
-    lever!(117, "Activation sparsity / conditional compute", Ly::Compression, S::Research, L, "not built", []),
+    lever!(117, "Activation sparsity / conditional compute", Ly::Compression, S::Research, P, "ws-quant::activation (block skipping with energy-bounded threshold); FFN integration is the runtime's", []),
     lever!(118, "Architecture-specific sparse/MLA/SSM attention dispatch", Ly::Kernel, S::Conditional, P, "detection only (ws-foundry::meb)", [SpecialAttention]),
     lever!(119, "Quant source-lineage and no-double-quant guard", Ly::Quantization, S::Core, I, "ws-cli quantize refuses quantized sources and records a Variant relation", []),
     lever!(120, "Quant artifact kernel-fit validator", Ly::Quantization, S::Core, P, "ws-quant::tournament measures kernel time per artifact", []),

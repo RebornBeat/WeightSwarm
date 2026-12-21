@@ -4,6 +4,7 @@
 // slices; `as_chunks` would only add type juggling to the same iteration.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+pub mod activation;
 pub mod alloc;
 pub mod convert;
 pub mod derive;
