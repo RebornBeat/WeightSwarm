@@ -104,6 +104,164 @@ pub struct Tokenizer {
     pub add_bos: bool,
     /// Tokens that end a generation.
     pub eos: Vec<u32>,
+    /// The model's own text-splitting rules (Llama 3, Qwen, GPT-2), when its tokenizer.json has them.
+    pretok: Option<PreTok>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Behavior {
+    Isolated,
+    Removed,
+    MergedWithPrevious,
+    MergedWithNext,
+}
+
+#[derive(Clone)]
+struct Step {
+    re: std::sync::Arc<fancy_regex::Regex>,
+    behavior: Behavior,
+    invert: bool,
+}
+
+#[derive(Clone)]
+struct PreTok {
+    steps: Vec<Step>,
+    add_prefix_space: bool,
+}
+
+const GPT2_PATTERN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+
+fn compile(p: &str) -> Result<std::sync::Arc<fancy_regex::Regex>> {
+    fancy_regex::Regex::new(p).map(std::sync::Arc::new).map_err(|e| Error::Tokenizer(format!("pre-tokenizer pattern: {e}")))
+}
+
+/// Reads a Hugging Face `pre_tokenizer` description. `None` when it uses a stage this reader does not know.
+fn parse_pretok(v: &serde_json::Value) -> Result<Option<PreTok>> {
+    let mut steps = Vec::new();
+    let mut add_prefix_space = false;
+    fn walk(v: &serde_json::Value, steps: &mut Vec<Step>, aps: &mut bool) -> Result<bool> {
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("Sequence") => {
+                for p in v.get("pretokenizers").and_then(|p| p.as_array()).into_iter().flatten() {
+                    if !walk(p, steps, aps)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Some("Split") => {
+                let pat = v.get("pattern").ok_or_else(|| Error::Tokenizer("Split without a pattern".into()))?;
+                let src = match (pat.get("Regex").and_then(|r| r.as_str()), pat.get("String").and_then(|r| r.as_str())) {
+                    (Some(r), _) => r.to_string(),
+                    (None, Some(lit)) => fancy_regex::escape(lit).into_owned(),
+                    _ => return Ok(false),
+                };
+                let behavior = match v.get("behavior").and_then(|b| b.as_str()) {
+                    Some("Isolated") | Some("Contiguous") => Behavior::Isolated,
+                    Some("Removed") => Behavior::Removed,
+                    Some("MergedWithPrevious") => Behavior::MergedWithPrevious,
+                    Some("MergedWithNext") => Behavior::MergedWithNext,
+                    _ => return Ok(false),
+                };
+                steps.push(Step { re: compile(&src)?, behavior, invert: v.get("invert").and_then(|i| i.as_bool()).unwrap_or(false) });
+                Ok(true)
+            }
+            Some("ByteLevel") => {
+                *aps |= v.get("add_prefix_space").and_then(|b| b.as_bool()).unwrap_or(false);
+                if v.get("use_regex").and_then(|b| b.as_bool()).unwrap_or(true) {
+                    steps.push(Step { re: compile(GPT2_PATTERN)?, behavior: Behavior::Isolated, invert: false });
+                }
+                Ok(true)
+            }
+            Some("Digits") => {
+                let individual = v.get("individual_digits").and_then(|b| b.as_bool()).unwrap_or(false);
+                steps.push(Step { re: compile(if individual { r"\p{N}" } else { r"\p{N}+" })?, behavior: Behavior::Isolated, invert: false });
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    if v.is_null() || !walk(v, &mut steps, &mut add_prefix_space)? {
+        return Ok(None);
+    }
+    Ok(Some(PreTok { steps, add_prefix_space }))
+}
+
+impl PreTok {
+    fn split(&self, text: &str) -> Vec<String> {
+        let owned;
+        let text = if self.add_prefix_space && !text.starts_with(' ') {
+            owned = format!(" {text}");
+            &owned
+        } else {
+            text
+        };
+        let mut pieces: Vec<String> = vec![text.to_string()];
+        for step in &self.steps {
+            let mut next = Vec::new();
+            for piece in &pieces {
+                step.apply(piece, &mut next);
+            }
+            pieces = next;
+        }
+        pieces.retain(|p| !p.is_empty());
+        pieces
+    }
+}
+
+impl Step {
+    fn apply(&self, text: &str, out: &mut Vec<String>) {
+        // segments alternate between matches and the gaps around them
+        let mut segs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut at = 0;
+        for m in self.re.find_iter(text).flatten() {
+            if m.start() == m.end() {
+                continue;
+            }
+            if m.start() > at {
+                segs.push((at, m.start(), false));
+            }
+            segs.push((m.start(), m.end(), true));
+            at = m.end();
+        }
+        if at < text.len() {
+            segs.push((at, text.len(), false));
+        }
+        for seg in segs.iter_mut() {
+            seg.2 ^= self.invert;
+        }
+        match self.behavior {
+            Behavior::Isolated => out.extend(segs.iter().map(|(a, b, _)| text[*a..*b].to_string())),
+            Behavior::Removed => out.extend(segs.iter().filter(|s| !s.2).map(|(a, b, _)| text[*a..*b].to_string())),
+            Behavior::MergedWithPrevious => {
+                let mut cur: Option<String> = None;
+                for (a, b, is_match) in segs {
+                    match (&mut cur, is_match) {
+                        (Some(c), true) => c.push_str(&text[a..b]),
+                        _ => {
+                            out.extend(cur.take());
+                            cur = Some(text[a..b].to_string());
+                        }
+                    }
+                }
+                out.extend(cur);
+            }
+            Behavior::MergedWithNext => {
+                let mut pending = String::new();
+                for (a, b, is_match) in segs {
+                    if is_match {
+                        pending.push_str(&text[a..b]);
+                    } else {
+                        out.push(format!("{pending}{}", &text[a..b]));
+                        pending.clear();
+                    }
+                }
+                if !pending.is_empty() {
+                    out.push(pending);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -127,7 +285,7 @@ impl Tokenizer {
         let ranks = merges.iter().cloned().enumerate().map(|(i, m)| (m, i)).collect();
         let mut specials = specials;
         specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        Ok(Tokenizer { vocab, tokens, ranks, merge_list: merges, specials, to_char, to_byte, spm: None, bos: None, add_bos: false, eos: Vec::new() })
+        Ok(Tokenizer { vocab, tokens, ranks, merge_list: merges, specials, to_char, to_byte, spm: None, bos: None, add_bos: false, eos: Vec::new(), pretok: None })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -181,7 +339,21 @@ impl Tokenizer {
                 specials.push((c.to_string(), id as u32));
             }
         }
-        Tokenizer::new(tokens, merges, specials)
+        let mut t = Tokenizer::new(tokens, merges, specials)?;
+        t.pretok = parse_pretok(v.get("pre_tokenizer").unwrap_or(&serde_json::Value::Null))?;
+        // a TemplateProcessing post-processor that starts with a special token means "prepend BOS"
+        fn first_special(v: &serde_json::Value) -> Option<String> {
+            if let Some(single) = v.get("single").and_then(|s| s.as_array()) {
+                return single.first()?.get("SpecialToken")?.get("id")?.as_str().map(String::from);
+            }
+            v.get("processors")?.as_array()?.iter().find_map(first_special)
+        }
+        if let Some(id) = v.get("post_processor").and_then(first_special) {
+            t.bos = t.vocab.get(&id).copied().or_else(|| t.specials.iter().find(|(s, _)| *s == id).map(|(_, i)| *i));
+            t.add_bos = t.bos.is_some();
+        }
+        t.eos = ["<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|endoftext|>"].iter().filter_map(|n| t.token_id(n)).collect();
+        Ok(t)
     }
 
     /// The text each token stands for, for constrained decoding: `None` for special
@@ -246,7 +418,7 @@ impl Tokenizer {
         }
         specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         let (to_char, to_byte) = byte_chars();
-        Ok(Tokenizer { vocab, tokens, ranks: HashMap::new(), merge_list: Vec::new(), specials, to_char, to_byte, spm: Some(Spm { scores, byte_ids, id_byte, add_space_prefix, unk }), bos: None, add_bos: false, eos: Vec::new() })
+        Ok(Tokenizer { vocab, tokens, ranks: HashMap::new(), merge_list: Vec::new(), specials, to_char, to_byte, spm: Some(Spm { scores, byte_ids, id_byte, add_space_prefix, unk }), bos: None, add_bos: false, eos: Vec::new(), pretok: None })
     }
 
     /// Reads the tokenizer tables of a GGUF header (`gpt2` byte-level BPE or `llama` SentencePiece).
@@ -519,7 +691,11 @@ impl Tokenizer {
                 // a special token splits the text, so only the first segment gets the dummy prefix
                 out.extend(self.spm_encode(plain, out.is_empty()));
             } else {
-                for piece in pre_split(plain) {
+                let pieces = match &self.pretok {
+                    Some(p) => p.split(plain),
+                    None => pre_split(plain),
+                };
+                for piece in pieces {
                     out.extend(self.bpe(&piece));
                 }
             }

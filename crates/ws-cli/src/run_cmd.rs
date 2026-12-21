@@ -316,3 +316,19 @@ pub async fn open_adapter(store: &ws_store::ObjectStore, reference: Option<&str>
     let p = WeightProvider::open_local(store, &root, ws_provider::ProviderConfig::default())?;
     Ok(Some(Arc::new(ws_runtime::loader::load_adapter(&p).await.map_err(err)?)))
 }
+
+/// Prints the token ids a model's tokenizer produces for `text` (without loading any weights).
+pub async fn tokenize(provider: &WeightProvider, text: &str, file: Option<&PathBuf>, add_bos: bool) -> Result<()> {
+    let (_, embedded) = if file.is_some() { (None, None) } else { ws_runtime::loader::discover(provider, None).await.map(|(c, t)| (Some(c), t)).map_err(err)? };
+    let tok = match (file, embedded) {
+        (Some(p), _) => Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?,
+        (None, Some(t)) => t,
+        (None, None) => match manifest_file(provider, "tokenizer.json").await.and_then(|b| String::from_utf8(b).ok()) {
+            Some(t) => Tokenizer::from_hf_json(&t).map_err(err)?,
+            None => return Err(err("no tokenizer found")),
+        },
+    };
+    let ids = if add_bos { tok.encode_prompt(text) } else { tok.encode(text) };
+    println!("{}", serde_json::to_string(&ids).map_err(err)?);
+    Ok(())
+}

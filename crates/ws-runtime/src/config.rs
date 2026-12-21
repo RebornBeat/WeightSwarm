@@ -40,11 +40,45 @@ pub struct Arch {
     pub rope_local_theta: Option<f32>,
     /// Linear RoPE position scaling for global layers (`factor` > 1 stretches positions).
     pub rope_linear_factor: f32,
+    /// Llama 3.1-style wavelength-dependent RoPE scaling.
+    pub rope_llama3: Option<Llama3Rope>,
+    /// Per-frequency divisors (`rope_freqs.weight` in GGUF files), applied to the global RoPE frequencies.
+    pub rope_freq_factors: Option<Vec<f32>>,
+}
+
+/// `rope_type: "llama3"` parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Llama3Rope {
+    pub factor: f32,
+    pub low_freq_factor: f32,
+    pub high_freq_factor: f32,
+    pub original_max_position: f32,
+}
+
+impl Llama3Rope {
+    /// Rescales RoPE frequencies: high-frequency (short-wavelength) components are kept, low-frequency
+    /// ones are divided by `factor`, and the band between is blended smoothly.
+    pub fn apply(&self, freqs: &mut [f32]) {
+        let low_wavelen = self.original_max_position / self.low_freq_factor;
+        let high_wavelen = self.original_max_position / self.high_freq_factor;
+        for f in freqs.iter_mut() {
+            let wavelen = 2.0 * std::f32::consts::PI / *f;
+            if wavelen < high_wavelen {
+                continue;
+            }
+            if wavelen > low_wavelen {
+                *f /= self.factor;
+            } else {
+                let smooth = (self.original_max_position / wavelen - self.low_freq_factor) / (self.high_freq_factor - self.low_freq_factor);
+                *f = (1.0 - smooth) * *f / self.factor + smooth * *f;
+            }
+        }
+    }
 }
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0 }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, rope_freq_factors: None }
     }
 }
 
@@ -151,8 +185,29 @@ impl Config {
                 }
                 arch.rope_linear_factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
             }
-        } else if !matches!(model_type, "llama" | "mistral") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
+        } else if model_type == "qwen3" {
+            arch.qk_norm = true;
+        }
+        if model_type.starts_with("gemma") {
+            // handled above
+        } else if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
+            let kind = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|t| t.as_str()).unwrap_or("default");
+            let fnum = |k: &str| rs.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+            match kind {
+                "default" => {}
+                "linear" => arch.rope_linear_factor = fnum("factor").unwrap_or(1.0),
+                "llama3" => {
+                    arch.rope_llama3 = Some(Llama3Rope {
+                        factor: fnum("factor").ok_or_else(|| Error::Config("rope_scaling.factor is required".into()))?,
+                        low_freq_factor: fnum("low_freq_factor").unwrap_or(1.0),
+                        high_freq_factor: fnum("high_freq_factor").unwrap_or(4.0),
+                        original_max_position: fnum("original_max_position_embeddings").unwrap_or(8192.0),
+                    })
+                }
+                other => return Err(Error::Config(format!("rope scaling '{other}' is not supported"))),
+            }
         }
         let cfg = Config {
             arch,
@@ -217,6 +272,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama3_rope_scaling_keeps_fast_frequencies_slows_slow_ones_and_blends_between() {
+        let l3 = Llama3Rope { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max_position: 8192.0 };
+        let tau = 2.0 * std::f32::consts::PI;
+        // wavelengths: 100 (< 2048: unchanged), 20000 (> 8192: divided by 8), 4096 (in between)
+        let mut f = [tau / 100.0, tau / 20000.0, tau / 4096.0];
+        let orig = f;
+        l3.apply(&mut f);
+        assert_eq!(f[0], orig[0]);
+        assert!((f[1] - orig[1] / 8.0).abs() < 1e-9);
+        let smooth = (8192.0 / 4096.0 - 1.0) / (4.0 - 1.0);
+        assert!((f[2] - ((1.0 - smooth) * orig[2] / 8.0 + smooth * orig[2])).abs() < 1e-9);
+        assert!(f[2] < orig[2] && f[2] > orig[2] / 8.0);
+    }
+
+    #[test]
+    fn hf_llama_rope_scaling_is_parsed_and_unknown_kinds_are_refused() {
+        let base = |rs: &str| format!(r#"{{"vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64,"rope_scaling":{rs}}}"#);
+        let c = Config::from_hf_json(&base(r#"{"rope_type":"llama3","factor":32.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192}"#)).unwrap();
+        assert_eq!(c.arch.rope_llama3.unwrap().factor, 32.0);
+        assert_eq!(Config::from_hf_json(&base(r#"{"type":"linear","factor":4.0}"#)).unwrap().arch.rope_linear_factor, 4.0);
+        assert!(Config::from_hf_json(&base(r#"{"rope_type":"yarn","factor":4.0}"#)).is_err());
+        assert!(Config::from_hf_json(&base("null")).unwrap().arch.rope_llama3.is_none());
+    }
 
     #[test]
     fn hf_config_parses_with_defaults() {

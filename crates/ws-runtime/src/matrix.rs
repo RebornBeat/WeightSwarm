@@ -2,9 +2,7 @@ use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
 use ws_quant::kquants::KMatrix;
 
 fn widen_row(src: &[u16], brain: bool, out: &mut [f32]) {
-    for (o, b) in out.iter_mut().zip(src) {
-        *o = widen(*b, brain);
-    }
+    ws_quant::simd::widen_row(src, brain, out);
 }
 
 fn widen(bits: u16, brain: bool) -> f32 {

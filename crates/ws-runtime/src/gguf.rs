@@ -199,7 +199,9 @@ impl Header {
                 }
                 _ => arch.sliding_window = None,
             }
-        } else if !matches!(arch_name, "llama" | "mistral") {
+        } else if arch_name == "qwen3" {
+            arch.qk_norm = true;
+        } else if !matches!(arch_name, "llama" | "mistral" | "qwen2") {
             return Err(Error::Config(format!("GGUF architecture '{arch_name}' is not supported")));
         }
         let cfg = Config {
@@ -216,7 +218,7 @@ impl Header {
             max_seq: self.u64(&key("context_length")).map_or(4096, |v| v as usize),
             // llama.cpp rotates adjacent pairs for Llama-family models (whose q/k weights the converter
             // permutes to suit it) and split halves (NEOX style) for Gemma
-            rope_interleaved: !arch_name.starts_with("gemma"),
+            rope_interleaved: !(arch_name.starts_with("gemma") || arch_name.starts_with("qwen")),
             tie_embeddings: false,
         };
         cfg.validate()?;

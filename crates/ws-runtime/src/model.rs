@@ -22,6 +22,10 @@ pub struct Layer {
     /// Per-head RMS norms on queries and keys (Gemma 3).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// Biases on the query/key/value projections (Qwen 2).
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
 }
 
 /// Where layer weights come from: all in memory, or streamed on demand.
@@ -75,7 +79,13 @@ impl Layer {
         want(&self.post_attn_norm, cfg.dim, "post-attention norm", cfg.arch.post_norms)?;
         want(&self.post_ffn_norm, cfg.dim, "post-FFN norm", cfg.arch.post_norms)?;
         want(&self.q_norm, cfg.head_dim, "query norm", cfg.arch.qk_norm)?;
-        want(&self.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)
+        want(&self.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)?;
+        for (b, len, name) in [(&self.bq, cfg.q_dim(), "query bias"), (&self.bk, cfg.kv_dim(), "key bias"), (&self.bv, cfg.kv_dim(), "value bias")] {
+            if b.as_ref().is_some_and(|v| v.len() != len) {
+                return Err(Error::Config(format!("layer {i}: {name} has the wrong length")));
+            }
+        }
+        Ok(())
     }
 
     /// Folds Gemma's "+1" into the norm weights once, so the forward pass is the same for every family.
@@ -146,7 +156,16 @@ impl Model {
         if cfg.arch.norm_plus_one {
             final_norm.iter_mut().for_each(|x| *x += 1.0);
         }
-        let freqs: Vec<f32> = rope_freqs(cfg.head_dim, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
+        let mut freqs: Vec<f32> = rope_freqs(cfg.head_dim, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
+        if let Some(l3) = &cfg.arch.rope_llama3 {
+            l3.apply(&mut freqs);
+        }
+        if let Some(fac) = &cfg.arch.rope_freq_factors {
+            if fac.len() != freqs.len() {
+                return Err(Error::Config(format!("rope_freqs has {} entries, expected {}", fac.len(), freqs.len())));
+            }
+            freqs.iter_mut().zip(fac).for_each(|(f, d)| *f /= d);
+        }
         let freqs_local = rope_freqs(cfg.head_dim, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
         Ok(Model { cfg, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local })
     }
@@ -198,6 +217,13 @@ impl Model {
             l.wq.matmul(&s.xb[..bn * dim], bn, &mut s.q[..bn * qd], self.threads);
             l.wk.matmul(&s.xb[..bn * dim], bn, &mut s.k[..bn * kvd], self.threads);
             l.wv.matmul(&s.xb[..bn * dim], bn, &mut s.v[..bn * kvd], self.threads);
+            for (bias, buf, width) in [(&l.bq, &mut s.q, qd), (&l.bk, &mut s.k, kvd), (&l.bv, &mut s.v, kvd)] {
+                if let Some(bv) = bias {
+                    for b in 0..bn {
+                        buf[b * width..(b + 1) * width].iter_mut().zip(bv).for_each(|(x, y)| *x += y);
+                    }
+                }
+            }
             for (b, sl) in slots.iter_mut().enumerate() {
                 let pos = sl.cache.len();
                 // sliding-window layers see only the most recent `window` positions

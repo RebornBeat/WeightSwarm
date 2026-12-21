@@ -160,6 +160,49 @@ pub(crate) mod decode {
     }
 }
 
+/// Widens a row of bfloat16 (`brain`) or IEEE half values to f32. Exact in both cases.
+pub fn widen_row(src: &[u16], brain: bool, out: &mut [f32]) {
+    debug_assert!(out.len() >= src.len());
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() && is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX2 and F16C verified above; the loops stay within `src.len()` elements.
+        unsafe { x86_widen::widen(src, brain, out) };
+        return;
+    }
+    if brain {
+        for (o, b) in out.iter_mut().zip(src) {
+            *o = f32::from_bits((*b as u32) << 16);
+        }
+    } else {
+        for (o, b) in out.iter_mut().zip(src) {
+            *o = f16_to_f32(*b);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_widen {
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// Requires AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    pub unsafe fn widen(src: &[u16], brain: bool, out: &mut [f32]) {
+        let n = src.len() / 8 * 8;
+        // SAFETY: each iteration reads 8 u16 and writes 8 f32 at offsets below `n <= len`.
+        unsafe {
+            for i in (0..n).step_by(8) {
+                let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                let f = if brain { _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16)) } else { _mm256_cvtph_ps(v) };
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), f);
+            }
+        }
+        for i in n..src.len() {
+            out[i] = if brain { f32::from_bits((src[i] as u32) << 16) } else { super::f16_to_f32(src[i]) };
+        }
+    }
+}
+
 /// Which implementation `dot` uses on this machine.
 pub fn backend() -> &'static str {
     if use_avx2() { "avx2+fma" } else { "portable" }
@@ -189,6 +232,22 @@ mod tests {
             let (a, b) = (f16_to_f32(h), half::f16::from_bits(h).to_f32());
             assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "{h:#06x}: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn widening_sixteen_bit_rows_is_exact_for_every_bit_pattern() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let mut out = vec![0f32; all.len()];
+        for brain in [false, true] {
+            widen_row(&all, brain, &mut out);
+            for (b, o) in all.iter().zip(&out) {
+                let want = if brain { half::bf16::from_bits(*b).to_f32() } else { half::f16::from_bits(*b).to_f32() };
+                assert!(o.to_bits() == want.to_bits() || (o.is_nan() && want.is_nan()), "brain={brain} {b:#06x}");
+            }
+        }
+        let mut short = [0f32; 5];
+        widen_row(&[0x3c00, 0x4000, 0, 0xbc00, 0x7bff], false, &mut short);
+        assert_eq!(short, [1.0, 2.0, 0.0, -1.0, 65504.0]);
     }
 
     #[test]

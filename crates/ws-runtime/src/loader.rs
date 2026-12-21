@@ -40,6 +40,9 @@ pub struct Names {
     pub post_ffn: &'static str,
     pub q_norm: &'static str,
     pub k_norm: &'static str,
+    pub bq: &'static str,
+    pub bk: &'static str,
+    pub bv: &'static str,
 }
 
 impl Names {
@@ -70,6 +73,9 @@ impl Scheme {
                 post_ffn: "post_feedforward_layernorm.weight",
                 q_norm: "self_attn.q_norm.weight",
                 k_norm: "self_attn.k_norm.weight",
+                bq: "self_attn.q_proj.bias",
+                bk: "self_attn.k_proj.bias",
+                bv: "self_attn.v_proj.bias",
             },
             Scheme::Gguf => Names {
                 embed: "token_embd.weight",
@@ -90,6 +96,9 @@ impl Scheme {
                 post_ffn: "post_ffw_norm.weight",
                 q_norm: "attn_q_norm.weight",
                 k_norm: "attn_k_norm.weight",
+                bq: "attn_q.bias",
+                bk: "attn_k.bias",
+                bv: "attn_v.bias",
             },
         }
     }
@@ -179,7 +188,20 @@ fn matrix(name: &str, e: &TensorEntry, b: &[u8], scheme: Scheme, quantize: Optio
 }
 
 /// Loads every tensor a Llama-family model needs and assembles it.
+/// GGUF files may carry per-frequency RoPE divisors (`rope_freqs.weight`); fold them into the config.
+async fn with_rope_factors(p: &WeightProvider, cfg: &Config) -> Result<Config> {
+    let mut cfg = cfg.clone();
+    if cfg.arch.rope_freq_factors.is_none()
+        && let Some(t) = p.manifest().tensor("rope_freqs.weight")
+    {
+        let (_, bytes) = read(p, "rope_freqs.weight").await?;
+        cfg.arch.rope_freq_factors = Some(vector("rope_freqs.weight", t, &bytes, cfg.head_dim / 2)?);
+    }
+    Ok(cfg)
+}
+
 pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) -> Result<Model> {
+    let cfg = &with_rope_factors(p, cfg).await?;
     let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
     let n = scheme.names();
     let q = opts.quantize;
@@ -269,6 +291,19 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     };
     let (post_attn_norm, post_ffn_norm) = (next_norm(a.post_norms, cfg.dim)?, next_norm(a.post_norms, cfg.dim)?);
     let (q_norm, k_norm) = (next_norm(a.qk_norm, cfg.head_dim)?, next_norm(a.qk_norm, cfg.head_dim)?);
+    // projection biases exist only in some families (Qwen 2): load whichever the file has
+    let bias_specs = [(n.bq, cfg.q_dim()), (n.bk, cfg.kv_dim()), (n.bv, cfg.kv_dim())].map(|(suffix, len)| (n.layer(i, suffix), len));
+    let present: Vec<&(String, usize)> = bias_specs.iter().filter(|(name, _)| p.manifest().tensor(name).is_some()).collect();
+    let fetched = futures::future::try_join_all(present.iter().map(|(name, _)| read(p, name))).await?;
+    let mut fetched = fetched.into_iter();
+    let mut bias = |spec: &(String, usize)| -> Result<Option<Vec<f32>>> {
+        if p.manifest().tensor(&spec.0).is_none() {
+            return Ok(None);
+        }
+        let (e, b) = fetched.next().expect("one fetch per present bias");
+        Ok(Some(vector(&spec.0, &e, &b, spec.1)?))
+    };
+    let (bq, bk, bv) = (bias(&bias_specs[0])?, bias(&bias_specs[1])?, bias(&bias_specs[2])?);
     Ok(Layer {
         attn_norm: vector(&names[0], &got[0].0, &got[0].1, cfg.dim)?,
         wq: mat(1)?,
@@ -283,6 +318,9 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
         post_ffn_norm,
         q_norm,
         k_norm,
+        bq,
+        bk,
+        bv,
     })
 }
 
@@ -438,6 +476,7 @@ impl LayerSource for StreamedLayers {
 /// Builds a model whose layers stream from `provider` within `budget` bytes.
 /// The embedding and output matrices are loaded now and stay resident.
 pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions, budget: usize, depth: usize) -> Result<(Model, Arc<StreamedLayers>)> {
+    let cfg = &with_rope_factors(p, cfg).await?;
     let scheme = detect_scheme(p.manifest()).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
     let n = scheme.names();
     let (e, b) = read(p, n.embed).await?;

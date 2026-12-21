@@ -74,6 +74,10 @@ impl TensorSet {
         TensorSet { cfg: self.cfg.clone(), scheme: self.scheme, tensors: self.tensors.iter().map(|(n, s, v)| (n.clone(), s.clone(), v.iter().map(|x| r(*x)).collect())).collect() }
     }
 
+    fn maybe(&self, name: &str) -> Option<Vec<f32>> {
+        self.tensors.iter().find(|t| t.0 == name).map(|t| t.2.clone())
+    }
+
     /// Builds the model directly, bypassing the provider.
     pub fn model(&self, quantize: Option<Format>, threads: usize) -> Model {
         let (c, n) = (&self.cfg, self.scheme.names());
@@ -91,6 +95,9 @@ impl TensorSet {
                 ffn_norm: self.get(&n.layer(i, if c.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm })).to_vec(),
                 post_attn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_attn)).to_vec()),
                 post_ffn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_ffn)).to_vec()),
+                bq: self.maybe(&n.layer(i, n.bq)),
+                bk: self.maybe(&n.layer(i, n.bk)),
+                bv: self.maybe(&n.layer(i, n.bv)),
                 q_norm: c.arch.qk_norm.then(|| self.get(&n.layer(i, n.q_norm)).to_vec()),
                 k_norm: c.arch.qk_norm.then(|| self.get(&n.layer(i, n.k_norm)).to_vec()),
                 gate: m(&n.layer(i, n.gate), c.ffn, c.dim, true),

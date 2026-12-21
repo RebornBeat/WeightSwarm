@@ -165,6 +165,17 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         prefetch: usize,
     },
+    /// Print the token ids the model's tokenizer produces for a text.
+    Tokenize {
+        reference: String,
+        #[arg(long)]
+        text: String,
+        /// Prepend the BOS token when the model expects one.
+        #[arg(long)]
+        bos: bool,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+    },
     /// Compare a model's logits on fixed token ids with another implementation's.
     Check {
         reference: String,
@@ -1038,6 +1049,12 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::run(&provider, run_cmd::RunArgs { adapter: run_cmd::open_adapter(&store, adapter.as_deref()).await?, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+        }
+
+        Cmd::Tokenize { reference, text, bos, tokenizer } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::tokenize(&provider, &text, tokenizer.as_ref(), bos).await?;
         }
 
         Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads, adapter } => {

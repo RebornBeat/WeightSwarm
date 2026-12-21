@@ -57,6 +57,15 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
         for (pos, xi) in x.iter().enumerate() {
             let h = norm(xi, &an);
             let (mut q, mut k, v) = (mv(&wq, c.q_dim(), c.dim, &h), mv(&wk, c.kv_dim(), c.dim, &h), mv(&wv, c.kv_dim(), c.dim, &h));
+            let bias = |name: &str, v: &mut Vec<f32>| {
+                if let Some(t) = set.tensors.iter().find(|t| t.0 == n.layer(li, name)) {
+                    v.iter_mut().zip(&t.2).for_each(|(x, b)| *x += b);
+                }
+            };
+            let mut v = v;
+            bias(n.bq, &mut q);
+            bias(n.bk, &mut k);
+            bias(n.bv, &mut v);
             if a.qk_norm {
                 let (qn, kn) = (g(n.q_norm), g(n.k_norm));
                 for hh in 0..c.heads {
@@ -716,4 +725,49 @@ async fn sixteen_bit_checkpoints_stay_sixteen_bit_in_memory_and_compute_the_same
         let q = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1, adapter: None }).await.unwrap();
         assert!(q.bytes() < loaded.bytes());
     }
+}
+
+#[test]
+fn qwen_style_projection_biases_and_plain_qk_norm_match_the_reference() {
+    use ws_runtime::config::Arch;
+    for (name, arch, biased) in [("qwen2", Arch::default(), true), ("qwen3", Arch { qk_norm: true, ..Arch::default() }, false)] {
+        let cfg = Config { arch, rope_interleaved: false, ..tiny_config() };
+        let mut set = random_tensors(&cfg, 55, Scheme::Hf);
+        if biased {
+            let n = Scheme::Hf.names();
+            let mut s = 1u64;
+            for i in 0..cfg.layers {
+                for (suffix, len) in [(n.bq, cfg.q_dim()), (n.bk, cfg.kv_dim()), (n.bv, cfg.kv_dim())] {
+                    let vals: Vec<f32> = (0..len)
+                        .map(|_| {
+                            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+                        })
+                        .collect();
+                    set.tensors.push((n.layer(i, suffix), vec![len as u64], vals));
+                }
+            }
+        }
+        let model = set.model(None, 1);
+        let toks = prompt(11, cfg.vocab, 8);
+        let got = model.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap();
+        let want = reference_logits(&set, &toks);
+        for (p, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(max_abs_diff(g, w) < 3e-3, "{name} position {p}: {}", max_abs_diff(g, w));
+        }
+        if biased {
+            // the biases really matter
+            let plain = TensorSet { cfg: cfg.clone(), scheme: Scheme::Hf, tensors: set.tensors.iter().filter(|t| !t.0.ends_with(".bias")).cloned().collect() };
+            let without = plain.model(None, 1).forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::Last).unwrap().remove(0);
+            assert!(max_abs_diff(&without, got.last().unwrap()) > 1e-2, "biases have no effect");
+        }
+    }
+}
+
+#[test]
+fn qwen_configs_are_recognised() {
+    let q2 = Config::from_hf_json(r#"{"model_type":"qwen2","vocab_size":151936,"hidden_size":896,"num_hidden_layers":24,"num_attention_heads":14,"num_key_value_heads":2,"intermediate_size":4864,"rope_theta":1000000.0,"rms_norm_eps":1e-6,"tie_word_embeddings":true}"#).unwrap();
+    assert_eq!((q2.head_dim, q2.kv_heads, q2.arch.qk_norm, q2.tie_embeddings), (64, 2, false, true));
+    let q3 = Config::from_hf_json(r#"{"model_type":"qwen3","vocab_size":151936,"hidden_size":1024,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"intermediate_size":3072,"rope_theta":1000000.0}"#).unwrap();
+    assert_eq!((q3.head_dim, q3.q_dim(), q3.arch.qk_norm), (128, 2048, true));
 }
