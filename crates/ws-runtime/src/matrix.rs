@@ -1,6 +1,12 @@
 use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
 use ws_quant::kquants::KMatrix;
 
+fn widen_row(src: &[u16], brain: bool, out: &mut [f32]) {
+    for (o, b) in out.iter_mut().zip(src) {
+        *o = widen(*b, brain);
+    }
+}
+
 fn widen(bits: u16, brain: bool) -> f32 {
     if brain { half::bf16::from_bits(bits).to_f32() } else { half::f16::from_bits(bits).to_f32() }
 }
@@ -94,8 +100,7 @@ impl Matrix {
         match self {
             Matrix::F32 { cols, data, .. } => {
                 for (r, o) in out.iter_mut().enumerate() {
-                    let row = &data[(first + r) * cols..(first + r + 1) * cols];
-                    *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
+                    *o = ws_quant::simd::dot(&data[(first + r) * cols..(first + r + 1) * cols], x);
                 }
             }
             Matrix::Quant(q) => q.matvec_rows(x, first, out),
@@ -107,9 +112,10 @@ impl Matrix {
                 lora.add_rows(&t, first, out);
             }
             Matrix::Half { cols, data, brain, .. } => {
+                let mut tmp = vec![0f32; *cols];
                 for (r, o) in out.iter_mut().enumerate() {
-                    let row = &data[(first + r) * cols..(first + r + 1) * cols];
-                    *o = row.iter().zip(x).map(|(w, v)| widen(*w, *brain) * v).sum();
+                    widen_row(&data[(first + r) * cols..(first + r + 1) * cols], *brain, &mut tmp);
+                    *o = ws_quant::simd::dot(&tmp, x);
                 }
             }
         }
@@ -121,8 +127,7 @@ impl Matrix {
                 for b in 0..batch {
                     let x = &xs[b * cols..(b + 1) * cols];
                     for r in 0..n {
-                        let row = &data[(first + r) * cols..(first + r + 1) * cols];
-                        out[b * n + r] = row.iter().zip(x).map(|(a, v)| a * v).sum();
+                        out[b * n + r] = ws_quant::simd::dot(&data[(first + r) * cols..(first + r + 1) * cols], x);
                     }
                 }
             }
@@ -137,11 +142,11 @@ impl Matrix {
                 }
             }
             Matrix::Half { cols, data, brain, .. } => {
-                for b in 0..batch {
-                    let x = &xs[b * cols..(b + 1) * cols];
-                    for r in 0..n {
-                        let row = &data[(first + r) * cols..(first + r + 1) * cols];
-                        out[b * n + r] = row.iter().zip(x).map(|(w, v)| widen(*w, *brain) * v).sum();
+                let mut tmp = vec![0f32; *cols];
+                for r in 0..n {
+                    widen_row(&data[(first + r) * cols..(first + r + 1) * cols], *brain, &mut tmp);
+                    for b in 0..batch {
+                        out[b * n + r] = ws_quant::simd::dot(&tmp, &xs[b * cols..(b + 1) * cols]);
                     }
                 }
             }

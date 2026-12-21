@@ -7,7 +7,6 @@
 //! run a model); the tests pack blocks by an independent route and check the
 //! decoder against the closed-form meaning of the packed fields.
 
-use half::f16;
 
 pub const QK_K: usize = 256;
 
@@ -60,7 +59,7 @@ impl KFormat {
 }
 
 fn h(b: &[u8], at: usize) -> f32 {
-    f16::from_le_bytes([b[at], b[at + 1]]).to_f32()
+    crate::simd::f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
 }
 
 /// The 6-bit scale and minimum of sub-block `j` (0..8) from the 12 packed bytes of Q4_K/Q5_K.
@@ -220,22 +219,11 @@ impl KMatrix {
     pub fn matmul_rows(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
         assert_eq!(xs.len(), batch * self.cols);
         assert_eq!(out.len(), batch * n);
-        let rb = self.format.row_bytes(self.cols);
-        let bb = self.format.block_bytes();
-        let mut tmp = [0f32; QK_K];
-        let mut acc = vec![0f32; batch];
+        let mut row = vec![0f32; self.cols];
         for r in 0..n {
-            acc.iter_mut().for_each(|a| *a = 0.0);
-            let row = &self.data[(first + r) * rb..(first + r + 1) * rb];
-            for (bi, blk) in row.chunks_exact(bb).enumerate() {
-                dequantize_block(self.format, blk, &mut tmp);
-                for (b, a) in acc.iter_mut().enumerate() {
-                    let x = &xs[b * self.cols + bi * QK_K..b * self.cols + (bi + 1) * QK_K];
-                    *a += tmp.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
-                }
-            }
-            for (b, a) in acc.iter().enumerate() {
-                out[b * n + r] = *a;
+            self.dequantize_row(first + r, &mut row);
+            for b in 0..batch {
+                out[b * n + r] = crate::simd::dot(&row, &xs[b * self.cols..(b + 1) * self.cols]);
             }
         }
     }
@@ -244,6 +232,7 @@ impl KMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use half::f16;
 
     struct Lcg(u64);
     impl Lcg {
@@ -494,7 +483,7 @@ mod tests {
                 for row in 0..rows {
                     let mut w = vec![0.0; cols];
                     m.dequantize_row(row, &mut w);
-                    let want: f32 = (0..cols / QK_K).map(|k| (0..QK_K).map(|j| w[k * QK_K + j] * xs[b * cols + k * QK_K + j]).sum::<f32>()).sum();
+                    let want = crate::simd::dot(&w, &xs[b * cols..(b + 1) * cols]);
                     assert_eq!(out[b * rows + row], want, "{fmt:?} row {row} input {b}");
                 }
             }

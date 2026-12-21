@@ -15,6 +15,7 @@ pub mod lowrank;
 pub mod metrics;
 pub mod pipeline;
 pub mod prepack;
+pub mod simd;
 pub mod sparsity;
 pub mod ternary;
 pub mod tournament;

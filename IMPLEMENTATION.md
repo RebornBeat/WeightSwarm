@@ -82,6 +82,14 @@ reciprocity gating, Bloom availability summaries, locality-aware peer ranking; q
 allocation; expert packs; planner, workflow, KV, speculation and foundry
 logic; signed capsules.
 
+**Speed.** Matrix kernels end in one canonical dot product (AVX2+FMA when the
+CPU has it, a portable equivalent otherwise; set `WEIGHTSWARM_NO_SIMD=1` to
+force the portable path) fed by row decoders. On the development machine
+(i5-7200U, one thread) a 4096×4096 matvec went from 20 ms to about 6.5 ms for
+Q8_0 and from 31 ms to about 5 ms for Q4_0 (`cargo test --release -p ws-quant
+--lib bench_matvec -- --ignored --nocapture`). Other formats (K-quants,
+Q5_x) use the portable decoder and are slower; there is no GPU path.
+
 **Unverified against reference outputs.** The runtime's forward pass is checked
 against an independent naive implementation written from the published
 architecture descriptions (Llama, Gemma 1/2/3), and the K-quant and GGUF

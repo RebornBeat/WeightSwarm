@@ -35,7 +35,7 @@ impl Lora {
     /// `t = A·x` for one input vector.
     pub fn project(&self, x: &[f32], t: &mut [f32]) {
         for (k, tk) in t.iter_mut().enumerate() {
-            *tk = self.a[k * self.cols..(k + 1) * self.cols].iter().zip(x).map(|(w, v)| w * v).sum();
+            *tk = ws_quant::simd::dot(&self.a[k * self.cols..(k + 1) * self.cols], x);
         }
     }
 
@@ -43,7 +43,7 @@ impl Lora {
     pub fn add_rows(&self, t: &[f32], first: usize, out: &mut [f32]) {
         for (r, o) in out.iter_mut().enumerate() {
             let brow = &self.b[(first + r) * self.rank..(first + r + 1) * self.rank];
-            *o += self.scale * brow.iter().zip(t).map(|(w, v)| w * v).sum::<f32>();
+            *o += self.scale * ws_quant::simd::dot(brow, t);
         }
     }
 

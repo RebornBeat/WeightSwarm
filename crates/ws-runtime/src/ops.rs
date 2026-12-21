@@ -57,7 +57,7 @@ pub fn rope(x: &mut [f32], heads: usize, head_dim: usize, pos: usize, freqs: &[f
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    ws_quant::simd::dot(a, b)
 }
 
 #[cfg(test)]
