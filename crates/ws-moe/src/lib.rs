@@ -8,6 +8,7 @@ pub mod naming;
 pub mod pack;
 pub mod precision;
 pub mod predict;
+pub mod prune;
 pub mod prefetch;
 pub mod sim;
 

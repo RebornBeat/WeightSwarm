@@ -73,6 +73,7 @@ pub struct Swarm {
     pub ledger: Arc<Ledger>,
     pub shaper: Arc<Shaper>,
     pub lan: Option<Arc<Lan>>,
+    summaries: Arc<crate::source::SummaryBook>,
     fetch_cfg: FetchConfig,
     credential: Option<Credential>,
     provider_ttl: u32,
@@ -105,7 +106,7 @@ impl Swarm {
             Some(l) => Some(Arc::new(Lan::start(identity, node.local_addr().port(), l).await?)),
             None => None,
         };
-        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl, telemetry_enabled: cfg.telemetry_enabled }))
+        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, summaries: Arc::default(), fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl, telemetry_enabled: cfg.telemetry_enabled }))
     }
 
     pub fn contact(&self) -> Contact {
@@ -123,13 +124,28 @@ impl Swarm {
         n
     }
 
+    /// Asks up to `limit` known peers for their availability summaries so
+    /// later fetches try the peers most likely to hold a chunk first.
+    /// Returns how many summaries were learned.
+    pub async fn exchange_summaries(&self, limit: usize) -> usize {
+        let src = SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone());
+        let mut learned = 0;
+        let target = self.node.id().0;
+        for c in self.dht.closest_known(&target, limit + 1) {
+            if c.id != self.node.id() && src.learn_summary(&c).await {
+                learned += 1;
+            }
+        }
+        learned
+    }
+
     /// The fetch sources this swarm offers a provider: LAN first, then WAN.
     pub fn sources(&self) -> Vec<Arc<dyn ObjectSource>> {
         let mut v: Vec<Arc<dyn ObjectSource>> = Vec::new();
         if let Some(lan) = &self.lan {
-            v.push(Arc::new(SwarmSource::lan(self.node.clone(), lan.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone())));
+            v.push(Arc::new(SwarmSource::lan(self.node.clone(), lan.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone())));
         }
-        v.push(Arc::new(SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone())));
+        v.push(Arc::new(SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone())));
         v
     }
 

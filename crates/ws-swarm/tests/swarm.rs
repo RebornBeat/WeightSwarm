@@ -536,3 +536,27 @@ async fn telemetry_is_validated_rate_limited_and_can_be_switched_off() {
     assert!(private.fetch_prior(&tkey("x"), "decode_tps").await.is_err());
     assert!(client.submit_telemetry(&tkey("x"), &ws_telemetry::Measurement::default()).await.is_err(), "an empty measurement is not a report");
 }
+
+#[tokio::test]
+async fn availability_summaries_are_served_and_steer_fetch_order() {
+    let (h1, h2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = spawn(cfg(&h1)).await;
+    let model = install(&seeder, 31, 400_000);
+    let other = spawn(cfg(&h2)).await;
+    other.join(&[seeder.contact()]).await;
+    // the raw protocol: a summary that never hides what the seeder holds
+    let r = other.node.request(&seeder.contact(), &Request::GetSummary).await.unwrap();
+    let Response::Summary(bytes) = r else { panic!("{r:?}") };
+    let s: ws_swarm::bloom::Summary = postcard::from_bytes(&bytes).unwrap();
+    assert!(s.validate());
+    for c in model.manifest.unique_chunk_ids() {
+        assert!(s.may_contain(&c));
+    }
+    assert!(!s.may_contain(&ObjectId::of(b"nobody has this")));
+    // exchanging populates the shared book, and a fetch still works through it
+    assert!(other.exchange_summaries(8).await >= 1);
+    seeder.announce_model(&model.root).await.unwrap();
+    let env = other.pull_manifest(&model.root, None).await.unwrap();
+    let p = WeightProvider::new(env.manifest.clone(), other.sources(), None, ProviderConfig::default()).unwrap();
+    read_all(&p, &model).await;
+}

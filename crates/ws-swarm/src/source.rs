@@ -51,6 +51,9 @@ pub enum Scope {
     Lan { lan: Arc<Lan> },
 }
 
+/// Peer availability summaries, shared by every source a swarm hands out.
+pub type SummaryBook = Mutex<HashMap<NodeId, (Instant, crate::bloom::Summary)>>;
+
 pub struct SwarmSource {
     node: Arc<Node>,
     scope: Scope,
@@ -58,6 +61,7 @@ pub struct SwarmSource {
     ledger: Arc<Ledger>,
     cfg: FetchConfig,
     cache: Mutex<HashMap<ObjectId, (Instant, Vec<ProviderRecord>)>>,
+    summaries: Arc<SummaryBook>,
     name: &'static str,
 }
 
@@ -67,11 +71,11 @@ fn is_hot_failure(r: &Response) -> bool {
 
 impl SwarmSource {
     pub fn wan(node: Arc<Node>, dht: Arc<Dht>, commitments: Arc<CommitmentBook>, ledger: Arc<Ledger>, cfg: FetchConfig) -> Self {
-        SwarmSource { node, scope: Scope::Wan { dht }, commitments, ledger, cfg, cache: Mutex::new(HashMap::new()), name: "swarm" }
+        SwarmSource { node, scope: Scope::Wan { dht }, commitments, ledger, cfg, cache: Mutex::new(HashMap::new()), summaries: Arc::default(), name: "swarm" }
     }
 
     pub fn lan(node: Arc<Node>, lan: Arc<Lan>, commitments: Arc<CommitmentBook>, ledger: Arc<Ledger>, cfg: FetchConfig) -> Self {
-        SwarmSource { node, scope: Scope::Lan { lan }, commitments, ledger, cfg, cache: Mutex::new(HashMap::new()), name: "lan" }
+        SwarmSource { node, scope: Scope::Lan { lan }, commitments, ledger, cfg, cache: Mutex::new(HashMap::new()), summaries: Arc::default(), name: "lan" }
     }
 
     async fn providers(&self, id: &ObjectId) -> Vec<ProviderRecord> {
@@ -103,6 +107,33 @@ impl SwarmSource {
                 recs
             }
         }
+    }
+
+    pub fn with_summaries(mut self, book: Arc<SummaryBook>) -> Self {
+        self.summaries = book;
+        self
+    }
+
+    /// Fetches and remembers a peer's availability summary.
+    pub async fn learn_summary(&self, peer: &Contact) -> bool {
+        let Ok(Response::Summary(bytes)) = self.node.request(peer, &Request::GetSummary).await else { return false };
+        match postcard::from_bytes::<crate::bloom::Summary>(&bytes) {
+            Ok(s) if s.validate() => {
+                self.summaries.lock().unwrap_or_else(|p| p.into_inner()).insert(peer.id, (Instant::now(), s));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Peers whose (possibly stale) summary says they lack the chunk are
+    /// tried last, never skipped: a summary can be out of date, but it is
+    /// right often enough to save most wasted round-trips.
+    fn order_by_summary(&self, ranked: Vec<NodeId>, id: &ObjectId) -> Vec<NodeId> {
+        let sums = self.summaries.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut likely, unlikely): (Vec<NodeId>, Vec<NodeId>) = ranked.into_iter().partition(|n| sums.get(n).is_none_or(|(at, s)| at.elapsed() > Duration::from_secs(600) || s.may_contain(id)));
+        likely.extend(unlikely);
+        likely
     }
 
     /// Forget cached providers for an object (e.g. after repeated failures).
@@ -148,7 +179,7 @@ impl SwarmSource {
     async fn fetch_whole(&self, holders: Vec<Contact>, id: ObjectId, len: u32) -> Option<Bytes> {
         let ids: Vec<NodeId> = holders.iter().map(|c| c.id).collect();
         let by_id: HashMap<NodeId, Contact> = holders.iter().map(|c| (c.id, *c)).collect();
-        let ranked = self.node.peers().rank(&ids);
+        let ranked = self.order_by_summary(self.node.peers().rank(&ids), &id);
         let mut queue = ranked.into_iter().map(|n| by_id[&n]);
         let mut inflight = FuturesUnordered::new();
         let mut launched = 0usize;

@@ -73,6 +73,9 @@ pub enum Request {
     GetManifest { root: ObjectId },
     /// Proof-of-storage: return fragment `index` of `chunk` with its proof.
     Challenge { chunk: ObjectId, index: u16, nonce: [u8; 16] },
+    /// Ask for a compact summary of the chunks this node holds (opaque
+    /// bytes; the swarm layer defines the encoding).
+    GetSummary,
     /// Replicate a whole chunk onto this node (hot-object replication). The
     /// receiver verifies the hash and decides whether it has room.
     PutChunk { id: ObjectId, data: Vec<u8> },
@@ -102,6 +105,7 @@ pub enum Response {
     Providers { records: Vec<ProviderRecord>, closer: Vec<Contact> },
     Ok,
     Chunk(Vec<u8>),
+    Summary(Vec<u8>),
     Fragment(Box<Fragment>),
     Have(Vec<bool>),
     Manifest(Vec<u8>),

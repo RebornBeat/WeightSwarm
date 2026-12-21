@@ -119,6 +119,7 @@ pub struct Service {
     announce_pending: Arc<std::sync::Mutex<std::collections::HashSet<ObjectId>>>,
     pub provider_ttl: u32,
     pub demand: DemandTracker,
+    summary_cache: Mutex<Option<(std::time::Instant, Vec<u8>)>>,
     telemetry: Mutex<ws_telemetry::Aggregator>,
     telemetry_rate: Mutex<std::collections::HashMap<NodeId, (std::time::Instant, u32)>>,
     /// Per-process salt so stored reporter tags are not raw node ids.
@@ -141,7 +142,7 @@ impl Service {
         cfg: ServiceConfig,
     ) -> Self {
         let cfg_min = cfg.telemetry_min_reporters;
-        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default(), telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)), telemetry_rate: Default::default(), telemetry_salt: rand_salt() }
+        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default(), summary_cache: Mutex::new(None), telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)), telemetry_rate: Default::default(), telemetry_salt: rand_salt() }
     }
 
     pub fn attach(&self, node: &Arc<Node>) {
@@ -235,6 +236,30 @@ impl Service {
         self.shaper.wait(class, f.data.len() as u64).await;
         self.ledger.record_served(peer.id, f.data.len() as u64, now_unix());
         Response::Fragment(Box::new(f))
+    }
+
+    /// Our availability summary, rebuilt at most every 30 seconds.
+    async fn summary(&self) -> Response {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        if let Some((at, bytes)) = self.summary_cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && at.elapsed() < TTL
+        {
+            return Response::Summary(bytes.clone());
+        }
+        let store = self.store.clone();
+        let built = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+            let ids: Vec<ObjectId> = store.list_objects().ok()?.into_iter().map(|(i, _, _)| i).collect();
+            let s = crate::bloom::Summary::from_ids(ids.iter(), 0.01);
+            postcard::to_allocvec(&s).ok()
+        })
+        .await;
+        match built {
+            Ok(Some(bytes)) => {
+                *self.summary_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), bytes.clone()));
+                Response::Summary(bytes)
+            }
+            _ => Response::Error("could not build summary".into()),
+        }
     }
 
     fn submit_reports(&self, peer: Peer, reports: Vec<TelemetryReport>) -> Response {
@@ -376,6 +401,7 @@ impl Handler for Service {
                 },
                 Err(e) => Response::Error(e.to_string()),
             },
+            Request::GetSummary => self.summary().await,
             Request::SubmitReports { reports } => self.submit_reports(peer, reports),
             Request::GetPrior { key, metric } => self.prior(key, metric),
             Request::PutChunk { id, data } => self.put_chunk(peer, id, data).await,

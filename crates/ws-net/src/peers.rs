@@ -1,7 +1,7 @@
 //! Per-peer measurements used for source selection.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,24 @@ impl PeerBook {
         })
     }
 
+    /// Like [`score`](Self::score) but with a bonus for peers that share a
+    /// network prefix with `local` (same LAN or provider), which usually
+    /// means fewer hops and cheaper transfer even before any measurement.
+    pub fn score_near(&self, id: &NodeId, local: IpAddr) -> f64 {
+        let base = self.score(id);
+        match self.get(id) {
+            Some(p) => base * (1.0 + 0.5 * locality(local, p.addr.ip())),
+            None => base,
+        }
+    }
+
+    /// Candidates ordered best-first, preferring nearby peers.
+    pub fn rank_near(&self, ids: &[NodeId], local: IpAddr) -> Vec<NodeId> {
+        let mut v: Vec<(f64, NodeId)> = ids.iter().map(|i| (self.score_near(i, local), *i)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.into_iter().map(|x| x.1).collect()
+    }
+
     /// Candidates ordered best-first.
     pub fn rank(&self, ids: &[NodeId]) -> Vec<NodeId> {
         let mut v: Vec<(f64, NodeId)> = ids.iter().map(|i| (self.score(i), *i)).collect();
@@ -113,9 +131,73 @@ impl PeerBook {
     }
 }
 
+/// Closeness of two addresses in `[0, 1]`: the shared leading bits relative
+/// to a /24 (IPv4) or /48 (IPv6) boundary. Loopback and link-local pairs
+/// count as fully local; mixed families share nothing.
+pub fn locality(a: IpAddr, b: IpAddr) -> f64 {
+    fn common(x: &[u8], y: &[u8]) -> u32 {
+        let mut bits = 0;
+        for (p, q) in x.iter().zip(y) {
+            let d = p ^ q;
+            if d == 0 {
+                bits += 8;
+            } else {
+                bits += d.leading_zeros();
+                break;
+            }
+        }
+        bits
+    }
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => {
+            if x.is_loopback() && y.is_loopback() {
+                return 1.0;
+            }
+            (common(&x.octets(), &y.octets()) as f64 / 24.0).min(1.0)
+        }
+        (IpAddr::V6(x), IpAddr::V6(y)) => {
+            if x.is_loopback() && y.is_loopback() {
+                return 1.0;
+            }
+            (common(&x.octets(), &y.octets()) as f64 / 48.0).min(1.0)
+        }
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locality_orders_addresses_by_shared_prefix() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let me = ip("192.168.1.10");
+        assert_eq!(locality(me, ip("192.168.1.77")), 1.0, "same /24");
+        assert!(locality(me, ip("192.168.2.5")) > locality(me, ip("10.0.0.1")));
+        assert!(locality(me, ip("192.168.2.5")) < 1.0);
+        assert_eq!(locality(me, ip("2001:db8::1")), 0.0, "different families");
+        assert_eq!(locality(ip("127.0.0.1"), ip("127.0.0.1")), 1.0);
+        assert!(locality(ip("2001:db8:1::1"), ip("2001:db8:1:5::2")) == 1.0);
+        assert!(locality(ip("2001:db8:1::1"), ip("2001:db8:9::2")) < 1.0);
+    }
+
+    #[test]
+    fn nearby_peers_win_ties_but_not_over_a_much_better_far_peer() {
+        let b = PeerBook::new();
+        let (near, far, fast_far) = (id(1), id(2), id(3));
+        let rtt = Duration::from_millis(20);
+        for _ in 0..4 {
+            b.record_success(near, "192.168.1.20:9".parse().unwrap(), rtt, 1_000_000);
+            b.record_success(far, "8.8.8.8:9".parse().unwrap(), rtt, 1_000_000);
+            b.record_success(fast_far, "9.9.9.9:9".parse().unwrap(), Duration::from_millis(5), 40_000_000);
+        }
+        let me: IpAddr = "192.168.1.10".parse().unwrap();
+        let tie = b.rank_near(&[far, near], me);
+        assert_eq!(tie[0], near, "equal measurements → the neighbour first");
+        assert_eq!(b.rank_near(&[near, fast_far], me)[0], fast_far, "locality is a nudge, not an override");
+        assert_eq!(b.rank_near(&[], me), vec![]);
+    }
 
     fn id(n: u8) -> NodeId {
         NodeId([n; 32])
