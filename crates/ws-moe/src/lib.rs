@@ -2,6 +2,8 @@
 
 pub mod cache;
 pub mod census;
+pub mod domain;
+pub mod hidden;
 pub mod naming;
 pub mod pack;
 pub mod precision;

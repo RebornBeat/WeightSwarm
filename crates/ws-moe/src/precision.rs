@@ -80,6 +80,43 @@ pub fn choose_refinements(stats: &[ExpertStats], budget_bytes: u64, min_mass: f6
     out
 }
 
+/// Admission control for refinement payloads held in a fast tier. Each
+/// refinement's value is how much it improves outputs (`gate mass × relative
+/// residual`, as in [`choose_refinements`]) per byte it occupies; the cache
+/// keeps the best-value-per-byte set and refuses refinements that would only
+/// displace better ones.
+pub struct RefinementCache {
+    inner: crate::cache::ExpertCache<()>,
+}
+
+impl RefinementCache {
+    pub fn new(budget_bytes: u64) -> Self {
+        RefinementCache { inner: crate::cache::ExpertCache::new(budget_bytes) }
+    }
+
+    /// Offers a refinement; returns whether it is now resident.
+    pub fn offer(&mut self, s: &ExpertStats) -> bool {
+        if self.inner.contains(&s.key) {
+            return true;
+        }
+        let value = s.gate_mass * s.residual_rel;
+        matches!(self.inner.insert(s.key, (), s.refinement_bytes.max(1), value, 1.0), crate::cache::Insert::Admitted(_))
+    }
+
+    /// Records that a resident refinement was used (raises its priority).
+    pub fn touch(&mut self, key: &ExpertKey) -> bool {
+        self.inner.get(key).is_some()
+    }
+
+    pub fn contains(&self, key: &ExpertKey) -> bool {
+        self.inner.contains(key)
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.inner.used_bytes()
+    }
+}
+
 /// ‖residual‖/‖weights‖ for a nested expert.
 pub fn residual_rel(weights: &[f32], e: &NestedExpert) -> f64 {
     let base = e.base_weights();
@@ -130,6 +167,24 @@ mod tests {
         assert_eq!(picks, vec![ExpertKey::new(0, 2), ExpertKey::new(0, 0)], "{picks:?}");
         assert!(choose_refinements(&stats, 0, 0.0).is_empty());
         assert_eq!(choose_refinements(&stats, 1 << 30, 0.01).len(), 3, "zero-byte and negligible experts are skipped");
+    }
+
+    #[test]
+    fn the_refinement_cache_keeps_the_best_value_per_byte() {
+        let mk = |e, mass, rel, bytes| ExpertStats { key: ExpertKey::new(0, e), gate_mass: mass, residual_rel: rel, refinement_bytes: bytes };
+        let mut c = RefinementCache::new(3000);
+        assert!(c.offer(&mk(0, 10.0, 0.1, 1000))); // low value
+        assert!(c.offer(&mk(1, 90.0, 0.1, 1000))); // high value
+        assert!(c.offer(&mk(2, 50.0, 0.1, 1000)));
+        assert_eq!(c.used_bytes(), 3000);
+        // a worthless newcomer cannot displace anything
+        assert!(!c.offer(&mk(3, 0.5, 0.1, 1000)));
+        assert!(c.contains(&ExpertKey::new(0, 0)) && c.contains(&ExpertKey::new(0, 1)));
+        // a valuable one evicts the weakest resident, not a strong one
+        assert!(c.offer(&mk(4, 200.0, 0.1, 1000)));
+        assert!(!c.contains(&ExpertKey::new(0, 0)) && c.contains(&ExpertKey::new(0, 1)) && c.contains(&ExpertKey::new(0, 4)));
+        assert!(c.touch(&ExpertKey::new(0, 1)) && !c.touch(&ExpertKey::new(0, 9)));
+        assert!(c.used_bytes() <= 3000);
     }
 
     #[test]
