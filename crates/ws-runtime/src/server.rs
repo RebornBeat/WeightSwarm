@@ -1,0 +1,606 @@
+//! An OpenAI-compatible HTTP server over the engine.
+//!
+//! `POST /v1/completions`, `POST /v1/chat/completions` (with SSE streaming),
+//! `GET /v1/models`, `GET /health` and `GET /metrics`. The HTTP layer is
+//! small and strict: bounded headers and bodies, read timeouts, one request
+//! per connection, optional bearer-token authentication, and a concurrency
+//! limit that answers 503 rather than queueing without bound. Idle engines
+//! are pooled so a chat that extends an earlier conversation reuses the KV
+//! cache of the matching prefix.
+
+use crate::engine::{Engine, GenParams};
+use crate::kv::KvFormat;
+use crate::model::Model;
+use crate::sampler::{Sampler, SamplerConfig};
+use crate::tokenizer::Tokenizer;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc};
+use ws_spec::draft::NgramDrafter;
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub model_name: String,
+    pub max_concurrent: usize,
+    pub max_body_bytes: usize,
+    /// Upper bound on `max_tokens` a client may ask for.
+    pub max_tokens_cap: usize,
+    pub kv: KvFormat,
+    /// Bearer token required on every request except `/health`.
+    pub api_key: Option<String>,
+    /// Use n-gram speculative decoding with this many drafted tokens.
+    pub speculative: Option<usize>,
+    pub read_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig { model_name: "weightswarm".into(), max_concurrent: 4, max_body_bytes: 1 << 20, max_tokens_cap: 4096, kv: KvFormat::F32, api_key: None, speculative: None, read_timeout: Duration::from_secs(10) }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Metrics {
+    pub requests: u64,
+    pub rejected_busy: u64,
+    pub prompt_tokens: u64,
+    pub reused_prefix_tokens: u64,
+    pub generated_tokens: u64,
+}
+
+pub struct Server {
+    model: Arc<Model>,
+    tokenizer: Arc<Tokenizer>,
+    cfg: ServerConfig,
+    /// Exposed so embedders (and tests) can reserve capacity.
+    pub slots: Arc<Semaphore>,
+    pool: Mutex<Vec<Engine>>,
+    counters: [AtomicU64; 5],
+    next_id: AtomicU64,
+}
+
+struct Req {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct ApiError {
+    status: u16,
+    kind: &'static str,
+    message: String,
+}
+
+fn api_err(status: u16, kind: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError { status, kind, message: message.into() }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Releases generated text only once it can no longer change: it holds back
+/// incomplete UTF-8 and any suffix that might still grow into a stop string,
+/// and cuts at the first stop string.
+struct Detok {
+    tok: Arc<Tokenizer>,
+    ids: Vec<u32>,
+    sent: usize,
+    stops: Vec<String>,
+    stopped: bool,
+}
+
+impl Detok {
+    fn new(tok: Arc<Tokenizer>, stops: Vec<String>) -> Detok {
+        Detok { tok, ids: Vec::new(), sent: 0, stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), stopped: false }
+    }
+
+    fn release(&mut self, flush: bool) -> String {
+        let text = self.tok.decode(&self.ids);
+        let mut end = text.len();
+        if let Some(cut) = self.stops.iter().filter_map(|s| text[self.sent.min(text.len())..].find(s.as_str()).map(|p| p + self.sent)).min() {
+            end = cut;
+            self.stopped = true;
+        } else if !flush {
+            // hold back an incomplete character and anything that could become a stop string
+            while end > self.sent && (!text.is_char_boundary(end) || text[..end].ends_with('\u{FFFD}')) {
+                end -= 1;
+            }
+            let longest = self.stops.iter().map(|s| s.len()).max().unwrap_or(0);
+            for k in (1..longest).rev() {
+                if end >= self.sent + k && text.is_char_boundary(end - k) && self.stops.iter().any(|s| s.starts_with(&text[end - k..end])) {
+                    end -= k;
+                    break;
+                }
+            }
+        }
+        if end <= self.sent {
+            return String::new();
+        }
+        let out = text[self.sent..end].to_string();
+        self.sent = end;
+        out
+    }
+
+    fn push(&mut self, id: u32) -> String {
+        self.ids.push(id);
+        self.release(false)
+    }
+
+    fn finish(&mut self) -> String {
+        self.release(true)
+    }
+}
+
+struct Params {
+    max_tokens: usize,
+    sampler: SamplerConfig,
+    stop: Vec<String>,
+    stream: bool,
+}
+
+fn parse_params(v: &Value, cap: usize, default_max: usize) -> std::result::Result<Params, ApiError> {
+    let bad = |m: &str| Err(api_err(400, "invalid_request_error", m));
+    let num = |k: &str| v.get(k).filter(|x| !x.is_null());
+    let max_tokens = match num("max_tokens") {
+        None => default_max.min(cap),
+        Some(x) => match x.as_u64() {
+            Some(n) if n >= 1 => (n as usize).min(cap),
+            _ => return bad("max_tokens must be a positive integer"),
+        },
+    };
+    let temperature = match num("temperature") {
+        None => 0.8,
+        Some(x) => match x.as_f64() {
+            Some(t) if (0.0..=5.0).contains(&t) => t as f32,
+            _ => return bad("temperature must be between 0 and 5"),
+        },
+    };
+    let top_p = match num("top_p") {
+        None => 1.0,
+        Some(x) => match x.as_f64() {
+            Some(p) if p > 0.0 && p <= 1.0 => p as f32,
+            _ => return bad("top_p must be in (0, 1]"),
+        },
+    };
+    let top_k = match num("top_k") {
+        None => 0,
+        Some(x) => match x.as_u64() {
+            Some(k) => k as usize,
+            None => return bad("top_k must be a non-negative integer"),
+        },
+    };
+    let seed = match num("seed") {
+        None => 0,
+        Some(x) => match x.as_u64() {
+            Some(s) => s,
+            None => return bad("seed must be a non-negative integer"),
+        },
+    };
+    let stop = match num("stop") {
+        None => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) if a.len() <= 4 && a.iter().all(|x| x.is_string()) => a.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect(),
+        _ => return bad("stop must be a string or an array of at most 4 strings"),
+    };
+    let stream = match num("stream") {
+        None => false,
+        Some(x) => match x.as_bool() {
+            Some(b) => b,
+            None => return bad("stream must be a boolean"),
+        },
+    };
+    Ok(Params { max_tokens, sampler: SamplerConfig { temperature, top_k, top_p, repetition_penalty: 1.0, seed }, stop, stream })
+}
+
+enum Event {
+    Text(String),
+    Done { finish: &'static str, prompt_tokens: usize, completion_tokens: usize },
+    Failed(String),
+}
+
+impl Server {
+    pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, cfg: ServerConfig) -> Arc<Server> {
+        let slots = Arc::new(Semaphore::new(cfg.max_concurrent.max(1)));
+        Arc::new(Server { model, tokenizer, cfg, slots, pool: Mutex::new(Vec::new()), counters: Default::default(), next_id: AtomicU64::new(1) })
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        let c = |i: usize| self.counters[i].load(Ordering::Relaxed);
+        Metrics { requests: c(0), rejected_busy: c(1), prompt_tokens: c(2), reused_prefix_tokens: c(3), generated_tokens: c(4) }
+    }
+
+    fn bump(&self, i: usize, n: u64) {
+        self.counters[i].fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn stop_ids(&self) -> Vec<u32> {
+        ["<|endoftext|>", "</s>", "<|im_end|>", "<|eot_id|>"].iter().filter_map(|s| self.tokenizer.token_id(s)).collect()
+    }
+
+    /// Takes the idle engine whose context shares the longest prefix with `prompt`.
+    fn checkout(&self, prompt: &[u32]) -> Engine {
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let best = pool.iter().enumerate().map(|(i, e)| (e.tokens().iter().zip(prompt).take_while(|(a, b)| a == b).count(), i)).max();
+        match best {
+            Some((n, i)) if n > 0 => pool.swap_remove(i),
+            _ => match pool.pop() {
+                Some(e) => e,
+                None => Engine::new(self.model.clone(), self.cfg.kv),
+            },
+        }
+    }
+
+    fn checkin(&self, e: Engine) {
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        pool.push(e);
+        let cap = self.cfg.max_concurrent.max(1);
+        while pool.len() > cap {
+            pool.remove(0);
+        }
+    }
+
+    /// Runs generation on a blocking thread, sending text events as they become safe to release.
+    fn spawn_generation(self: &Arc<Self>, prompt: Vec<u32>, p: Params, permit: tokio::sync::OwnedSemaphorePermit) -> mpsc::Receiver<Event> {
+        let (tx, rx) = mpsc::channel::<Event>(64);
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut engine = me.checkout(&prompt);
+            let mut sampler = Sampler::new(p.sampler.clone());
+            let stop_ids = me.stop_ids();
+            let params = GenParams { max_new: p.max_tokens, stop: stop_ids.clone() };
+            let mut detok = Detok::new(me.tokenizer.clone(), p.stop.clone());
+            let mut hit_stop_token = false;
+            let mut completion = 0usize;
+            let before = engine.stats.clone();
+            let mut on_token = |t: u32| -> bool {
+                completion += 1;
+                if stop_ids.contains(&t) {
+                    hit_stop_token = true;
+                    return false;
+                }
+                let piece = detok.push(t);
+                if !piece.is_empty() && tx.blocking_send(Event::Text(piece)).is_err() {
+                    return false; // the client went away
+                }
+                !detok.stopped
+            };
+            let result = match me.cfg.speculative {
+                Some(g) => engine.generate_speculative_streaming(&prompt, &params, &mut sampler, &mut NgramDrafter::default(), g.max(1), &mut on_token),
+                None => engine.generate_streaming(&prompt, &params, &mut sampler, &mut on_token),
+            };
+            let generated = result.as_ref().map(|r| r.len()).unwrap_or(0);
+            let ended_on_stop = hit_stop_token || detok.stopped;
+            let tail = detok.finish();
+            let s = &engine.stats;
+            me.bump(2, (s.prompt_tokens - before.prompt_tokens) as u64);
+            me.bump(3, (s.reused_prefix - before.reused_prefix) as u64);
+            me.bump(4, (s.generated - before.generated) as u64);
+            let _ = match result {
+                Ok(_) => {
+                    if !tail.is_empty() {
+                        let _ = tx.blocking_send(Event::Text(tail));
+                    }
+                    let finish = if ended_on_stop || generated < p.max_tokens && generated < me.model.cfg.max_seq { "stop" } else { "length" };
+                    tx.blocking_send(Event::Done { finish, prompt_tokens: prompt.len(), completion_tokens: completion })
+                }
+                Err(e) => tx.blocking_send(Event::Failed(e.to_string())),
+            };
+            me.checkin(engine);
+        });
+        rx
+    }
+
+    fn chat_prompt(&self, messages: &[Value]) -> std::result::Result<String, ApiError> {
+        let chatml = self.tokenizer.token_id("<|im_start|>").is_some();
+        let mut out = String::new();
+        for m in messages {
+            let (Some(role), Some(content)) = (m.get("role").and_then(|r| r.as_str()), m.get("content").and_then(|c| c.as_str())) else {
+                return Err(api_err(400, "invalid_request_error", "every message needs a string 'role' and 'content'"));
+            };
+            if !matches!(role, "system" | "user" | "assistant") {
+                return Err(api_err(400, "invalid_request_error", format!("unsupported role '{role}'")));
+            }
+            if chatml {
+                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+            } else {
+                let name = match role {
+                    "system" => "System",
+                    "user" => "User",
+                    _ => "Assistant",
+                };
+                out.push_str(&format!("{name}: {content}\n"));
+            }
+        }
+        out.push_str(if chatml { "<|im_start|>assistant\n" } else { "Assistant:" });
+        Ok(out)
+    }
+
+    async fn handle(self: &Arc<Self>, req: Req, stream: &mut TcpStream) -> std::result::Result<(), ApiError> {
+        let path = req.path.split('?').next().unwrap_or("");
+        if path != "/health"
+            && let Some(key) = &self.cfg.api_key
+        {
+            let given = req.headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.as_str()).unwrap_or("");
+            if !constant_time_eq(given.strip_prefix("Bearer ").unwrap_or("").as_bytes(), key.as_bytes()) {
+                return Err(api_err(401, "authentication_error", "missing or invalid API key"));
+            }
+        }
+        match (req.method.as_str(), path) {
+            ("GET", "/health") => {
+                write_json(stream, 200, &json!({"status": "ok"})).await;
+                Ok(())
+            }
+            ("GET", "/v1/models") => {
+                write_json(stream, 200, &json!({"object": "list", "data": [{"id": self.cfg.model_name, "object": "model", "owned_by": "weightswarm"}]})).await;
+                Ok(())
+            }
+            ("GET", "/metrics") => {
+                let m = self.metrics();
+                write_json(stream, 200, &json!({"requests": m.requests, "rejected_busy": m.rejected_busy, "prompt_tokens": m.prompt_tokens, "reused_prefix_tokens": m.reused_prefix_tokens, "generated_tokens": m.generated_tokens})).await;
+                Ok(())
+            }
+            ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
+                let chat = path.ends_with("chat/completions");
+                let v: Value = serde_json::from_slice(&req.body).map_err(|e| api_err(400, "invalid_request_error", format!("invalid JSON: {e}")))?;
+                let params = parse_params(&v, self.cfg.max_tokens_cap, 256)?;
+                let prompt_text = if chat {
+                    let msgs = v.get("messages").and_then(|m| m.as_array()).filter(|m| !m.is_empty()).ok_or_else(|| api_err(400, "invalid_request_error", "'messages' must be a non-empty array"))?;
+                    self.chat_prompt(msgs)?
+                } else {
+                    v.get("prompt").and_then(|p| p.as_str()).ok_or_else(|| api_err(400, "invalid_request_error", "'prompt' must be a string"))?.to_string()
+                };
+                let prompt = self.tokenizer.encode(&prompt_text);
+                if prompt.is_empty() {
+                    return Err(api_err(400, "invalid_request_error", "the prompt is empty"));
+                }
+                if let Some(t) = prompt.iter().find(|t| **t as usize >= self.model.cfg.vocab) {
+                    return Err(api_err(400, "invalid_request_error", format!("tokenizer id {t} is outside the model vocabulary (tokenizer and model do not match)")));
+                }
+                let room = self.model.cfg.max_seq.saturating_sub(prompt.len() + 1);
+                if room == 0 {
+                    return Err(api_err(400, "invalid_request_error", format!("the prompt of {} tokens does not fit the context window of {}", prompt.len(), self.model.cfg.max_seq)));
+                }
+                let mut params = params;
+                params.max_tokens = params.max_tokens.min(room);
+                let permit = match self.slots.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        self.bump(1, 1);
+                        return Err(api_err(503, "overloaded", "the server is at capacity; retry shortly"));
+                    }
+                };
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let streaming = params.stream;
+                let mut rx = self.spawn_generation(prompt, params, permit);
+                let model = self.cfg.model_name.clone();
+                if streaming {
+                    write_head(stream, 200, &[("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("transfer-encoding", "chunked")]).await;
+                    let chunk = |delta: Value, finish: Value| {
+                        if chat {
+                            json!({"id": format!("chatcmpl-{id}"), "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+                        } else {
+                            json!({"id": format!("cmpl-{id}"), "object": "text_completion", "created": created, "model": model, "choices": [{"index": 0, "text": delta.get("content").cloned().unwrap_or(json!("")), "finish_reason": finish}]})
+                        }
+                    };
+                    if chat && !send_sse(stream, &chunk(json!({"role": "assistant"}), Value::Null)).await {
+                        return Ok(());
+                    }
+                    while let Some(ev) = rx.recv().await {
+                        let ok = match ev {
+                            Event::Text(t) => send_sse(stream, &chunk(json!({"content": t}), Value::Null)).await,
+                            Event::Done { finish, .. } => send_sse(stream, &chunk(json!({}), json!(finish))).await,
+                            Event::Failed(m) => send_sse(stream, &json!({"error": {"message": m, "type": "server_error"}})).await,
+                        };
+                        if !ok {
+                            return Ok(()); // dropping rx cancels generation
+                        }
+                    }
+                    let _ = stream.write_all(b"13\r\ndata: [DONE]\n\n\r\n0\r\n\r\n").await;
+                    Ok(())
+                } else {
+                    let mut text = String::new();
+                    let (mut finish, mut pt, mut ct) = ("length", 0, 0);
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            Event::Text(t) => text.push_str(&t),
+                            Event::Done { finish: f, prompt_tokens, completion_tokens } => (finish, pt, ct) = (f, prompt_tokens, completion_tokens),
+                            Event::Failed(m) => return Err(api_err(500, "server_error", m)),
+                        }
+                    }
+                    let usage = json!({"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct});
+                    let body = if chat {
+                        json!({"id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": created, "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}], "usage": usage})
+                    } else {
+                        json!({"id": format!("cmpl-{id}"), "object": "text_completion", "created": created, "model": model, "choices": [{"index": 0, "text": text, "finish_reason": finish}], "usage": usage})
+                    };
+                    write_json(stream, 200, &body).await;
+                    Ok(())
+                }
+            }
+            (_, "/health" | "/v1/models" | "/metrics" | "/v1/completions" | "/v1/chat/completions") => Err(api_err(405, "invalid_request_error", "method not allowed")),
+            _ => Err(api_err(404, "invalid_request_error", format!("no such endpoint: {path}"))),
+        }
+    }
+
+    async fn connection(self: Arc<Self>, mut stream: TcpStream) {
+        let req = match tokio::time::timeout(self.cfg.read_timeout, read_request(&mut stream, self.cfg.max_body_bytes)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return write_error(&mut stream, e).await,
+            Err(_) => return write_error(&mut stream, api_err(408, "invalid_request_error", "timed out reading the request")).await,
+        };
+        self.bump(0, 1);
+        if let Err(e) = self.handle(req, &mut stream).await {
+            write_error(&mut stream, e).await;
+        }
+        let _ = stream.shutdown().await;
+    }
+}
+
+async fn read_request(s: &mut TcpStream, max_body: usize) -> std::result::Result<Req, ApiError> {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let head_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(api_err(413, "invalid_request_error", "request headers are too large"));
+        }
+        let mut tmp = [0u8; 2048];
+        let n = s.read(&mut tmp).await.map_err(|e| api_err(400, "invalid_request_error", e.to_string()))?;
+        if n == 0 {
+            return Err(api_err(400, "invalid_request_error", "connection closed before a full request arrived"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| api_err(400, "invalid_request_error", "headers are not valid UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (method, path, version) = (first.next().unwrap_or(""), first.next().unwrap_or(""), first.next().unwrap_or(""));
+    if method.is_empty() || !path.starts_with('/') || !version.starts_with("HTTP/1.") {
+        return Err(api_err(400, "invalid_request_error", "malformed request line"));
+    }
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))).collect();
+    if headers.iter().any(|(k, _)| k == "transfer-encoding") {
+        return Err(api_err(411, "invalid_request_error", "chunked request bodies are not supported; send Content-Length"));
+    }
+    let len = match headers.iter().find(|(k, _)| k == "content-length") {
+        Some((_, v)) => v.parse::<usize>().map_err(|_| api_err(400, "invalid_request_error", "bad Content-Length"))?,
+        None => 0,
+    };
+    if len > max_body {
+        return Err(api_err(413, "invalid_request_error", format!("body of {len} bytes exceeds the {max_body} byte limit")));
+    }
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let mut tmp = vec![0u8; (len - body.len()).min(64 * 1024)];
+        let n = s.read(&mut tmp).await.map_err(|e| api_err(400, "invalid_request_error", e.to_string()))?;
+        if n == 0 {
+            return Err(api_err(400, "invalid_request_error", "connection closed mid-body"));
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    Ok(Req { method: method.to_string(), path: path.to_string(), headers, body })
+}
+
+async fn write_head(s: &mut TcpStream, status: u16, headers: &[(&str, &str)]) {
+    let mut h = format!("HTTP/1.1 {status} {}\r\nconnection: close\r\n", reason(status));
+    for (k, v) in headers {
+        h.push_str(&format!("{k}: {v}\r\n"));
+    }
+    h.push_str("\r\n");
+    let _ = s.write_all(h.as_bytes()).await;
+}
+
+async fn write_json(s: &mut TcpStream, status: u16, v: &Value) {
+    let body = v.to_string();
+    write_head(s, status, &[("content-type", "application/json"), ("content-length", &body.len().to_string())]).await;
+    let _ = s.write_all(body.as_bytes()).await;
+}
+
+async fn write_error(s: &mut TcpStream, e: ApiError) {
+    let body = json!({"error": {"message": e.message, "type": e.kind}}).to_string();
+    let mut extra: Vec<(&str, String)> = vec![("content-type", "application/json".into()), ("content-length", body.len().to_string())];
+    if e.status == 503 {
+        extra.push(("retry-after", "1".into()));
+    }
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    write_head(s, e.status, &refs).await;
+    let _ = s.write_all(body.as_bytes()).await;
+    let _ = s.shutdown().await;
+}
+
+/// One server-sent event as an HTTP chunk. Returns false when the peer is gone.
+async fn send_sse(s: &mut TcpStream, v: &Value) -> bool {
+    let payload = format!("data: {v}\n\n");
+    let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
+    s.write_all(frame.as_bytes()).await.is_ok()
+}
+
+/// Accepts connections until `shutdown` resolves, then lets in-flight
+/// requests finish (up to 30 s).
+pub async fn serve(listener: TcpListener, server: Arc<Server>, shutdown: impl Future<Output = ()>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                if let Ok((stream, _)) = accepted {
+                    tasks.spawn(server.clone().connection(stream));
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(30), async { while tasks.join_next().await.is_some() {} }).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tok() -> Arc<Tokenizer> {
+        Arc::new(Tokenizer::train(&"the quick brown fox jumps over the lazy dog. ".repeat(20), 300, &[]).unwrap())
+    }
+
+    fn run(stops: &[&str], text: &str) -> (String, bool) {
+        let t = tok();
+        let mut d = Detok::new(t.clone(), stops.iter().map(|s| s.to_string()).collect());
+        let mut out = String::new();
+        for id in t.encode(text) {
+            out.push_str(&d.push(id));
+            if d.stopped {
+                break;
+            }
+        }
+        out.push_str(&d.finish());
+        (out, d.stopped)
+    }
+
+    #[test]
+    fn text_streams_through_unchanged_without_stops() {
+        assert_eq!(run(&[], "the quick brown fox"), ("the quick brown fox".to_string(), false));
+        assert_eq!(run(&[], "ünïcödé 日本語 🙂"), ("ünïcödé 日本語 🙂".to_string(), false), "multi-byte characters split across tokens are held until complete");
+    }
+
+    #[test]
+    fn stop_strings_cut_the_output_and_never_leak_partially() {
+        assert_eq!(run(&["fox"], "the quick brown fox jumps"), ("the quick brown ".to_string(), true));
+        assert_eq!(run(&["lazy dog"], "over the lazy dog."), ("over the ".to_string(), true), "a stop string spanning several tokens");
+        // a prefix of a stop string that never completes is released at the end
+        assert_eq!(run(&["foxes"], "the quick brown fox"), ("the quick brown fox".to_string(), false));
+        assert_eq!(run(&["a", "the"], "the end"), (String::new(), true), "earliest stop wins; nothing before it to send");
+    }
+
+    #[test]
+    fn constant_time_comparison() {
+        assert!(constant_time_eq(b"secret", b"secret") && !constant_time_eq(b"secret", b"secreT") && !constant_time_eq(b"a", b"ab"));
+    }
+}

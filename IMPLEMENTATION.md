@@ -26,6 +26,7 @@ covered by `cargo test --workspace` and `cargo clippy --workspace
 | `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management, serving scheduler (chunked prefill, SLO-aware admission) with a simulator |
 | `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override; NUMA/PCIe topology, RAPL energy metering, exact multi-GPU partitioning, model cascades |
 | `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
+| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, OpenAI-compatible HTTP server with streaming and engine pooling. Verified against an independent naive reference implementation |
 | `ws-cli` | The `weightswarm` binary |
 
 ## Using it
@@ -42,6 +43,10 @@ weightswarm list | show | verify | export | tensor | bench | gc
 weightswarm node --listen 0.0.0.0:7447 --seed <id>@host:7447 --lan   # serve and help other peers
 weightswarm pull <manifest-root> --seed <id>@host:7447               # fetch a model from peers
 weightswarm publish llama3@f16 --seed … --k 4 --n 8 --sign key       # erasure-code and diffuse
+
+# run models (CPU)
+weightswarm run <ref> --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
+weightswarm serve <ref> --addr 127.0.0.1:8080 [--api-key K]   # OpenAI-compatible API
 
 # acceleration
 weightswarm probe                                                     # what this machine can do

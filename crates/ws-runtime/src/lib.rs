@@ -15,6 +15,7 @@ pub mod matrix;
 pub mod model;
 pub mod ops;
 pub mod sampler;
+pub mod server;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tokenizer;

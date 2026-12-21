@@ -156,6 +156,34 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Serve a stored Llama-family model over an OpenAI-compatible HTTP API.
+    Serve {
+        reference: String,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// Require `Authorization: Bearer <key>` (also read from WEIGHTSWARM_API_KEY).
+        #[arg(long, env = "WEIGHTSWARM_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// Model name reported by /v1/models.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        max_concurrent: usize,
+        #[arg(long, default_value = "f32")]
+        kv: String,
+        #[arg(long)]
+        speculative: Option<usize>,
+        #[arg(long)]
+        heads: Option<usize>,
+        #[arg(long)]
+        quantize: Option<String>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Compressed differences between a fine-tune and its base.
     Delta {
         #[command(subcommand)]
@@ -929,6 +957,12 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads }).await?;
+        }
+
+        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads } }).await?;
         }
 
         Cmd::Delta { cmd } => match cmd {

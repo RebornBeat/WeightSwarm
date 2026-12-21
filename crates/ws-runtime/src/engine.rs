@@ -81,6 +81,13 @@ impl Engine {
 
     /// Plain autoregressive generation.
     pub fn generate(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler) -> Result<Vec<u32>> {
+        self.generate_streaming(prompt, params, sampler, &mut |_| true)
+    }
+
+    /// Like [`generate`](Self::generate) but reports each token as it is
+    /// produced; returning `false` from `on_token` stops generation (e.g. the
+    /// client went away).
+    pub fn generate_streaming(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Vec<u32>> {
         self.prepare(prompt)?;
         let mut out = Vec::new();
         while out.len() < params.max_new && self.room() > 0 {
@@ -91,7 +98,7 @@ impl Engine {
             self.tokens.push(t);
             out.push(t);
             self.stats.generated += 1;
-            if params.stop.contains(&t) {
+            if params.stop.contains(&t) || !on_token(t) {
                 break;
             }
         }
@@ -102,6 +109,12 @@ impl Engine {
     /// model checks them all in one pass, and exact verification keeps the
     /// output distributed as if the model had sampled alone.
     pub fn generate_speculative(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, drafter: &mut dyn Drafter, gamma: usize) -> Result<Vec<u32>> {
+        self.generate_speculative_streaming(prompt, params, sampler, drafter, gamma, &mut |_| true)
+    }
+
+    /// Speculative generation with a per-token callback (see
+    /// [`generate_streaming`](Self::generate_streaming)).
+    pub fn generate_speculative_streaming(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, drafter: &mut dyn Drafter, gamma: usize, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Vec<u32>> {
         self.prepare(prompt)?;
         let vocab = self.model.cfg.vocab;
         let greedy = sampler.cfg.temperature <= 0.0;
@@ -133,7 +146,7 @@ impl Engine {
                 self.tokens.push(t);
                 out.push(t);
                 self.stats.generated += 1;
-                if params.stop.contains(&t) || out.len() >= params.max_new {
+                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
                     self.cache.truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
                 }

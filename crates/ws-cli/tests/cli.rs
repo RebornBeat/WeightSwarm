@@ -769,3 +769,56 @@ fn run_generates_text_from_a_stored_llama_model() {
     assert!(e.fail(&["run", "tiny", "--prompt", "x", "--kv", "bogus"]).contains("--kv"));
     assert!(e.fail(&["run", "tiny", "--prompt", "x", "--quantize", "q9_9"]).contains("unknown quantization"));
 }
+
+#[test]
+fn serve_answers_openai_style_requests_for_a_stored_model() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let corpus = "the quick brown fox jumps over the lazy dog. ".repeat(12);
+    let tok = ws_runtime::Tokenizer::train(&corpus, 180, &["<|endoftext|>"]).unwrap();
+    let cfg = ws_runtime::Config { vocab: tok.vocab_size(), ..tiny_config() };
+    let dir = e.work.path().join("llama-serve");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), random_tensors(&cfg, 6, Scheme::Hf).safetensors("F32")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(r#"{{"vocab_size":{},"hidden_size":{},"num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},"intermediate_size":{}}}"#, cfg.vocab, cfg.dim, cfg.layers, cfg.heads, cfg.kv_heads, cfg.ffn),
+    )
+    .unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "srv", "--revision", "r1"]);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .arg("--home")
+        .arg(e.home.path())
+        .args(["serve", "srv", "--addr", "127.0.0.1:0", "--api-key", "k3y", "--name", "tiny-test"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let addr = loop {
+        let l = lines.next().expect("server printed its address").unwrap();
+        if let Some(rest) = l.strip_prefix("listening   http://") {
+            break rest.split_whitespace().next().unwrap().to_string();
+        }
+    };
+    let http = |req: String| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let body = r#"{"prompt":"the quick","max_tokens":6,"temperature":0}"#;
+    let post = |auth: &str| http(format!("POST /v1/completions HTTP/1.1\r\nhost: x\r\n{auth}content-length: {}\r\n\r\n{body}", body.len()));
+    assert!(post("").starts_with("HTTP/1.1 401"));
+    let ok = post("authorization: Bearer k3y\r\n");
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("\"model\":\"tiny-test\"") && ok.contains("text_completion"), "{ok}");
+    assert!(http("GET /health HTTP/1.1\r\nhost: x\r\n\r\n".into()).starts_with("HTTP/1.1 200"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
