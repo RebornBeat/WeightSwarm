@@ -29,11 +29,15 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
     let norm = |x: &[f32], w: &[f32]| norm_with(x, w, c.norm_eps, plus);
     let plain = |x: &[f32]| -> Vec<f32> { norm_with(x, &vec![1.0; x.len()], c.norm_eps, 0.0) };
     let post_eps = a.post_norm_eps.unwrap_or(c.norm_eps);
+    let rd = a.rotary_dim.unwrap_or(c.head_dim);
+    let lr_factors: Option<Vec<f32>> = a.longrope.as_ref().map(|l| if c.max_seq > l.original_max_position { l.long.clone() } else { l.short.clone() });
+    let mscale = a.longrope.as_ref().map_or(1.0, |l| l.attention_factor);
     let rope = |v: &mut [f32], heads: usize, pos: usize, theta_base: f32, factor: f32| {
         for h in 0..heads {
-            for i in 0..c.head_dim / 2 {
-                let theta = pos as f32 / factor * theta_base.powf(-2.0 * i as f32 / c.head_dim as f32);
-                let (p, q) = if c.rope_interleaved { (2 * i, 2 * i + 1) } else { (i, i + c.head_dim / 2) };
+            for i in 0..rd / 2 {
+                let div = lr_factors.as_ref().map_or(1.0, |f| f[i]);
+                let theta = pos as f32 / factor * theta_base.powf(-2.0 * i as f32 / rd as f32) / div;
+                let (p, q) = if c.rope_interleaved { (2 * i, 2 * i + 1) } else { (i, i + rd / 2) };
                 let (x0, x1) = (v[h * c.head_dim + p], v[h * c.head_dim + q]);
                 v[h * c.head_dim + p] = x0 * theta.cos() - x1 * theta.sin();
                 v[h * c.head_dim + q] = x0 * theta.sin() + x1 * theta.cos();
@@ -102,6 +106,8 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
             if use_rope {
                 rope(&mut q, c.heads, pos, base, factor);
                 rope(&mut k, c.kv_heads, pos, base, factor);
+                q.iter_mut().for_each(|x| *x *= mscale);
+                k.iter_mut().for_each(|x| *x *= mscale);
             }
             gate_in.push(h.clone());
             qs.push(q);
@@ -897,4 +903,80 @@ fn a_muse_glimmer_config_json_maps_onto_the_architecture() {
     assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && a.is_local(4) && !a.is_local(7));
     assert_eq!(a.rope_layers.as_ref().unwrap(), &vec![true, true, true, false, true, true, true, false]);
     assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
+}
+
+#[test]
+fn partial_rotary_and_longrope_match_the_reference_and_the_context_picks_the_factor_set() {
+    use ws_runtime::config::{Arch, LongRope};
+    let half = 4; // rotary_dim 8 of head_dim 16
+    let lr = LongRope { short: (0..half).map(|i| 1.0 + 0.1 * i as f32).collect(), long: (0..half).map(|i| 2.0 + 0.5 * i as f32).collect(), original_max_position: 100, attention_factor: 1.17 };
+    let base = Config { arch: Arch { rotary_dim: Some(8), longrope: Some(lr.clone()), ..Arch::default() }, ..tiny_config() };
+    let toks = prompt(13, base.vocab, 31);
+    let mut outs = Vec::new();
+    for max_seq in [64usize, 200] {
+        // 64 <= original (short factors), 200 > original (long factors)
+        let cfg = Config { max_seq, ..base.clone() };
+        let set = random_tensors(&cfg, 71, Scheme::Hf);
+        let got = set.model(None, 1).forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap();
+        let want = reference_logits(&set, &toks);
+        for (p, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(max_abs_diff(g, w) < 3e-3, "max_seq {max_seq} position {p}: {}", max_abs_diff(g, w));
+        }
+        outs.push(got.last().unwrap().clone());
+    }
+    assert!(max_abs_diff(&outs[0], &outs[1]) > 1e-3, "the configured context must select different factors");
+}
+
+#[tokio::test]
+async fn fused_qkv_and_gate_up_tensors_load_like_separate_ones() {
+    let cfg = tiny_config();
+    let set = random_tensors(&cfg, 83, Scheme::Hf);
+    let n = Scheme::Hf.names();
+    // fuse q|k|v and gate|up row-wise, the way Phi-3 stores them
+    let mut fused = TensorSet { cfg: cfg.clone(), scheme: Scheme::Hf, tensors: Vec::new() };
+    for (name, shape, vals) in &set.tensors {
+        let is = |suffix: &str| (0..cfg.layers).any(|i| *name == n.layer(i, suffix));
+        if is(n.k) || is(n.v) || is(n.up) {
+            continue;
+        }
+        if let Some(i) = (0..cfg.layers).find(|i| *name == n.layer(*i, n.q)) {
+            let mut v = vals.clone();
+            v.extend(set.get(&n.layer(i, n.k)));
+            v.extend(set.get(&n.layer(i, n.v)));
+            fused.tensors.push((n.layer(i, n.qkv), vec![(cfg.q_dim() + 2 * cfg.kv_dim()) as u64, cfg.dim as u64], v));
+        } else if let Some(i) = (0..cfg.layers).find(|i| *name == n.layer(*i, n.gate)) {
+            let mut v = vals.clone();
+            v.extend(set.get(&n.layer(i, n.up)));
+            fused.tensors.push((n.layer(i, n.gate_up), vec![(2 * cfg.ffn) as u64, cfg.dim as u64], v));
+        } else {
+            fused.tensors.push((name.clone(), shape.clone(), vals.clone()));
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let store = ws_store::ObjectStore::open(home.path().join("store")).unwrap();
+    let dir = home.path().join("phi");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), fused.safetensors("F32")).unwrap();
+    let provider = provider_for(&store, &dir, "phi");
+    let streamed = load_model(&provider, &cfg, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.unwrap();
+    let direct = set.model(None, 1);
+    let toks = prompt(9, cfg.vocab, 4);
+    assert_eq!(
+        streamed.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap(),
+        direct.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap()
+    );
+    // a wrong row count is reported, not mis-sliced
+    let small = Config { heads: 2, ..cfg.clone() };
+    assert!(load_model(&provider, &small, &LoadOptions { quantize: None, threads: 1, adapter: None }).await.is_err());
+}
+
+#[test]
+fn phi3_configs_parse_longrope_and_partial_rotary() {
+    let c = Config::from_hf_json(r#"{"model_type":"phi3","vocab_size":32064,"hidden_size":16,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":32,"max_position_embeddings":131072,"original_max_position_embeddings":4096,
+        "rope_scaling":{"type":"su","short_factor":[1.0,1.1],"long_factor":[2.0,2.1]},"partial_rotary_factor":0.5}"#).unwrap();
+    let lr = c.arch.longrope.as_ref().unwrap();
+    assert_eq!((lr.short.len(), lr.original_max_position), (2, 4096));
+    assert!((lr.attention_factor - (1.0f32 + (32f32).ln() / (4096f32).ln()).sqrt()).abs() < 1e-5);
+    assert_eq!(c.arch.rotary_dim, Some(2));
+    assert!(Config::from_hf_json(r#"{"model_type":"phi3","vocab_size":10,"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":4,"intermediate_size":8,"rope_scaling":{"type":"yarn"}}"#).is_err());
 }

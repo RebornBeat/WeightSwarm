@@ -52,10 +52,12 @@ pub fn rope_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
 
 /// Rotates every head of `x` (`heads × head_dim`) to position `pos`.
 pub fn rope(x: &mut [f32], heads: usize, head_dim: usize, pos: usize, freqs: &[f32], interleaved: bool) {
-    let half = head_dim / 2;
+    // `freqs.len()` pairs are rotated; when it is less than `head_dim / 2` only the first
+    // `2 * freqs.len()` dimensions of each head rotate (partial rotary embeddings)
+    let half = if interleaved { head_dim / 2 } else { freqs.len().min(head_dim / 2) };
     for h in 0..heads {
         let v = &mut x[h * head_dim..(h + 1) * head_dim];
-        for (i, f) in freqs.iter().enumerate().take(half) {
+        for (i, f) in freqs.iter().enumerate().take(head_dim / 2) {
             let (s, c) = (pos as f32 * f).sin_cos();
             let (a, b) = if interleaved { (2 * i, 2 * i + 1) } else { (i, i + half) };
             let (x0, x1) = (v[a], v[b]);
@@ -119,6 +121,20 @@ mod tests {
         assert!((gelu_tanh(1.0) - 0.841_192).abs() < 1e-4, "{}", gelu_tanh(1.0));
         assert!((gelu_tanh(-1.0) + 0.158_808).abs() < 1e-4);
         assert!((gelu_tanh(6.0) - 6.0).abs() < 1e-3 && gelu_tanh(-6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn partial_rotary_embeddings_leave_the_remaining_dimensions_untouched() {
+        let hd = 8;
+        let freqs = rope_freqs(4, 10_000.0); // rotate only the first 4 dimensions
+        let q: Vec<f32> = (0..hd).map(|i| 1.0 + i as f32).collect();
+        let mut r = q.clone();
+        rope(&mut r, 1, hd, 9, &freqs, false);
+        assert_eq!(r[4..], q[4..], "dimensions past the rotary part are unchanged");
+        assert!(r[..4].iter().zip(&q[..4]).any(|(a, b)| (a - b).abs() > 1e-3));
+        let n0: f32 = q[..4].iter().map(|x| x * x).sum();
+        let n1: f32 = r[..4].iter().map(|x| x * x).sum();
+        assert!((n0 - n1).abs() < 1e-4);
     }
 
     #[test]

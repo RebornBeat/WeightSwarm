@@ -44,6 +44,10 @@ pub struct Arch {
     pub rope_linear_factor: f32,
     /// Llama 3.1-style wavelength-dependent RoPE scaling.
     pub rope_llama3: Option<Llama3Rope>,
+    /// Only this many dimensions of each head are rotated (partial rotary, e.g. Phi-4-mini).
+    pub rotary_dim: Option<usize>,
+    /// LongRoPE (Phi-3 `su`/`longrope`): per-frequency divisors, a short and a long set.
+    pub longrope: Option<LongRope>,
     /// Weight-less RMS norm on the embeddings after lookup (Muse Glimmer).
     pub embed_norm: bool,
     /// Weight-less RMS norm on queries and keys, then queries are multiplied by `q_scale`.
@@ -61,6 +65,17 @@ pub struct Arch {
     pub output_multiplier: Option<f32>,
     /// Per-frequency divisors (`rope_freqs.weight` in GGUF files), applied to the global RoPE frequencies.
     pub rope_freq_factors: Option<Vec<f32>>,
+}
+
+/// LongRoPE parameters. The short factors apply while the configured context is within
+/// `original_max_position`, the long ones beyond it (as llama.cpp chooses); `attention_factor`
+/// scales queries and keys once the context exceeds the original.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LongRope {
+    pub short: Vec<f32>,
+    pub long: Vec<f32>,
+    pub original_max_position: usize,
+    pub attention_factor: f32,
 }
 
 /// `rope_type: "llama3"` parameters.
@@ -95,7 +110,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, rotary_dim: None, longrope: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
     }
 }
 
@@ -209,6 +224,27 @@ impl Config {
                 }
                 arch.rope_linear_factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
             }
+        } else if model_type == "phi3" {
+            let max_pos = num("max_position_embeddings").unwrap_or(4096);
+            let orig = num("original_max_position_embeddings").unwrap_or(max_pos);
+            if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
+                let kind = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|t| t.as_str()).unwrap_or("");
+                if !matches!(kind, "su" | "longrope") {
+                    return Err(Error::Config(format!("phi3 rope scaling '{kind}' is not supported")));
+                }
+                let list = |k: &str| rs.get(k).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect::<Vec<f32>>());
+                let (short, long) = (list("short_factor"), list("long_factor"));
+                let (Some(short), Some(long)) = (short, long) else {
+                    return Err(Error::Config("longrope needs short_factor and long_factor".into()));
+                };
+                let scale = max_pos as f64 / orig as f64;
+                let attention_factor = if scale <= 1.0 { 1.0 } else { (1.0 + scale.ln() / (orig as f64).ln()).sqrt() as f32 };
+                arch.longrope = Some(LongRope { short, long, original_max_position: orig, attention_factor });
+            }
+            if let Some(p) = f("partial_rotary_factor") {
+                let hd = num("head_dim").unwrap_or(dim / heads.max(1));
+                arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
+            }
         } else if model_type == "muse_glimmer_text" {
             let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
             arch.norm_plus_one = true;
@@ -228,12 +264,12 @@ impl Config {
             if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
                 arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
             }
-        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3") {
+        } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "phi3") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
             arch.qk_norm = true;
         }
-        if model_type.starts_with("gemma") {
+        if model_type.starts_with("gemma") || model_type == "phi3" {
             // handled above
         } else if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
             let kind = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|t| t.as_str()).unwrap_or("default");

@@ -116,6 +116,8 @@ pub struct Model {
     pub threads: usize,
     freqs: Vec<f32>,
     freqs_local: Vec<f32>,
+    /// Multiplier applied to rotated queries and keys (LongRoPE attention scaling).
+    rope_mscale: f32,
 }
 
 /// Which positions' logits to compute (the output projection is the
@@ -163,7 +165,18 @@ impl Model {
         if cfg.arch.norm_plus_one && !cfg.arch.final_norm_plain {
             final_norm.iter_mut().for_each(|x| *x += 1.0);
         }
-        let mut freqs: Vec<f32> = rope_freqs(cfg.head_dim, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
+        let rotary = cfg.arch.rotary_dim.unwrap_or(cfg.head_dim);
+        if rotary == 0 || rotary > cfg.head_dim || rotary % 2 != 0 {
+            return Err(Error::Config(format!("rotary dimension {rotary} must be even and at most the head size {}", cfg.head_dim)));
+        }
+        let mut freqs: Vec<f32> = rope_freqs(rotary, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
+        if let Some(lr) = &cfg.arch.longrope {
+            let factors = if cfg.max_seq > lr.original_max_position { &lr.long } else { &lr.short };
+            if factors.len() != freqs.len() {
+                return Err(Error::Config(format!("longrope has {} factors, expected {}", factors.len(), freqs.len())));
+            }
+            freqs.iter_mut().zip(factors).for_each(|(f, d)| *f /= d);
+        }
         if let Some(l3) = &cfg.arch.rope_llama3 {
             l3.apply(&mut freqs);
         }
@@ -173,8 +186,9 @@ impl Model {
             }
             freqs.iter_mut().zip(fac).for_each(|(f, d)| *f /= d);
         }
-        let freqs_local = rope_freqs(cfg.head_dim, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
-        Ok(Model { cfg, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local })
+        let freqs_local = rope_freqs(rotary, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
+        let rope_mscale = cfg.arch.longrope.as_ref().map_or(1.0, |l| l.attention_factor);
+        Ok(Model { cfg, embed, source, final_norm, output, threads: threads.max(1), freqs, freqs_local, rope_mscale })
     }
 
     /// Layer `i` (shared; streamed models load it on demand).
@@ -277,6 +291,10 @@ impl Model {
                 if c.arch.rope_layers.as_ref().is_none_or(|r| r.get(li).copied().unwrap_or(true)) {
                     rope(q, c.heads, c.head_dim, pos, freqs, c.rope_interleaved);
                     rope(k, c.kv_heads, c.head_dim, pos, freqs, c.rope_interleaved);
+                    if self.rope_mscale != 1.0 {
+                        q.iter_mut().for_each(|v| *v *= self.rope_mscale);
+                        k.iter_mut().for_each(|v| *v *= self.rope_mscale);
+                    }
                 }
                 cache.push(li, k, v);
                 let n = pos + 1;

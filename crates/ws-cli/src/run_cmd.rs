@@ -11,6 +11,7 @@ use ws_runtime::{Config, Engine, GenParams, KvFormat, Sampler, SamplerConfig, To
 use ws_spec::draft::NgramDrafter;
 
 pub struct RunArgs {
+    pub ctx: Option<usize>,
     pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
     pub prompt: String,
     pub max_new: usize,
@@ -50,6 +51,8 @@ pub struct LoadArgs {
     pub prefetch: usize,
     /// A LoRA adapter applied alongside the base weights.
     pub adapter: Option<Arc<ws_runtime::lora::Adapter>>,
+    /// Context window to allocate (default: the model's, capped at 8192).
+    pub ctx: Option<usize>,
 }
 
 pub struct Loaded {
@@ -89,7 +92,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
         (None, Some(c)) => c,
         (None, None) => return Err(err("no configuration available")),
     };
-    cfg.max_seq = cfg.max_seq.min(8192); // the KV cache grows with use; cap what is reserved up front
+    cfg.max_seq = a.ctx.unwrap_or(cfg.max_seq.min(8192)); // the KV cache grows with use; cap what is reserved up front
     let tok = match (&a.tokenizer, embedded_tok) {
         (Some(p), _) => Some(Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?),
         (None, Some(t)) => Some(t),
@@ -121,7 +124,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
 
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
-    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch, adapter: a.adapter.clone() }).await?;
+    let loaded = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads, stream_budget: a.stream_budget, prefetch: a.prefetch, ctx: a.ctx, adapter: a.adapter.clone() }).await?;
     let tok = loaded.tokenizer()?;
     let (model, cfg) = (loaded.model, loaded.cfg);
     let prompt = tok.encode_prompt(&a.prompt);

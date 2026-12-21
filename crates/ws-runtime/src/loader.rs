@@ -47,6 +47,9 @@ pub struct Names {
     pub bk: &'static str,
     pub bv: &'static str,
     pub attn_gate: &'static str,
+    /// Fused projections (Phi-3): all of q, k, v in one matrix / gate and up in one matrix.
+    pub qkv: &'static str,
+    pub gate_up: &'static str,
 }
 
 impl Names {
@@ -81,6 +84,8 @@ impl Scheme {
                 bk: "self_attn.k_proj.bias",
                 bv: "self_attn.v_proj.bias",
                 attn_gate: "self_attn.gate_proj.weight",
+                qkv: "self_attn.qkv_proj.weight",
+                gate_up: "mlp.gate_up_proj.weight",
             },
             Scheme::HfNested => Names {
                 embed: "model.language_model.embed_tokens.weight",
@@ -112,6 +117,8 @@ impl Scheme {
                 bk: "attn_k.bias",
                 bv: "attn_v.bias",
                 attn_gate: "attn_gate.weight",
+                qkv: "attn_qkv.weight",
+                gate_up: "ffn_gate_up.weight",
             },
         }
     }
@@ -281,6 +288,26 @@ pub async fn discover(p: &WeightProvider, heads: Option<usize>) -> Result<(Confi
     Ok((Config::infer(m, heads)?, None))
 }
 
+/// Cuts a 2-D tensor into consecutive row groups (rows are contiguous in every supported dtype).
+fn split_rows(e: &TensorEntry, bytes: &bytes::Bytes, scheme: Scheme, counts: &[usize]) -> Result<Vec<(TensorEntry, bytes::Bytes)>> {
+    let (rows, cols) = shape_2d(e, scheme)?;
+    if counts.iter().sum::<usize>() != rows || rows == 0 || !bytes.len().is_multiple_of(rows) {
+        return Err(bad(&e.name, format!("has {rows} rows, expected {} for the fused projection", counts.iter().sum::<usize>())));
+    }
+    let row_bytes = bytes.len() / rows;
+    let mut at = 0;
+    Ok(counts
+        .iter()
+        .map(|n| {
+            let mut part = e.clone();
+            part.shape = if scheme == Scheme::Gguf { vec![cols as u64, *n as u64] } else { vec![*n as u64, cols as u64] };
+            let slice = bytes.slice(at * row_bytes..(at + n) * row_bytes);
+            at += n;
+            (part, slice)
+        })
+        .collect())
+}
+
 /// Reads layer `i`'s tensors into a [`Layer`] (norm offsets not yet folded in).
 pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Option<Format>, i: usize, adapter: Option<&crate::lora::Adapter>) -> Result<Layer> {
     let n = scheme.names();
@@ -293,7 +320,36 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
         None => None,
     };
     let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
-    let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
+    // Phi-3 style files fuse q/k/v and gate/up into single tensors: read those and cut them by rows
+    let has = |name: &str| p.manifest().tensor(name).is_some();
+    let (qkv_name, gu_name) = (n.layer(i, n.qkv), n.layer(i, n.gate_up));
+    let (fused_qkv, fused_gu) = (!has(&names[1]) && has(&qkv_name), !has(&names[6]) && has(&gu_name));
+    let direct: Vec<&String> = names.iter().enumerate().filter(|(k, _)| !(fused_qkv && (1..=3).contains(k)) && !(fused_gu && (6..=7).contains(k))).map(|(_, nm)| nm).collect();
+    let (direct_got, extra) = futures::future::try_join(futures::future::try_join_all(direct.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
+    let mut direct_got = direct_got.into_iter();
+    let mut cut_qkv = if fused_qkv {
+        let (e, b) = read(p, &qkv_name).await?;
+        split_rows(&e, &b, scheme, &[cfg.q_dim(), cfg.kv_dim(), cfg.kv_dim()])?.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let mut cut_gu = if fused_gu {
+        let (e, b) = read(p, &gu_name).await?;
+        split_rows(&e, &b, scheme, &[cfg.ffn, cfg.ffn])?.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let got: Vec<(TensorEntry, bytes::Bytes)> = (0..names.len())
+        .map(|k| {
+            if fused_qkv && (1..=3).contains(&k) {
+                cut_qkv.next().expect("three parts")
+            } else if fused_gu && (6..=7).contains(&k) {
+                cut_gu.next().expect("two parts")
+            } else {
+                direct_got.next().expect("one tensor per direct name")
+            }
+        })
+        .collect();
     let mat = |k: usize| -> Result<Matrix> {
         let m = matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true)?;
         Ok(match adapter.and_then(|a| a.updates.get(&names[k])) {
@@ -517,7 +573,12 @@ pub async fn load_streamed(p: &WeightProvider, cfg: &Config, opts: &LoadOptions,
     };
     // fail early if the architecture's tensors are not all present
     for i in 0..cfg.layers {
-        for t in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down] {
+        let fused_qkv = p.manifest().tensor(&n.layer(i, n.qkv)).is_some();
+        let fused_gu = p.manifest().tensor(&n.layer(i, n.gate_up)).is_some();
+        for (k, t) in [n.attn_norm, n.q, n.k, n.v, n.o, if cfg.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm }, n.gate, n.up, n.down].into_iter().enumerate() {
+            if (fused_qkv && (1..=3).contains(&k)) || (fused_gu && (6..=7).contains(&k)) {
+                continue;
+            }
             let name = n.layer(i, t);
             if p.manifest().tensor(&name).is_none() {
                 return Err(Error::MissingTensor(name));
