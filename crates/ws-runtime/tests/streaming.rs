@@ -125,7 +125,7 @@ async fn batching_amortises_streaming_one_pass_of_layers_serves_every_sequence()
         move || {
             let mut be = BatchEngine::new(m, BatchConfig { max_seqs: 4, prefill_budget: 64, ..Default::default() });
             for (pr, o) in prompts.iter().zip(&outs) {
-                be.submit(Request { prompt: pr.clone(), params: GenParams { max_new: 6, stop: vec![] }, sampler: SamplerConfig::greedy(), sink: Box::new(Collect(o.clone())) });
+                be.submit(Request { prompt: pr.clone(), params: GenParams { max_new: 6, stop: vec![] }, sampler: SamplerConfig::greedy(), sink: Box::new(Collect(o.clone())), constraint: None });
             }
             be.run_to_completion();
             h.loads()

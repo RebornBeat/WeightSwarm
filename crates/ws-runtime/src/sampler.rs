@@ -90,6 +90,33 @@ impl Sampler {
         out
     }
 
+    /// Samples among the tokens `allow` accepts, in proportion to their
+    /// probabilities (at most the 64 most likely allowed tokens are
+    /// considered). If none of the sampler's candidates is allowed, the most
+    /// likely allowed token overall is taken; `None` if nothing at all is.
+    pub fn sample_filtered(&mut self, logits: &[f32], history: &[u32], allow: &dyn Fn(u32) -> bool) -> Option<u32> {
+        const KEEP: usize = 64;
+        let d = self.distribution(logits, history);
+        let mut cand: Vec<usize> = (0..d.len()).filter(|i| d[*i] > 0.0).collect();
+        if cand.len() > 4096 {
+            cand.select_nth_unstable_by(4095, |a, b| d[*b].total_cmp(&d[*a]));
+            cand.truncate(4096);
+        }
+        cand.sort_by(|a, b| d[*b].total_cmp(&d[*a]).then(a.cmp(b)));
+        let allowed: Vec<usize> = cand.into_iter().filter(|t| allow(*t as u32)).take(KEEP).collect();
+        if allowed.is_empty() {
+            // nothing the sampler liked is permitted: take the best permitted token by raw logit
+            let mut all: Vec<usize> = (0..logits.len()).collect();
+            all.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b)));
+            return all.into_iter().find(|t| allow(*t as u32)).map(|t| t as u32);
+        }
+        let mut masked = vec![0.0f32; d.len()];
+        for t in &allowed {
+            masked[*t] = d[*t];
+        }
+        Some(ws_spec::verify::sample(&masked, &mut self.rng))
+    }
+
     pub fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
         let d = self.distribution(logits, history);
         ws_spec::verify::sample(&d, &mut self.rng)

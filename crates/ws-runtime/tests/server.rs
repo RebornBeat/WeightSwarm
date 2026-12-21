@@ -256,3 +256,36 @@ async fn concurrent_requests_all_complete_correctly() {
     }
     assert!(ok >= 4 && ok + busy == 8, "ok {ok}, busy {busy}");
 }
+
+#[tokio::test]
+async fn json_mode_returns_only_valid_json_and_bad_formats_are_refused() {
+    let f = start(ServerConfig::default()).await;
+    let mut finished = 0;
+    for seed in 0..10 {
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "give me json"}], "max_tokens": 200, "temperature": 1.0, "seed": seed, "response_format": {"type": "json_object"}}).to_string();
+        let r = request(f.addr, &post("/v1/chat/completions", &body, "")).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let v = json(&r);
+        let text = v["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+        assert!(ws_runtime::json::JsonState::object_or_array().accepts(&text), "seed {seed}: {text:?}");
+        if v["choices"][0]["finish_reason"] == "stop" {
+            let mut st = ws_runtime::json::JsonState::object_or_array();
+            assert!(st.advance(&text) && st.is_complete(), "{text:?}");
+            finished += 1;
+        }
+    }
+    assert!(finished >= 1, "no JSON document was ever completed");
+    // streaming works with the constraint too
+    let body = r#"{"prompt":"x","max_tokens":60,"temperature":1.0,"seed":3,"stream":true,"response_format":{"type":"json_object"}}"#;
+    let r = request(f.addr, &post("/v1/completions", body, "")).await;
+    let text: String = r.body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok()).filter_map(|v| v["choices"][0]["text"].as_str().map(String::from)).collect();
+    assert!(ws_runtime::json::JsonState::object_or_array().accepts(&text), "{text:?}");
+    // "text" is the default behaviour; anything else is an error
+    assert_eq!(request(f.addr, &post("/v1/completions", r#"{"prompt":"x","max_tokens":2,"response_format":{"type":"text"}}"#, "")).await.status, 200);
+    assert_eq!(request(f.addr, &post("/v1/completions", r#"{"prompt":"x","response_format":{"type":"xml"}}"#, "")).await.status, 400);
+    // speculative serving cannot honour it, and says so rather than ignoring it
+    let spec = start(ServerConfig { speculative: Some(3), ..Default::default() }).await;
+    let r = request(spec.addr, &post("/v1/completions", r#"{"prompt":"x","response_format":{"type":"json_object"}}"#, "")).await;
+    assert_eq!(r.status, 400);
+    assert!(json(&r)["error"]["message"].as_str().unwrap().contains("speculative"));
+}

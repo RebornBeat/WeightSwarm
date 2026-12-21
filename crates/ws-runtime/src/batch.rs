@@ -64,6 +64,8 @@ pub struct Request {
     pub params: GenParams,
     pub sampler: SamplerConfig,
     pub sink: Box<dyn Sink>,
+    /// Restricts which tokens may be produced (e.g. JSON mode).
+    pub constraint: Option<Box<dyn crate::json::Constraint>>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +91,7 @@ struct Seq {
     sampler: Sampler,
     sink: Box<dyn Sink>,
     generated: usize,
+    constraint: Option<Box<dyn crate::json::Constraint>>,
 }
 
 impl Seq {
@@ -170,7 +173,7 @@ impl BatchEngine {
             let (cache, reused) = self.take_cache(&r.prompt);
             self.stats.prompt_tokens += r.prompt.len() as u64;
             self.stats.reused_prefix_tokens += reused as u64;
-            self.active.push(Seq { tokens: r.prompt, cache, params: r.params, sampler: Sampler::new(r.sampler), sink: r.sink, generated: 0 });
+            self.active.push(Seq { tokens: r.prompt, cache, params: r.params, sampler: Sampler::new(r.sampler), sink: r.sink, generated: 0, constraint: r.constraint });
         }
     }
 
@@ -243,7 +246,19 @@ impl BatchEngine {
                     self.stats.batched_sequences += ready.len() as u64;
                     for (&i, l) in ready.iter().zip(&logits) {
                         let s = &mut self.active[i];
-                        let t = s.sampler.sample(l, &s.tokens);
+                        let t = match &mut s.constraint {
+                            None => s.sampler.sample(l, &s.tokens),
+                            Some(c) => match s.sampler.sample_filtered(l, &s.tokens, &|t| c.allows(t)) {
+                                Some(t) => {
+                                    c.advance(t);
+                                    t
+                                }
+                                None => {
+                                    failed.push((i, "no token can continue the constrained output".into()));
+                                    continue;
+                                }
+                            },
+                        };
                         s.tokens.push(t);
                         s.generated += 1;
                         self.stats.generated_tokens += 1;
@@ -251,7 +266,7 @@ impl BatchEngine {
                         let room = model.cfg.max_seq.min(s.cache.capacity()).saturating_sub(s.cache.len() + 1);
                         if sent == Sent::Closed {
                             finished.push((i, None));
-                        } else if s.params.stop.contains(&t) {
+                        } else if s.params.stop.contains(&t) || s.constraint.as_ref().is_some_and(|c| c.finished()) {
                             finished.push((i, Some(Finish::Stop)));
                         } else if s.generated >= s.params.max_new || room == 0 {
                             finished.push((i, Some(Finish::Length)));
@@ -358,7 +373,7 @@ mod tests {
     }
 
     fn req(p: Vec<u32>, max_new: usize, sink: &Collect) -> Request {
-        Request { prompt: p, params: GenParams { max_new, stop: vec![] }, sampler: SamplerConfig::greedy(), sink: Box::new(sink.clone()) }
+        Request { prompt: p, params: GenParams { max_new, stop: vec![] }, sampler: SamplerConfig::greedy(), sink: Box::new(sink.clone()), constraint: None }
     }
 
     #[test]
@@ -464,7 +479,7 @@ mod tests {
         let first = free.iter().position(|t| *t == stop).unwrap();
         let (sa, sb) = (Collect::default(), Collect::default());
         let mut be = BatchEngine::new(m.clone(), BatchConfig::default());
-        be.submit(Request { prompt: p.clone(), params: GenParams { max_new: 10, stop: vec![stop] }, sampler: SamplerConfig::greedy(), sink: Box::new(sa.clone()) });
+        be.submit(Request { prompt: p.clone(), params: GenParams { max_new: 10, stop: vec![stop] }, sampler: SamplerConfig::greedy(), sink: Box::new(sa.clone()), constraint: None });
         be.submit(req(p.clone(), 10, &sb));
         be.run_to_completion();
         assert_eq!(sa.tokens(), free[..=first]);

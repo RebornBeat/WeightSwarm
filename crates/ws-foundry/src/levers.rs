@@ -263,7 +263,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(98, "CUDA graph / piecewise graph warm-up cache", Ly::Kernel, S::External, L, "needs a GPU runtime", [Gpu]),
     lever!(99, "Runtime kernel auto-tuning and persisted dispatch", Ly::Kernel, S::Core, P, "ws-foundry::search (CPU) + capsules persist the result", [Gpu]),
     lever!(100, "Prefill/decode-specific kernel and scheduling profiles", Ly::Kernel, S::Core, L, "needs runtime integration", []),
-    lever!(101, "Fused sampling/logits/grammar processing", Ly::Kernel, S::Conditional, P, "ws-runtime::sampler (temperature, top-k/p, repetition penalty, shared with speculative verification); not fused with the logits kernel", []),
+    lever!(101, "Fused sampling/logits/grammar processing", Ly::Kernel, S::Conditional, P, "ws-runtime::sampler + ws-runtime::json (JSON-constrained decoding, token filtering); not fused with the logits kernel", []),
     lever!(102, "Local KV/prefix-cache bridge", Ly::Kv, S::Core, I, "ws-kv", []),
     lever!(103, "Hierarchical KV residency and adaptive prefix eviction", Ly::Kv, S::Core, I, "ws-kv::cache", []),
     lever!(104, "Per-layer K/V mixed-precision quantization", Ly::Kv, S::Conditional, P, "ws-kv::quant::plan_layers (exact per-layer allocation); the runtime stores the cache", [LongContext]),

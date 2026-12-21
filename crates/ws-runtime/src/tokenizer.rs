@@ -184,6 +184,29 @@ impl Tokenizer {
         Tokenizer::new(tokens, merges, specials)
     }
 
+    /// The text each token stands for, for constrained decoding: `None` for special
+    /// tokens and for byte pieces that are not valid standalone text.
+    pub fn token_texts(&self) -> Vec<Option<String>> {
+        let special = |id: usize| self.specials.iter().any(|(_, s)| *s as usize == id);
+        (0..self.tokens.len())
+            .map(|id| {
+                if special(id) || self.tokens[id].is_empty() {
+                    return None;
+                }
+                match &self.spm {
+                    Some(spm) => match spm.id_byte.get(&(id as u32)) {
+                        Some(b) => (*b < 0x80).then(|| (*b as char).to_string()),
+                        None => Some(self.tokens[id].replace('▁', " ")),
+                    },
+                    None => {
+                        let bytes: Vec<u8> = self.tokens[id].chars().filter_map(|c| self.to_byte.get(&c).copied()).collect();
+                        String::from_utf8(bytes).ok()
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// `encode`, preceded by the BOS token when the model expects one.
     pub fn encode_prompt(&self, text: &str) -> Vec<u32> {
         let mut v = Vec::new();

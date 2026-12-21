@@ -62,6 +62,7 @@ pub struct Server {
     pool: Mutex<Vec<Engine>>,
     /// Submission side of the continuous-batching worker (plain decoding only).
     batch_tx: Mutex<Option<std::sync::mpsc::Sender<crate::batch::Request>>>,
+    json_texts: std::sync::OnceLock<Arc<Vec<Option<String>>>>,
     counters: [AtomicU64; 5],
     next_id: AtomicU64,
 }
@@ -161,6 +162,8 @@ struct Params {
     sampler: SamplerConfig,
     stop: Vec<String>,
     stream: bool,
+    /// `response_format: {"type": "json_object"}`: only output that is a valid JSON object or array.
+    json: bool,
 }
 
 fn parse_params(v: &Value, cap: usize, default_max: usize) -> std::result::Result<Params, ApiError> {
@@ -214,7 +217,15 @@ fn parse_params(v: &Value, cap: usize, default_max: usize) -> std::result::Resul
             None => return bad("stream must be a boolean"),
         },
     };
-    Ok(Params { max_tokens, sampler: SamplerConfig { temperature, top_k, top_p, repetition_penalty: 1.0, seed }, stop, stream })
+    let json = match v.get("response_format").filter(|x| !x.is_null()) {
+        None => false,
+        Some(f) => match f.get("type").and_then(|t| t.as_str()) {
+            Some("json_object") => true,
+            Some("text") => false,
+            _ => return bad("response_format.type must be \"text\" or \"json_object\""),
+        },
+    };
+    Ok(Params { json, max_tokens, sampler: SamplerConfig { temperature, top_k, top_p, repetition_penalty: 1.0, seed }, stop, stream })
 }
 
 enum Event {
@@ -226,7 +237,7 @@ enum Event {
 impl Server {
     pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, cfg: ServerConfig) -> Arc<Server> {
         let slots = Arc::new(Semaphore::new(cfg.max_concurrent.max(1)));
-        Arc::new(Server { model, tokenizer, cfg, slots, pool: Mutex::new(Vec::new()), batch_tx: Mutex::new(None), counters: Default::default(), next_id: AtomicU64::new(1) })
+        Arc::new(Server { model, tokenizer, cfg, slots, pool: Mutex::new(Vec::new()), batch_tx: Mutex::new(None), json_texts: std::sync::OnceLock::new(), counters: Default::default(), next_id: AtomicU64::new(1) })
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -345,7 +356,11 @@ impl Server {
         }
         let stop_ids = self.stop_ids();
         let prompt_len = prompt.len();
-        let request = crate::batch::Request { prompt, params: GenParams { max_new: p.max_tokens, stop: stop_ids.clone() }, sampler: p.sampler.clone(), sink: Box::new(TokioSink(ev_tx)) };
+        let constraint: Option<Box<dyn crate::json::Constraint>> = p.json.then(|| {
+            let texts = self.json_texts.get_or_init(|| Arc::new(self.tokenizer.token_texts())).clone();
+            Box::new(crate::json::JsonConstraint::new(texts, true)) as Box<dyn crate::json::Constraint>
+        });
+        let request = crate::batch::Request { prompt, params: GenParams { max_new: p.max_tokens, stop: stop_ids.clone() }, sampler: p.sampler.clone(), sink: Box::new(TokioSink(ev_tx)), constraint };
         if self.batch_sender().send(request).is_err() {
             let _ = out_tx.try_send(Event::Failed("the batch worker is not running".into()));
             return out_rx;
@@ -514,6 +529,9 @@ impl Server {
                 let room = self.model.cfg.max_seq.saturating_sub(prompt.len() + 1);
                 if room == 0 {
                     return Err(api_err(400, "invalid_request_error", format!("the prompt of {} tokens does not fit the context window of {}", prompt.len(), self.model.cfg.max_seq)));
+                }
+                if params.json && self.cfg.speculative.is_some() {
+                    return Err(api_err(400, "invalid_request_error", "JSON mode is not available while the server uses speculative decoding"));
                 }
                 let mut params = params;
                 params.max_tokens = params.max_tokens.min(room);
