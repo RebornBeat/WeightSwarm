@@ -1,10 +1,13 @@
 use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
+use ws_quant::kquants::KMatrix;
 
 /// A weight matrix, float or block-quantized.
 #[derive(Clone, Debug)]
 pub enum Matrix {
     F32 { rows: usize, cols: usize, data: Vec<f32> },
     Quant(QuantMatrix),
+    /// ggml K-quants (Q2_K … Q8_K), decoded block by block.
+    K(KMatrix),
 }
 
 impl Matrix {
@@ -26,6 +29,7 @@ impl Matrix {
         match self {
             Matrix::F32 { rows, .. } => *rows,
             Matrix::Quant(q) => q.rows,
+            Matrix::K(k) => k.rows,
         }
     }
 
@@ -33,6 +37,7 @@ impl Matrix {
         match self {
             Matrix::F32 { cols, .. } => *cols,
             Matrix::Quant(q) => q.cols,
+            Matrix::K(k) => k.cols,
         }
     }
 
@@ -41,6 +46,7 @@ impl Matrix {
         match self {
             Matrix::F32 { data, .. } => data.len() * 4,
             Matrix::Quant(q) => q.data.len(),
+            Matrix::K(k) => k.data.len(),
         }
     }
 
@@ -52,6 +58,7 @@ impl Matrix {
                 let rb = q.format.row_bytes(q.cols);
                 dequantize_row(q.format, &q.data[i * rb..(i + 1) * rb], out);
             }
+            Matrix::K(k) => k.dequantize_row(i, out),
         }
     }
 
@@ -64,6 +71,7 @@ impl Matrix {
                 }
             }
             Matrix::Quant(q) => q.matvec_rows(x, first, out),
+            Matrix::K(k) => k.matmul_rows(x, 1, first, out.len(), out),
         }
     }
 
@@ -79,6 +87,7 @@ impl Matrix {
                 }
             }
             Matrix::Quant(q) => q.matmul_rows(xs, batch, first, n, out),
+            Matrix::K(k) => k.matmul_rows(xs, batch, first, n, out),
         }
     }
 

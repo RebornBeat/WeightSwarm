@@ -10,6 +10,7 @@ pub mod convert;
 pub mod derive;
 pub mod formats;
 pub mod gguf;
+pub mod kquants;
 pub mod lowrank;
 pub mod metrics;
 pub mod pipeline;

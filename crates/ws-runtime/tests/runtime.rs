@@ -623,3 +623,73 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
     let out = e.generate(&ids, &GenParams { max_new: 10, stop: tok.eos.clone() }, &mut Sampler::new(SamplerConfig::greedy())).unwrap();
     assert!(!out.is_empty() && out.iter().all(|t| (*t as usize) < cfg.vocab));
 }
+
+#[tokio::test]
+async fn k_quant_gguf_tensors_load_and_compute_like_their_dequantized_weights() {
+    use ws_quant::kquants::{KFormat, KMatrix};
+    use ws_runtime::gguf::{Value, writer};
+    let cfg = Config { vocab: 64, dim: 256, layers: 2, heads: 4, kv_heads: 2, head_dim: 64, ffn: 512, rope_interleaved: true, ..tiny_config() };
+    let mut set = random_tensors(&cfg, 91, Scheme::Gguf);
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut rnd = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as u8
+    };
+    let mut raw: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut k = 0;
+    for (name, shape, values) in set.tensors.iter_mut() {
+        let (cols, rows) = (shape[0] as usize, if shape.len() == 2 { shape[1] as usize } else { 1 });
+        let is_matrix = shape.len() == 2 && cols % 256 == 0 && name != "token_embd.weight";
+        if !is_matrix {
+            raw.push((name.clone(), shape.clone(), 0, values.iter().flat_map(|x| x.to_le_bytes()).collect()));
+            continue;
+        }
+        k += 1;
+        // alternate Q4_K and Q6_K like a Q4_K_M file; random payload bytes, sane f16 scales
+        let (fmt, ty, d_off) = if k % 2 == 0 { (KFormat::Q6K, 14u32, 208usize) } else { (KFormat::Q4K, 12u32, 0usize) };
+        let mut data: Vec<u8> = (0..rows * fmt.row_bytes(cols)).map(|_| rnd()).collect();
+        for blk in data.chunks_exact_mut(fmt.block_bytes()) {
+            blk[d_off..d_off + 2].copy_from_slice(&half::f16::from_f32(0.004).to_le_bytes());
+            if fmt == KFormat::Q4K {
+                blk[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+            }
+        }
+        let m = KMatrix::from_bytes(fmt, rows, cols, data.clone()).unwrap();
+        // the F32 reference model uses exactly the weights these bytes decode to
+        for r in 0..rows {
+            m.dequantize_row(r, &mut values[r * cols..(r + 1) * cols]);
+        }
+        raw.push((name.clone(), shape.clone(), ty, data));
+    }
+    let s = |x: &str| Value::Str(x.into());
+    let meta = vec![
+        ("general.architecture", s("llama")),
+        ("llama.block_count", Value::U64(cfg.layers as u64)),
+        ("llama.embedding_length", Value::U64(cfg.dim as u64)),
+        ("llama.attention.head_count", Value::U64(cfg.heads as u64)),
+        ("llama.attention.head_count_kv", Value::U64(cfg.kv_heads as u64)),
+        ("llama.feed_forward_length", Value::U64(cfg.ffn as u64)),
+        ("llama.context_length", Value::U64(256)),
+    ];
+    let ts: Vec<writer::T<'_>> = raw.iter().map(|(n, d, ty, b)| writer::T { name: n, dims: d.clone(), ggml_type: *ty, data: b.clone() }).collect();
+    let home = tempfile::tempdir().unwrap();
+    let store = ws_store::ObjectStore::open(home.path().join("store")).unwrap();
+    let dir = home.path().join("kq");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m-Q4_K_M.gguf"), writer::write(&meta, &ts)).unwrap();
+    let provider = provider_for(&store, &dir, "kq");
+    assert!(provider.manifest().tensors.iter().any(|t| t.dtype == "Q4_K") && provider.manifest().tensors.iter().any(|t| t.dtype == "Q6_K"));
+    let (found, tok) = ws_runtime::loader::discover(&provider, None).await.unwrap();
+    assert!(tok.is_none(), "no tokenizer in this file");
+    assert_eq!((found.dim, found.layers, found.kv_heads, found.rope_interleaved), (256, 2, 2, true));
+    let model = load_model(&provider, &Config { max_seq: 256, ..found }, &LoadOptions { quantize: None, threads: 2 }).await.unwrap();
+    assert!(model.layers[0].wq.bytes() * 5 < 256 * 256 * 4 * 2, "the K-quant bytes stay packed in memory");
+    let reference = set.model(None, 1);
+    let toks = prompt(10, cfg.vocab, 5);
+    let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
+    let a = model.forward(&toks, &mut c1, Want::All).unwrap();
+    let b = reference.forward(&toks, &mut c2, Want::All).unwrap();
+    for (x, y) in a.iter().zip(&b) {
+        assert!(max_abs_diff(x, y) < 1e-3 * y.iter().fold(1.0f32, |m, v| m.max(v.abs())), "{}", max_abs_diff(x, y));
+    }
+}

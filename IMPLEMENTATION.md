@@ -19,7 +19,7 @@ covered by `cargo test --workspace` and `cargo clippy --workspace
 | `ws-net` | QUIC transport with Ed25519 node identity (mutual TLS, `NodeId = H(pubkey)`), postcard wire protocol, peer scoring, Kademlia DHT with authenticated provider records and disjoint-path lookups |
 | `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair, demand-driven hot-chunk replication, population telemetry over the swarm, curation governance (value score, tiers with hysteresis, signed lists) |
 | `ws-telemetry` | Bootstrap statistics and paired comparisons with a practical-significance margin, profile registry, k-anonymous poisoning-resistant population aggregation, expert histograms |
-| `ws-quant` | ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, bounded fetch→quantize pipeline, Q4x4 prepacked layout, 2:4 sparsity, low-rank deltas, ternary kernels, GGUF writer, quantization tournament |
+| `ws-quant` | ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, K-quant (Q2_K–Q8_K) readers, bounded fetch→quantize pipeline, Q4x4 prepacked layout, 2:4 sparsity, low-rank deltas, ternary kernels, GGUF writer, quantization tournament |
 | `ws-moe` | ExpertPack (aligned blocks, `O_DIRECT` with fallback, per-block digests), GDSF expert cache, online route predictors with calibration, confidence-aware prefetch controller, route census, nested-precision experts, hidden-state route learner, domain-conditioned tables, refinement-cache admission, expert merge/prune analysis, policy simulator |
 | `ws-spec` | Exact speculative-sampling verification (distribution-preservation tested), n-gram and model drafters, method portfolio selection, adaptive draft length |
 | `ws-kv` | Local prefix/KV cache bridge: scoped chained block hashes, tiered cache with leaf-safe eviction and demotion; per-layer KV quantization planned against attention-score error |
@@ -77,6 +77,13 @@ LAN and WAN sources; erasure-coded diffusion, reconstruction and repair;
 reciprocity gating, Bloom availability summaries, locality-aware peer ranking; quantization to real GGUF files; mixed-precision
 allocation; expert packs; planner, workflow, KV, speculation and foundry
 logic; signed capsules.
+
+**Unverified against reference outputs.** The runtime's forward pass is checked
+against an independent naive implementation written from the published
+architecture descriptions (Llama, Gemma 1/2/3), and the K-quant and GGUF
+readers against hand-packed blocks. None of it has been compared with
+llama.cpp or Hugging Face output on a real checkpoint yet; that comparison
+needs a real model file and is the first thing to do when one is available.
 
 **Not built — these need things this repository does not contain:**
 

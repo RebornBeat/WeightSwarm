@@ -146,6 +146,9 @@ fn vector(name: &str, e: &TensorEntry, b: &[u8], len: usize) -> Result<Vec<f32>>
 
 fn matrix(name: &str, e: &TensorEntry, b: &[u8], scheme: Scheme, quantize: Option<Format>, requantize: bool) -> Result<Matrix> {
     let (rows, cols) = shape_2d(e, scheme)?;
+    if let Some(kf) = ws_quant::kquants::KFormat::parse(&e.dtype) {
+        return ws_quant::kquants::KMatrix::from_bytes(kf, rows, cols, b.to_vec()).map(Matrix::K).ok_or_else(|| bad(name, format!("{} tensors need a width that is a multiple of 256 and a matching byte count", kf.name())));
+    }
     if let Some(fmt) = Format::parse(&e.dtype).filter(|f| !matches!(f, Format::F32 | Format::F16)) {
         return ws_quant::QuantMatrix::from_bytes(fmt, rows, cols, b.to_vec()).map(Matrix::Quant).ok_or_else(|| bad(name, "byte length does not match its quantized shape"));
     }
