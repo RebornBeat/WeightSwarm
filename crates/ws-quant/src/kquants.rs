@@ -18,10 +18,19 @@ pub enum KFormat {
     Q5K,
     Q6K,
     Q8K,
+    /// 32-weight blocks indexing a non-linear 16-entry table.
+    Iq4Nl,
+    /// 256-weight super-blocks with 6-bit sub-block scales over the same table.
+    Iq4Xs,
 }
 
 impl KFormat {
-    pub const ALL: [KFormat; 6] = [KFormat::Q2K, KFormat::Q3K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K, KFormat::Q8K];
+    pub const ALL: [KFormat; 8] = [KFormat::Q2K, KFormat::Q3K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K, KFormat::Q8K, KFormat::Iq4Nl, KFormat::Iq4Xs];
+
+    /// Weights per block.
+    pub fn block_elems(self) -> usize {
+        if self == KFormat::Iq4Nl { 32 } else { QK_K }
+    }
 
     pub fn block_bytes(self) -> usize {
         match self {
@@ -31,6 +40,8 @@ impl KFormat {
             KFormat::Q5K => 176,
             KFormat::Q6K => 210,
             KFormat::Q8K => 292,
+            KFormat::Iq4Nl => 18,
+            KFormat::Iq4Xs => 136,
         }
     }
 
@@ -42,6 +53,8 @@ impl KFormat {
             KFormat::Q5K => "Q5_K",
             KFormat::Q6K => "Q6_K",
             KFormat::Q8K => "Q8_K",
+            KFormat::Iq4Nl => "IQ4_NL",
+            KFormat::Iq4Xs => "IQ4_XS",
         }
     }
 
@@ -50,13 +63,16 @@ impl KFormat {
     }
 
     pub fn row_bytes(self, cols: usize) -> usize {
-        cols / QK_K * self.block_bytes()
+        cols / self.block_elems() * self.block_bytes()
     }
 
     pub fn bits_per_weight(self) -> f64 {
-        self.block_bytes() as f64 * 8.0 / QK_K as f64
+        self.block_bytes() as f64 * 8.0 / self.block_elems() as f64
     }
 }
+
+/// The non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS.
+const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 fn h(b: &[u8], at: usize) -> f32 {
     crate::simd::f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
@@ -74,7 +90,7 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 /// Decodes one 256-weight block.
 #[inline(always)]
 pub fn dequantize_block(fmt: KFormat, b: &[u8], out: &mut [f32]) {
-    debug_assert!(b.len() == fmt.block_bytes() && out.len() == QK_K);
+    debug_assert!(b.len() == fmt.block_bytes() && out.len() == fmt.block_elems());
     match fmt {
         KFormat::Q2K => {
             let (scales, qs) = (&b[0..16], &b[16..80]);
@@ -185,6 +201,27 @@ pub fn dequantize_block(fmt: KFormat, b: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        KFormat::Iq4Nl => {
+            let d = h(b, 0);
+            for j in 0..16 {
+                out[j] = d * IQ4_VALUES[(b[2 + j] & 0xF) as usize] as f32;
+                out[j + 16] = d * IQ4_VALUES[(b[2 + j] >> 4) as usize] as f32;
+            }
+        }
+        KFormat::Iq4Xs => {
+            let d = h(b, 0);
+            let scales_h = u16::from_le_bytes([b[2], b[3]]);
+            let (scales_l, qs) = (&b[4..8], &b[8..136]);
+            for ib in 0..8 {
+                let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32 | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                let dl = d * (ls - 32) as f32;
+                let q = &qs[ib * 16..ib * 16 + 16];
+                for j in 0..16 {
+                    out[ib * 32 + j] = dl * IQ4_VALUES[(q[j] & 0xF) as usize] as f32;
+                    out[ib * 32 + j + 16] = dl * IQ4_VALUES[(q[j] >> 4) as usize] as f32;
+                }
+            }
+        }
         KFormat::Q8K => {
             let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             for (o, q) in out.iter_mut().zip(&b[4..260]) {
@@ -205,14 +242,14 @@ pub struct KMatrix {
 
 impl KMatrix {
     pub fn from_bytes(format: KFormat, rows: usize, cols: usize, data: Vec<u8>) -> Option<KMatrix> {
-        (cols.is_multiple_of(QK_K) && data.len() == rows * format.row_bytes(cols)).then_some(KMatrix { format, rows, cols, data })
+        (cols.is_multiple_of(format.block_elems()) && data.len() == rows * format.row_bytes(cols)).then_some(KMatrix { format, rows, cols, data })
     }
 
     #[inline(always)]
     fn decode_row(&self, r: usize, out: &mut [f32]) {
         let rb = self.format.row_bytes(self.cols);
         let bb = self.format.block_bytes();
-        for (blk, o) in self.data[r * rb..(r + 1) * rb].chunks_exact(bb).zip(out.chunks_exact_mut(QK_K)) {
+        for (blk, o) in self.data[r * rb..(r + 1) * rb].chunks_exact(bb).zip(out.chunks_exact_mut(self.format.block_elems())) {
             dequantize_block(self.format, blk, o);
         }
     }
@@ -490,6 +527,55 @@ mod tests {
     }
 
     #[test]
+    fn iq4_nl_indexes_the_codebook_with_each_nibble() {
+        let mut r = Lcg(8);
+        let d = 0.02f32;
+        let idx: Vec<u8> = (0..32).map(|_| r.below(16) as u8).collect();
+        let mut b = Vec::new();
+        b.extend(f16b(d));
+        b.extend((0..16).map(|j| idx[j] | (idx[j + 16] << 4)));
+        assert_eq!(b.len(), 18);
+        let mut out = [0f32; 32];
+        dequantize_block(KFormat::Iq4Nl, &b, &mut out);
+        let d = f16::from_f32(d).to_f32();
+        for (i, o) in out.iter().enumerate() {
+            assert_eq!(*o, d * IQ4_VALUES[idx[i] as usize] as f32, "element {i}");
+        }
+        assert_eq!(IQ4_VALUES.iter().filter(|v| **v < 0).count(), 8, "the codebook is asymmetric: 8 negative, 8 positive entries");
+    }
+
+    #[test]
+    fn iq4_xs_applies_six_bit_sub_block_scales() {
+        let mut r = Lcg(9);
+        let d = 0.01f32;
+        let ls: Vec<u8> = (0..8).map(|_| r.below(64) as u8).collect(); // stored with an offset of 32
+        let idx: Vec<u8> = (0..256).map(|_| r.below(16) as u8).collect();
+        let (mut scales_l, mut scales_h) = ([0u8; 4], 0u16);
+        for ib in 0..8 {
+            scales_l[ib / 2] |= (ls[ib] & 0xF) << (4 * (ib % 2));
+            scales_h |= ((ls[ib] >> 4) as u16 & 3) << (2 * ib);
+        }
+        let mut qs = [0u8; 128];
+        for ib in 0..8 {
+            for j in 0..16 {
+                qs[ib * 16 + j] = idx[ib * 32 + j] | (idx[ib * 32 + j + 16] << 4);
+            }
+        }
+        let mut b = Vec::new();
+        b.extend(f16b(d));
+        b.extend(scales_h.to_le_bytes());
+        b.extend(scales_l);
+        b.extend(qs);
+        assert_eq!(b.len(), 136);
+        let mut out = [0f32; 256];
+        dequantize_block(KFormat::Iq4Xs, &b, &mut out);
+        let d = f16::from_f32(d).to_f32();
+        for (i, o) in out.iter().enumerate() {
+            assert_eq!(*o, d * (ls[i / 32] as i32 - 32) as f32 * IQ4_VALUES[idx[i] as usize] as f32, "element {i}");
+        }
+    }
+
+    #[test]
     fn q8k_is_scale_times_signed_bytes() {
         let mut r = Lcg(6);
         let d = 0.0173f32;
@@ -515,7 +601,7 @@ mod tests {
             // keep the f16 scale fields finite by overwriting them is unnecessary: random f16 can be inf/nan,
             // so decode through a copy whose scales are sanitised
             let mut data = data;
-            let (off, bb) = (match fmt { KFormat::Q2K => 80, KFormat::Q3K => 108, KFormat::Q4K | KFormat::Q5K => 0, KFormat::Q6K => 208, KFormat::Q8K => 0 }, fmt.block_bytes());
+            let (off, bb) = (match fmt { KFormat::Q2K => 80, KFormat::Q3K => 108, KFormat::Q4K | KFormat::Q5K | KFormat::Iq4Nl | KFormat::Iq4Xs => 0, KFormat::Q6K => 208, KFormat::Q8K => 0 }, fmt.block_bytes());
             for blk in data.chunks_exact_mut(bb) {
                 match fmt {
                     KFormat::Q8K => blk[0..4].copy_from_slice(&0.01f32.to_le_bytes()),
