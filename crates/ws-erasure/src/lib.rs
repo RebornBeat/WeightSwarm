@@ -136,7 +136,7 @@ fn root_from_proof(mut hash: [u8; 32], mut idx: usize, n: usize, proof: &[[u8; 3
         let sib = idx ^ 1;
         if sib < width {
             let s = p.next()?;
-            hash = if idx % 2 == 0 { node_hash(&hash, s) } else { node_hash(s, &hash) };
+            hash = if idx.is_multiple_of(2) { node_hash(&hash, s) } else { node_hash(s, &hash) };
         }
         idx /= 2;
         width = width.div_ceil(2);
@@ -167,7 +167,7 @@ impl Fragment {
 // ───────────────────────────── codec ─────────────────────────────
 
 fn to_symbols(bytes: &[u8]) -> Vec<[u8; 2]> {
-    bytes.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+    bytes.as_chunks::<2>().0.to_vec()
 }
 
 fn from_symbols(symbols: &[[u8; 2]]) -> Vec<u8> {
