@@ -17,7 +17,7 @@ use ws_store::{ObjectSource, ObjectStore};
 use crate::fragstore::FragmentStore;
 use crate::lan::{Lan, LanConfig};
 use crate::ledger::{Ledger, LedgerConfig, Shaper};
-use crate::placement::assign_fragments;
+use crate::placement::{assign_fragments, holders_of_whole};
 use crate::plan::{CommitmentBook, SignedPlan, TrustPolicy, build_plan};
 use crate::service::{PlanStore, Service, ServiceConfig};
 use crate::source::{FetchConfig, SwarmSource};
@@ -344,6 +344,31 @@ impl Swarm {
             }
         }
         Ok(None)
+    }
+
+    /// Replicates the most-requested chunks we hold onto more peers, so
+    /// popular objects gain providers as demand for them grows. Returns the
+    /// number of new copies placed.
+    pub async fn replicate_hot(&self, top_n: usize, min_demand: u64, target_replicas: usize) -> usize {
+        let hot = self.service.demand.hottest(top_n, min_demand);
+        let mut placed = 0;
+        for (chunk, _) in hot {
+            let Some(data) = self.service.read_local_chunk(&chunk, 0).await else { continue };
+            let providers: std::collections::HashSet<ws_net::NodeId> = self.dht.find_providers(&self.node, &chunk, &LookupOptions { paths: 2 }).await.into_iter().filter(|r| r.kind == ProviderKind::Whole).map(|r| r.node).collect();
+            if providers.len() >= target_replicas {
+                continue;
+            }
+            let need = target_replicas - providers.len();
+            let candidates: Vec<_> = self.neighbourhood(&chunk).await.into_iter().filter(|c| c.id != self.node.id() && !providers.contains(&c.id)).collect();
+            for target in holders_of_whole(&chunk, &candidates, need) {
+                let Some(contact) = self.contact_of(&target) else { continue };
+                if matches!(self.node.request(&contact, &Request::PutChunk { id: chunk, data: data.to_vec() }).await, Ok(Response::Ok)) {
+                    placed += 1;
+                }
+            }
+        }
+        self.service.demand.decay();
+        placed
     }
 
     pub fn set_inference_active(&self, active: bool) {

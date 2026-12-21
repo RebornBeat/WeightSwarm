@@ -407,3 +407,60 @@ async fn fragments_are_rejected_without_a_trusted_plan() {
     assert!(matches!(r, Response::Denied(_)), "{r:?}");
     assert!(holder.frags.indexes(&id).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn popular_chunks_gain_providers_as_demand_grows() {
+    let homes: Vec<_> = (0..7).map(|_| tempfile::tempdir().unwrap()).collect();
+    let seeder = spawn(cfg(&homes[0])).await;
+    let model = install(&seeder, 21, 700_000);
+    seeder.announce_model(&model.root).await.unwrap();
+    let mut others = Vec::new();
+    for h in &homes[1..] {
+        let s = spawn(cfg(h)).await;
+        s.join(&[seeder.contact()]).await;
+        others.push(s);
+    }
+    // several consumers pull the model; they do NOT re-announce, so the seeder stays the only provider
+    for l in &others[..3] {
+        let env = l.pull_manifest(&model.root, None).await.unwrap();
+        let p = WeightProvider::new(env.manifest.clone(), l.sources(), None, ProviderConfig::default()).unwrap();
+        read_all(&p, &model).await;
+    }
+    let chunk = *model.manifest.unique_chunk_ids().iter().next().unwrap();
+    let providers_before = others[5].dht.find_providers(&others[5].node, &chunk, &ws_net::dht::LookupOptions::default()).await.into_iter().filter(|r| r.kind == ProviderKind::Whole).count();
+    assert_eq!(providers_before, 1);
+    assert!(seeder.service.demand.hottest(100, 3).iter().any(|(c, n)| *c == chunk && *n >= 3));
+
+    let placed = seeder.replicate_hot(100, 3, 4).await;
+    assert!(placed >= 3, "placed {placed}");
+    tokio::time::sleep(Duration::from_millis(500)).await; // replicas announce asynchronously
+    let providers_after = others[5].dht.find_providers(&others[5].node, &chunk, &ws_net::dht::LookupOptions::default()).await.into_iter().filter(|r| r.kind == ProviderKind::Whole).count();
+    assert!(providers_after >= 3, "{providers_before} → {providers_after}");
+    // a replica serves correct bytes
+    let holder = others.iter().find(|o| o.store.contains(&chunk)).expect("some peer holds a replica");
+    assert_eq!(holder.store.get(&chunk).unwrap().unwrap(), seeder.store.get(&chunk).unwrap().unwrap());
+    // demand is decayed after a pass, so a quiet chunk stops being replicated
+    assert!(seeder.service.demand.hottest(100, 1_000).is_empty());
+}
+
+#[tokio::test]
+async fn replication_rejects_lies_and_respects_budgets() {
+    let (h1, h2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut tight = cfg(&h1);
+    tight.service.replica_budget = 1000;
+    let holder = spawn(tight).await;
+    let sender = spawn(cfg(&h2)).await;
+    let good = random_bytes(5000, 1);
+    // wrong bytes for the claimed id
+    let r = sender.node.request(&holder.contact(), &Request::PutChunk { id: ObjectId::of(b"other"), data: good.clone() }).await.unwrap();
+    assert!(matches!(r, Response::Denied(_)), "{r:?}");
+    assert!(!holder.store.contains(&ObjectId::of(b"other")));
+    // correct bytes but over the replica budget
+    let r = sender.node.request(&holder.contact(), &Request::PutChunk { id: ObjectId::of(&good), data: good.clone() }).await.unwrap();
+    assert!(matches!(r, Response::Busy { .. }), "{r:?}");
+    assert!(!holder.store.contains(&ObjectId::of(&good)));
+    let small = random_bytes(500, 2);
+    let r = sender.node.request(&holder.contact(), &Request::PutChunk { id: ObjectId::of(&small), data: small.clone() }).await.unwrap();
+    assert!(matches!(r, Response::Ok));
+    assert!(holder.store.contains(&ObjectId::of(&small)));
+}

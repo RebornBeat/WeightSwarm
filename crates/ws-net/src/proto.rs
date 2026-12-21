@@ -52,6 +52,9 @@ pub enum Request {
     GetManifest { root: ObjectId },
     /// Proof-of-storage: return fragment `index` of `chunk` with its proof.
     Challenge { chunk: ObjectId, index: u16, nonce: [u8; 16] },
+    /// Replicate a whole chunk onto this node (hot-object replication). The
+    /// receiver verifies the hash and decides whether it has room.
+    PutChunk { id: ObjectId, data: Vec<u8> },
     /// Push a fragment this node should store (diffusion / repair).
     PutFragment { fragment: Box<Fragment> },
     /// Fetch the signed erasure plan (JSON) for a manifest.

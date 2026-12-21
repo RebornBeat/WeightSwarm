@@ -2,7 +2,7 @@
 //! reciprocity and shaped by the upload budget.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use ws_core::{Error, ObjectId, Result};
@@ -60,11 +60,43 @@ impl PlanStore {
 pub struct ServiceConfig {
     /// Total bytes of fragments this node agrees to store for others.
     pub fragment_budget: u64,
+    /// Total bytes of replicated whole chunks this node accepts from peers.
+    pub replica_budget: u64,
 }
 
 impl Default for ServiceConfig {
     fn default() -> Self {
-        ServiceConfig { fragment_budget: 50 << 30 }
+        ServiceConfig { fragment_budget: 50 << 30, replica_budget: 20 << 30 }
+    }
+}
+
+/// How often each chunk has been requested from this node: the signal for
+/// replicating popular objects further.
+#[derive(Default)]
+pub struct DemandTracker {
+    counts: Mutex<std::collections::HashMap<ObjectId, u64>>,
+}
+
+impl DemandTracker {
+    pub fn record(&self, id: &ObjectId) {
+        *self.counts.lock().unwrap_or_else(|p| p.into_inner()).entry(*id).or_default() += 1;
+    }
+
+    /// The `n` most-requested chunks with at least `min` requests.
+    pub fn hottest(&self, n: usize, min: u64) -> Vec<(ObjectId, u64)> {
+        let mut v: Vec<(ObjectId, u64)> = self.counts.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(_, c)| **c >= min).map(|(k, c)| (*k, *c)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+
+    /// Halves every count so demand reflects the recent past, not history.
+    pub fn decay(&self) {
+        let mut m = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, c| {
+            *c /= 2;
+            *c > 0
+        });
     }
 }
 
@@ -82,6 +114,8 @@ pub struct Service {
     node: OnceLock<Weak<Node>>,
     announce_pending: Arc<std::sync::Mutex<std::collections::HashSet<ObjectId>>>,
     pub provider_ttl: u32,
+    pub demand: DemandTracker,
+    replica_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Service {
@@ -98,7 +132,7 @@ impl Service {
         shaper: Arc<Shaper>,
         cfg: ServiceConfig,
     ) -> Self {
-        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600 }
+        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default() }
     }
 
     pub fn attach(&self, node: &Arc<Node>) {
@@ -177,6 +211,7 @@ impl Service {
         let Some(data) = self.read_local_chunk(&id, 0).await else { return Response::NotFound };
         self.shaper.wait(class, data.len() as u64).await;
         self.ledger.record_served(peer.id, data.len() as u64, now_unix());
+        self.demand.record(&id);
         Response::Chunk(data.to_vec())
     }
 
@@ -191,6 +226,38 @@ impl Service {
         self.shaper.wait(class, f.data.len() as u64).await;
         self.ledger.record_served(peer.id, f.data.len() as u64, now_unix());
         Response::Fragment(Box::new(f))
+    }
+
+    async fn put_chunk(&self, peer: Peer, id: ObjectId, data: Vec<u8>) -> Response {
+        if self.ledger.class_of(&peer.id, now_unix()) == Class::Denied {
+            return Response::Denied("sender has been denied service".into());
+        }
+        if data.len() > ws_core::chunker::MAX_CHUNK || ObjectId::of(&data) != id {
+            self.ledger.record_corrupt(peer.id, now_unix());
+            return Response::Denied("data does not hash to the claimed id".into());
+        }
+        let len = data.len() as u64;
+        let used = self.replica_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if used + len > self.cfg.replica_budget {
+            return Response::Busy { retry_ms: 60_000 };
+        }
+        let store = self.store.clone();
+        match tokio::task::spawn_blocking(move || store.put_trusted(&id, &data)).await {
+            Ok(Ok(new)) => {
+                if new {
+                    self.replica_bytes.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(node) = self.node.get().and_then(Weak::upgrade) {
+                    let (dht, ttl) = (self.dht.clone(), self.provider_ttl);
+                    tokio::spawn(async move {
+                        dht.announce(&node, &id, ws_net::ProviderKind::Whole, ttl).await;
+                    });
+                }
+                Response::Ok
+            }
+            Ok(Err(e)) => Response::Error(e.to_string()),
+            Err(e) => Response::Error(e.to_string()),
+        }
     }
 
     async fn put_fragment(&self, peer: Peer, f: ws_erasure::Fragment) -> Response {
@@ -259,6 +326,7 @@ impl Handler for Service {
                 },
                 Err(e) => Response::Error(e.to_string()),
             },
+            Request::PutChunk { id, data } => self.put_chunk(peer, id, data).await,
             Request::PutFragment { fragment } => self.put_fragment(peer, *fragment).await,
             Request::Present { credential } => match Credential::from_bytes(&credential) {
                 Ok(c) => match self.ledger.present(peer.id, &c, now_unix()) {
