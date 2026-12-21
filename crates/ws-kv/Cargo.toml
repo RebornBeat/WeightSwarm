@@ -9,3 +9,7 @@ license.workspace = true
 blake3.workspace = true
 serde.workspace = true
 ws-core.workspace = true
+ws-quant.workspace = true
+
+[dev-dependencies]
+ws-telemetry.workspace = true

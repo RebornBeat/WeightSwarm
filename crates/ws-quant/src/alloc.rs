@@ -38,7 +38,7 @@ pub enum AllocError {
 /// Upper bound on DP table cells (tensors × byte buckets) so huge models
 /// stay within memory; the byte unit grows to fit.
 const MAX_CELLS: usize = 40_000_000;
-const MAX_BUCKETS: u64 = 400_000;
+const MAX_BUCKETS: u64 = 16_000_000;
 
 /// Chooses one option per tensor minimising total error within `budget`
 /// bytes. This is a multiple-choice knapsack; it is solved exactly by

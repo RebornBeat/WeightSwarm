@@ -1758,6 +1758,8 @@ dependencies = [
  "blake3",
  "serde",
  "ws-core",
+ "ws-quant",
+ "ws-telemetry",
 ]
 
 [[package]]

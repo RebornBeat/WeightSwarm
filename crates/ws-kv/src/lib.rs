@@ -8,6 +8,7 @@
 
 pub mod blocks;
 pub mod cache;
+pub mod quant;
 pub mod scope;
 
 pub use blocks::{BlockHash, chain_hashes};
