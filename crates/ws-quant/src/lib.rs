@@ -1,0 +1,15 @@
+//! Weight quantization.
+//!
+// Block formats are walked with `chunks_exact(BLOCK)` zipped against other
+// slices; `as_chunks` would only add type juggling to the same iteration.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+pub mod alloc;
+pub mod convert;
+pub mod derive;
+pub mod formats;
+pub mod gguf;
+pub mod metrics;
+pub mod tournament;
+
+pub use formats::{Format, QuantMatrix, quantize_weighted};

@@ -1,6 +1,7 @@
 //! `weightswarm`: import, inspect, verify, stream and export models through
 //! the content-addressed store.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -110,6 +111,24 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Quantize a stored model into a GGUF artifact and register it as a
+    /// variant of its source.
+    Quantize {
+        reference: String,
+        /// Target format (q8_0, q5_1, q5_0, q4_1, q4_0, f16).
+        #[arg(long, conflicts_with = "budget")]
+        format: Option<String>,
+        /// Mixed precision: pick the best format per tensor within this size.
+        #[arg(long, value_parser = parse_size)]
+        budget: Option<u64>,
+        /// Output .gguf path.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        revision: Option<String>,
+    },
     /// Run a swarm node: serve what this store holds and help other peers.
     Node {
         /// UDP address to listen on.
@@ -282,6 +301,160 @@ async fn start_swarm(home: &Path, listen: std::net::SocketAddr, trust: ws_swarm:
         cfg.lan = Some(ws_swarm::lan::LanConfig::standard());
     }
     ws_swarm::Swarm::start(identity, cfg).await
+}
+
+/// Quantizes every eligible tensor of `provider`'s model into `out` and
+/// registers the result (linked, zero-copy) as a variant of `source`.
+#[allow(clippy::too_many_arguments)]
+async fn quantize_model(
+    store: &ObjectStore,
+    provider: &WeightProvider,
+    source: &ObjectId,
+    format: Option<&str>,
+    budget: Option<u64>,
+    out: &Path,
+    name: Option<String>,
+    revision: Option<String>,
+) -> Result<String> {
+    use ws_quant::alloc::{TensorOption, TensorSpec, allocate};
+    use ws_quant::formats::{Format, QuantMatrix};
+    use ws_quant::gguf::{Meta, OutTensor};
+
+    let env = store.load_envelope(source)?;
+    let src = &env.manifest;
+    let fixed = match format {
+        Some(f) => Some(Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")))?),
+        None if budget.is_none() => return Err(Error::Store("give --format or --budget".into())),
+        None => None,
+    };
+
+    // classify tensors: 2-D float matrices with block-aligned rows are
+    // quantizable; everything else is carried as F32
+    struct Plan {
+        name: String,
+        shape: Vec<u64>,
+        dtype: String,
+        quantizable: bool,
+    }
+    let plans: Vec<Plan> = src
+        .tensors
+        .iter()
+        .filter(|t| src.files[t.file as usize].kind == ws_core::manifest::FileKind::Safetensors)
+        .map(|t| Plan {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
+            quantizable: t.shape.len() == 2 && t.shape[1] % 32 == 0 && matches!(t.dtype.as_str(), "F32" | "F16" | "BF16"),
+        })
+        .collect();
+    if plans.is_empty() {
+        return Err(Error::Store("source model has no safetensors tensors to quantize".into()));
+    }
+    for p in plans.iter().filter(|p| !p.quantizable) {
+        if !matches!(p.dtype.as_str(), "F32" | "F16" | "BF16") {
+            return Err(Error::Store(format!("tensor '{}' has unsupported dtype {}", p.name, p.dtype)));
+        }
+    }
+
+    // choose a format per quantizable tensor
+    let mut chosen: HashMap<String, Format> = HashMap::new();
+    if let Some(f) = fixed {
+        for p in plans.iter().filter(|p| p.quantizable) {
+            chosen.insert(p.name.clone(), f);
+        }
+    } else if let Some(budget) = budget {
+        let mut specs = Vec::new();
+        let mut fixed_bytes = 0u64;
+        for p in &plans {
+            let elems: u64 = p.shape.iter().product();
+            if !p.quantizable {
+                fixed_bytes += elems * 4;
+                continue;
+            }
+            let view = provider.read_tensor(&p.name, ReadOptions::lane(Lane::Background)).await?;
+            let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes()).ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
+            let cols = p.shape[1] as usize;
+            // estimate error on a row sample to keep planning cheap
+            let rows = data.len() / cols;
+            let step = (rows / 64).max(1);
+            let sample: Vec<f32> = (0..rows).step_by(step).flat_map(|r| data[r * cols..(r + 1) * cols].iter().copied()).collect();
+            let options = [Format::Q4_0, Format::Q4_1, Format::Q5_0, Format::Q5_1, Format::Q8_0, Format::F16]
+                .into_iter()
+                .map(|f| {
+                    let q = QuantMatrix::quantize(f, &sample, cols, None);
+                    let err = ws_quant::metrics::tensor_error(&sample, &q.dequantize()).mse * elems as f64;
+                    TensorOption { format: f, bytes: (elems / f.block_elems() as u64) * f.block_bytes() as u64, error: err }
+                })
+                .collect();
+            specs.push(TensorSpec { name: p.name.clone(), options });
+        }
+        let avail = budget.checked_sub(fixed_bytes).ok_or_else(|| Error::Store(format!("budget is below the {} of non-quantizable tensors", human(fixed_bytes))))?;
+        let alloc = allocate(&specs, avail).map_err(|e| Error::Store(e.to_string()))?;
+        for (s, c) in specs.iter().zip(&alloc.choice) {
+            chosen.insert(s.name.clone(), s.options[*c].format);
+        }
+    }
+
+    // quantize and collect output tensors
+    let mut outs = Vec::new();
+    let mut tally: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for p in &plans {
+        let view = provider.read_tensor(&p.name, ReadOptions::lane(Lane::Background)).await?;
+        let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes()).ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
+        let (fmt, bytes) = if p.quantizable {
+            let f = chosen[&p.name];
+            (f, QuantMatrix::quantize(f, &data, p.shape[1] as usize, None).data)
+        } else {
+            (Format::F32, data.iter().flat_map(|x| x.to_le_bytes()).collect())
+        };
+        *tally.entry(fmt.name()).or_default() += 1;
+        outs.push(OutTensor { name: p.name.clone(), shape: p.shape.clone(), format: fmt, data: bytes });
+    }
+    let total: u64 = outs.iter().map(|t| t.data.len() as u64).sum();
+    let weights: u64 = outs.iter().map(|t| t.shape.iter().product::<u64>()).sum();
+    let model_name = name.unwrap_or_else(|| format!("{}-quant", src.name));
+    let meta = vec![
+        ("general.architecture".to_string(), Meta::Str(src.architecture.family.clone().unwrap_or_else(|| "unknown".into()))),
+        ("general.name".to_string(), Meta::Str(model_name.clone())),
+        ("general.quantization_version".to_string(), Meta::U32(2)),
+        ("general.source_manifest".to_string(), Meta::Str(source.to_hex())),
+    ];
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create(out)?;
+    ws_quant::gguf::write(std::io::BufWriter::new(file), &meta, &outs)?;
+
+    // register the artifact as a variant of its source, linked in place
+    let revision = revision.unwrap_or_else(|| match (fixed, budget) {
+        (Some(f), _) => f.name().to_lowercase(),
+        (None, Some(b)) => format!("mixed-{}", b >> 20),
+        _ => "quant".into(),
+    });
+    let opts = ImportOptions {
+        name: model_name,
+        revision,
+        license: src.license.clone(),
+        source: Some(format!("quantized from {source}")),
+        created_unix: now_unix(),
+        base: Some(ws_core::manifest::BaseRef { manifest: *source, relation: ws_core::manifest::Relation::Variant }),
+    };
+    let abs = out.canonicalize()?;
+    let result = import_path(&abs, &opts, &mut NullSink)?;
+    let root = store.save_envelope(&Envelope::unsigned(result.manifest))?;
+    store.save_link(&LinkRecord {
+        manifest: root,
+        base: abs.parent().map(Path::to_path_buf).unwrap_or_default(),
+        files: result.files.iter().map(|f| LinkFile { path: f.rel.clone(), size: f.size, mtime_ns: f.mtime_ns }).collect(),
+    })?;
+    let mix: Vec<String> = tally.iter().map(|(k, v)| format!("{v}×{k}")).collect();
+    Ok(format!(
+        "root        {root}\nvariant of  {source}\nformats     {}\nsize        {} ({:.2} effective bits/weight)\nwritten     {}",
+        mix.join(" "),
+        human(total),
+        total as f64 * 8.0 / weights as f64,
+        out.display()
+    ))
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -531,6 +704,13 @@ async fn run(cli: Cli) -> Result<()> {
             println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
+        }
+
+        Cmd::Quantize { reference, format, budget, out, name, revision } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            let rep = quantize_model(&store, &provider, &root, format.as_deref(), budget, &out, name, revision).await?;
+            println!("{rep}");
         }
 
         Cmd::Node { listen, seeds, lan, upload_limit, trust } => {

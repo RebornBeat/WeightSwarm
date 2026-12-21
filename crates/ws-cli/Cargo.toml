@@ -24,7 +24,11 @@ ws-store.workspace = true
 ws-net.workspace = true
 ws-erasure.workspace = true
 ws-swarm.workspace = true
+ws-quant.workspace = true
+ws-telemetry.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
+half = "2"
+ws-telemetry.workspace = true

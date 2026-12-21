@@ -282,3 +282,74 @@ fn publish_erasure_codes_a_model_across_running_nodes() {
     assert!(frag_files > 0, "no fragments were stored anywhere");
     drop(daemons);
 }
+
+// ───────────────────────────── quantization ─────────────────────────────
+
+fn f16_model(e: &Env) -> PathBuf {
+    let dir = e.work.path().join("f16model");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f16_bytes = |n: usize, seed: u64| -> Vec<u8> {
+        let mut rng = ws_telemetry::stats::Rng::new(seed);
+        (0..n).flat_map(|_| half::f16::from_f32((rng.unit() as f32 - 0.5) * 0.1).to_le_bytes()).collect()
+    };
+    let t = |name, rows: u64, cols: u64, seed| StTensor { name, dtype: "F16", shape: vec![rows, cols], data: f16_bytes((rows * cols) as usize, seed) };
+    let norm = StTensor { name: "norm", dtype: "F32", shape: vec![64], data: (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect() };
+    std::fs::write(dir.join("model.safetensors"), safetensors(&[t("attn", 64, 128, 1), t("mlp", 128, 128, 2), norm], &[])).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    dir
+}
+
+#[test]
+fn quantize_produces_a_valid_gguf_variant() {
+    let e = env();
+    let dir = f16_model(&e);
+    let out = e.ok(&["import", dir.to_str().unwrap(), "--name", "src", "--revision", "f16"]);
+    let src_root = root_of(&out);
+    let gguf_path = e.work.path().join("out/model-q4_0.gguf");
+    let q = e.ok(&["quantize", "src", "--format", "q4_0", "--out", gguf_path.to_str().unwrap()]);
+    assert!(q.contains("variant of"), "{q}");
+    assert!(q.contains("2×Q4_0") && q.contains("1×F32"), "{q}");
+
+    // the file is a real GGUF that the independent parser understands
+    let bytes = std::fs::read(&gguf_path).unwrap();
+    let p = ws_core::format::parse_gguf(&bytes[..], bytes.len() as u64, "q").unwrap();
+    assert_eq!(p.family.as_deref(), Some("llama"));
+    let attn = p.tensors.iter().find(|t| t.name == "attn").unwrap();
+    assert_eq!((attn.dtype.as_str(), attn.shape.clone()), ("Q4_0", vec![128, 64]));
+    // roughly a quarter the F16 size, as 4.5 bits/weight promises
+    let src_size = std::fs::metadata(dir.join("model.safetensors")).unwrap().len() as f64;
+    assert!((bytes.len() as f64) < src_size * 0.35, "{} vs {src_size}", bytes.len());
+
+    // it is registered as a variant of the source, and is itself verifiable
+    let show = e.ok(&["show", "src-quant@q4_0", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&show).unwrap();
+    assert_eq!(v["manifest"]["base"]["manifest"], src_root);
+    assert_eq!(v["manifest"]["base"]["relation"], "variant");
+    assert!(e.ok(&["verify", "src-quant@q4_0"]).contains("result      ok"));
+    assert!(e.ok(&["show", "src-quant@q4_0", "--tensors"]).contains("[Q4_0]"));
+
+    // bad inputs
+    assert!(e.fail(&["quantize", "src", "--format", "q9", "--out", gguf_path.to_str().unwrap()]).contains("unknown format"));
+    assert!(e.fail(&["quantize", "src", "--out", gguf_path.to_str().unwrap()]).contains("--format or --budget"));
+}
+
+#[test]
+fn mixed_precision_budget_is_respected_and_beats_uniform_q4_on_error() {
+    let e = env();
+    let dir = f16_model(&e);
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "src", "--revision", "f16"]);
+    let size = |fmt: &str| {
+        let p = e.work.path().join(format!("{fmt}.gguf"));
+        e.ok(&["quantize", "src", "--format", fmt, "--out", p.to_str().unwrap()]);
+        std::fs::metadata(p).unwrap().len()
+    };
+    let (q4, q8) = (size("q4_0"), size("q8_0"));
+    let budget = (q4 + q8) / 2;
+    let mixed_path = e.work.path().join("mixed.gguf");
+    let out = e.ok(&["quantize", "src", "--budget", &budget.to_string(), "--out", mixed_path.to_str().unwrap()]);
+    let mixed = std::fs::metadata(&mixed_path).unwrap().len();
+    assert!(mixed <= budget + 4096, "mixed file {mixed} exceeds budget {budget}\n{out}"); // GGUF header/alignment overhead
+    assert!(mixed > q4, "a larger budget must buy more precision: {mixed} vs {q4}");
+    // an impossible budget fails cleanly
+    assert!(e.fail(&["quantize", "src", "--budget", "100", "--out", mixed_path.to_str().unwrap()]).starts_with("error:"));
+}

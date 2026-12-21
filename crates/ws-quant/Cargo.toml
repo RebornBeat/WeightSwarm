@@ -1,0 +1,18 @@
+[package]
+name = "ws-quant"
+description = "Weight quantization: ggml-layout block formats, importance-weighted search, mixed precision, tournament, GGUF writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+half = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ws-core.workspace = true
+ws-telemetry.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
