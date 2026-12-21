@@ -1,0 +1,22 @@
+[package]
+name = "ws-foundry"
+description = "Specialized Engine Foundry: model execution blueprints, lever registry, autotuning tournaments, signed execution capsules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ws-core.workspace = true
+ws-infer.workspace = true
+ws-moe.workspace = true
+ws-quant.workspace = true
+ws-telemetry.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }

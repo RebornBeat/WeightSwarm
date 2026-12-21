@@ -311,11 +311,19 @@ impl QuantMatrix {
     /// `y = W · x` computed directly on the quantized blocks (no full
     /// dequantization), the way an inference kernel consumes them.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
-        assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        self.matvec_rows(x, 0, y);
+    }
+
+    /// Computes rows `first_row .. first_row + out.len()` of `W·x` into
+    /// `out`, so callers can split the work across threads.
+    pub fn matvec_rows(&self, x: &[f32], first_row: usize, out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert!(first_row + out.len() <= self.rows, "row range out of bounds");
         let rb = self.format.row_bytes(self.cols);
-        for (row, out) in self.data.chunks_exact(rb).zip(y.iter_mut()) {
-            *out = dot_row(self.format, row, x);
+        let rows = &self.data[first_row * rb..(first_row + out.len()) * rb];
+        for (row, o) in rows.chunks_exact(rb).zip(out.iter_mut()) {
+            *o = dot_row(self.format, row, x);
         }
     }
 }

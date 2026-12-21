@@ -1713,6 +1713,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-foundry"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "ws-core",
+ "ws-infer",
+ "ws-moe",
+ "ws-quant",
+ "ws-telemetry",
+]
+
+[[package]]
 name = "ws-infer"
 version = "0.1.0"
 dependencies = [
