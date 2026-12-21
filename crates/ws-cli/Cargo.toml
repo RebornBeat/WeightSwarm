@@ -1,0 +1,27 @@
+[package]
+name = "ws-cli"
+description = "The weightswarm command-line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "weightswarm"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ws-core.workspace = true
+ws-provider.workspace = true
+ws-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
