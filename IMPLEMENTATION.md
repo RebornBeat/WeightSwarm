@@ -90,12 +90,32 @@ Q8_0 and from 31 ms to about 5 ms for Q4_0 (`cargo test --release -p ws-quant
 --lib bench_matvec -- --ignored --nocapture`). Other formats (K-quants,
 Q5_x) use the portable decoder and are slower; there is no GPU path.
 
-**Unverified against reference outputs.** The runtime's forward pass is checked
-against an independent naive implementation written from the published
-architecture descriptions (Llama, Gemma 1/2/3), and the K-quant and GGUF
-readers against hand-packed blocks. None of it has been compared with
-llama.cpp or Hugging Face output on a real checkpoint yet; that comparison
-needs a real model file and is the first thing to do when one is available.
+**Verified against Hugging Face transformers on real checkpoints** (float32
+reference, `scripts/verify_model.py`; next-token logits, a 12-token greedy
+continuation and token ids on 17 awkward texts including emoji, CJK, code and
+control characters). Each model was downloaded, its SHA-256 checked against the
+hub, tested, and deleted before the next:
+
+| Model | Family features exercised | Logit difference | Greedy | Tokens |
+|---|---|---|---|---|
+| Gemma 3 270M (`unsloth/gemma-3-270m`) | (1+w) norms, post-norms, QK-norm, sliding/global layers, two RoPE bases, GeGLU, SentencePiece tokenizer.json; also a prompt longer than the window | 2e-5 | identical | 17/17 |
+| Llama 3.2 1B (`unsloth/Llama-3.2-1B`) | GQA, tied embeddings, Llama 3 RoPE scaling, regex pre-tokenizer, BOS from the post-processor | 1e-5 | identical | 17/17 |
+| Qwen 2.5 0.5B (`unsloth/Qwen2.5-0.5B`) | QKV biases, tied embeddings | 1e-5 | identical | 17/17 |
+| Qwen 3 0.6B Base (`Qwen/Qwen3-0.6B-Base`) | QK-norm, explicit head size | 1e-5 | identical | 17/17 |
+
+Quantized runs of the same files (Q8_0 re-quantize-on-load: logit difference
+0.14, same top-1 and greedy text; Q4_0: top-1 unchanged, 1.6 on the worst of
+the top ten) and layer streaming give the same text as the resident run.
+
+The Muse Glimmer 1.5 text decoder is implemented from the public transformers
+source and checked against a faithful torch port of those classes on a random
+tiny model (`scripts/glimmer_reference.py`, difference < 1e-5). The real 30B
+checkpoint has not been run: it needs ~16 GB for the Q4_K GGUF and several
+minutes per token on this machine's CPU (see "What it takes to run Glimmer").
+
+**Still unverified against reference outputs:** Mistral, Gemma 2, the K-quant
+and GGUF readers on a real GGUF file (they are checked against hand-packed
+blocks only), and tokenizers other than those in the table.
 
 **Closing the verification gap on a real checkpoint** (needs the model files and
 Python with `transformers`; run once per architecture family):
