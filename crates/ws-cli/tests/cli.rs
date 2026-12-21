@@ -416,3 +416,101 @@ fn expert_packs_are_built_from_hf_and_gguf_layouts_and_verify() {
     e.ok(&["import", plain.to_str().unwrap(), "--name", "dense", "--revision", "d"]);
     assert!(e.fail(&["expertpack", "build", "dense@d", "--out", gpack.to_str().unwrap()]).contains("no expert tensors"));
 }
+
+// ───────────────────────────── planning ─────────────────────────────
+
+fn llama_like_model(e: &Env) -> PathBuf {
+    let dir = e.work.path().join("llama");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f16 = |n: usize, seed: u64| -> Vec<u8> {
+        let mut rng = ws_telemetry::stats::Rng::new(seed);
+        (0..n).flat_map(|_| half::f16::from_f32((rng.unit() as f32 - 0.5) * 0.1).to_le_bytes()).collect()
+    };
+    let t = |name, seed| StTensor { name, dtype: "F16", shape: vec![256, 256], data: f16(256 * 256, seed) };
+    std::fs::write(dir.join("model.safetensors"), safetensors(&[t("a", 1), t("b", 2), t("c", 3)], &[])).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"llama","num_hidden_layers":4,"num_attention_heads":8,"num_key_value_heads":2,"hidden_size":256}"#).unwrap();
+    dir
+}
+
+fn write_hw(e: &Env, gpu: &str, vram_mib: u64) -> PathBuf {
+    let devices = if gpu.is_empty() {
+        serde_json::json!([])
+    } else {
+        serde_json::json!([{"kind":"Nvidia","name":gpu,"vram_bytes":vram_mib<<20,"vram_free_bytes":vram_mib<<20,"mem_bw":1008e9,"flops":165e12,"spec_source":"SpecSheet","host_link_bps":25e9,"unified":false}])
+    };
+    let hw = serde_json::json!({"cpu_cores":16,"ram_bytes":64u64<<30,"ram_free_bytes":48u64<<30,"ram_bw":60e9,"cpu_flops":6e11,"disk_read_bps":3e9,"devices":devices});
+    let p = e.work.path().join(format!("hw-{vram_mib}.json"));
+    std::fs::write(&p, hw.to_string()).unwrap();
+    p
+}
+
+#[test]
+fn plan_chooses_among_a_model_and_its_quantized_variants() {
+    let e = env();
+    let dir = llama_like_model(&e);
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "tiny", "--revision", "f16"]);
+    let q = e.work.path().join("tiny-q4.gguf");
+    e.ok(&["quantize", "tiny@f16", "--format", "q4_0", "--out", q.to_str().unwrap(), "--name", "tiny", "--revision", "q4_0"]);
+    let hw = write_hw(&e, "NVIDIA GeForce RTX 4090", 24564);
+    let hw = hw.to_str().unwrap();
+
+    // both variants are discovered; for a model this small, fixed per-layer
+    // overhead dominates, so q4 is ~1% faster and not worth 5% of quality
+    let out = e.ok(&["plan", "tiny@f16", "--profile", "max-speed", "--hardware", hw, "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(plan["chosen"]["variant"], "tiny@f16", "{out}");
+    let alts = plan["alternatives"].as_array().unwrap();
+    let q4 = alts.iter().find(|a| a["variant"] == "tiny@q4_0").unwrap_or_else(|| panic!("q4 variant not considered: {out}"));
+    assert!(q4["quality"].as_f64().unwrap() < 1.0);
+    let (tq, tf) = (q4["decode_tps"].as_f64().unwrap(), plan["chosen"]["decode_tps"].as_f64().unwrap());
+    assert!(tq >= tf && tq < tf * 1.05, "q4 {tq} vs f16 {tf}");
+
+    // a floor above q4's estimated quality rejects it, with the reason on record
+    let out = e.ok(&["plan", "tiny@f16", "--profile", "max-speed", "--hardware", hw, "--quality-floor", "0.99", "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(plan["rejected"].as_array().unwrap().iter().any(|r| r[0] == "tiny@q4_0" && r[1].as_str().unwrap().contains("floor")), "{out}");
+
+    // a measured quality replaces the estimate (and is reflected in the plan)
+    let out = e.ok(&["plan", "tiny@f16", "--hardware", hw, "--quality", "tiny@q4_0=0.5", "--json"]);
+    let plan: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(plan["rejected"].as_array().unwrap().iter().any(|r| r[0] == "tiny@q4_0"), "q4 measured at 0.5 is below every floor: {out}");
+
+    // human-readable form explains itself
+    let text = e.ok(&["plan", "tiny@f16", "--hardware", hw]);
+    assert!(text.contains("hardware") && text.contains("→"), "{text}");
+    assert!(text.contains("nvidia"));
+}
+
+#[test]
+fn plan_refuses_to_guess_missing_architecture_and_rejects_bad_input() {
+    let e = env();
+    let dir = e.work.path().join("nometa");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = StTensor { name: "w", dtype: "F16", shape: vec![64, 64], data: random_bytes(64 * 64 * 2, 1) };
+    std::fs::write(dir.join("m.safetensors"), safetensors(&[t], &[])).unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "nometa", "--revision", "1"]);
+    let hw = write_hw(&e, "", 0);
+    let err = e.fail(&["plan", "nometa", "--hardware", hw.to_str().unwrap()]);
+    assert!(err.contains("does not say its layers"), "{err}");
+    // supplying the facts works
+    let ok = e.ok(&["plan", "nometa", "--hardware", hw.to_str().unwrap(), "--layers", "2", "--kv-heads", "2", "--head-dim", "32"]);
+    assert!(ok.contains("cpu/16c"), "{ok}");
+    assert!(e.fail(&["plan", "nometa", "--profile", "bogus", "--hardware", hw.to_str().unwrap()]).contains("unknown profile"));
+    assert!(e.fail(&["plan", "nometa", "--quality", "oops", "--layers", "1", "--kv-heads", "1", "--head-dim", "1", "--hardware", hw.to_str().unwrap()]).contains("name=value"));
+    // an impossible floor yields a clear failure, not a bad plan
+    assert!(e.fail(&["plan", "nometa", "--quality-floor", "1.5", "--layers", "2", "--kv-heads", "2", "--head-dim", "32", "--hardware", hw.to_str().unwrap()]).contains("no runnable configuration"));
+}
+
+#[test]
+fn probe_describes_this_machine() {
+    let e = env();
+    assert!(e.ok(&["probe"]).contains("cpu"));
+    let v: serde_json::Value = serde_json::from_str(&e.ok(&["probe", "--json"])).unwrap();
+    assert!(v["cpu_cores"].as_u64().unwrap() >= 1);
+    // the JSON round-trips as a --hardware file
+    let p = e.work.path().join("mine.json");
+    std::fs::write(&p, v.to_string()).unwrap();
+    let dir = llama_like_model(&e);
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "tiny", "--revision", "f16"]);
+    assert!(e.ok(&["plan", "tiny", "--hardware", p.to_str().unwrap()]).contains("→"));
+}

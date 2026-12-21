@@ -26,6 +26,8 @@ ws-erasure.workspace = true
 ws-swarm.workspace = true
 ws-quant.workspace = true
 ws-moe.workspace = true
+ws-infer.workspace = true
+ws-spec.workspace = true
 ws-telemetry.workspace = true
 
 [dev-dependencies]

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod expertpack;
+mod plan_cmd;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -113,6 +114,43 @@ enum Cmd {
     },
     /// Store summary.
     Status,
+    /// Describe this machine's compute and memory.
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose the variant, backend and placement to run a model.
+    Plan {
+        reference: String,
+        /// interactive | max-speed | throughput | quality | memory | balanced
+        #[arg(long, default_value = "balanced")]
+        profile: String,
+        #[arg(long, default_value_t = 512)]
+        prompt_tokens: u32,
+        #[arg(long, default_value_t = 256)]
+        output_tokens: u32,
+        #[arg(long, default_value_t = 1)]
+        concurrency: u32,
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Minimum acceptable quality relative to full precision (0..1).
+        #[arg(long)]
+        quality_floor: Option<f64>,
+        /// Hardware description JSON (from `probe --json`) instead of probing.
+        #[arg(long)]
+        hardware: Option<PathBuf>,
+        /// Per-variant quality, e.g. `--quality model-q4@q4_0=0.96`; replaces the estimate.
+        #[arg(long = "quality")]
+        quality: Vec<String>,
+        #[arg(long)]
+        layers: Option<u32>,
+        #[arg(long)]
+        kv_heads: Option<u32>,
+        #[arg(long)]
+        head_dim: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Build, verify and benchmark expert packs (aligned per-expert blocks).
     Expertpack {
         #[command(subcommand)]
@@ -731,6 +769,39 @@ async fn run(cli: Cli) -> Result<()> {
             println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
             println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
             println!("remaining        {}", human(r.remaining_bytes));
+        }
+
+        Cmd::Probe { json } => {
+            let hw = ws_infer::hardware::probe();
+            if json {
+                print_json(&hw)?;
+            } else {
+                println!("label       {}", hw.label());
+                println!("cpu         {} cores, ~{:.0} GFLOP/s", hw.cpu_cores, hw.cpu_flops / 1e9);
+                println!("ram         {} free of {} ({:.0} GB/s measured)", human(hw.ram_free_bytes), human(hw.ram_bytes), hw.ram_bw / 1e9);
+                if hw.devices.is_empty() {
+                    println!("accelerator none detected");
+                }
+                for d in &hw.devices {
+                    println!("accelerator {} · {} ({} free) · {:.0} GB/s · {:?} specs", d.name, human(d.vram_bytes), human(d.vram_free_bytes), d.mem_bw / 1e9, d.spec_source);
+                }
+            }
+        }
+
+        Cmd::Plan { reference, profile, prompt_tokens, output_tokens, concurrency, context, quality_floor, hardware, quality, layers, kv_heads, head_dim, json } => {
+            let root = store.resolve(&reference)?;
+            let profile = ws_infer::Profile::parse(&profile).ok_or_else(|| Error::Store(format!("unknown profile '{profile}'")))?;
+            let q: Vec<(String, f64)> = quality
+                .iter()
+                .map(|s| {
+                    let (n, v) = s.rsplit_once('=').ok_or_else(|| Error::Store(format!("--quality '{s}' must be name=value")))?;
+                    Ok((n.to_string(), v.parse::<f64>().map_err(|_| Error::Store(format!("bad quality value in '{s}'")))?))
+                })
+                .collect::<Result<_>>()?;
+            let spec = plan_cmd::spec_from_store(&store, &root, plan_cmd::Overrides { layers, kv_heads, head_dim }, &q)?;
+            let hw = plan_cmd::load_hardware(hardware.as_deref())?;
+            let opts = plan_cmd::Options { profile, prompt_tokens, output_tokens, concurrency, context, quality_floor, backends: plan_cmd::installed_backends() };
+            println!("{}", plan_cmd::run(&spec, &hw, &opts, json)?);
         }
 
         Cmd::Expertpack { cmd } => match cmd {
