@@ -1,0 +1,30 @@
+[package]
+name = "ws-net"
+description = "WeightSwarm transport: QUIC with Ed25519 node identity, wire protocol, peer scoring, Kademlia DHT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+futures.workspace = true
+hex.workspace = true
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rand_core.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x509-parser = "0.18"
+ws-core.workspace = true
+ws-erasure.workspace = true
+
+[dev-dependencies]
+ws-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
