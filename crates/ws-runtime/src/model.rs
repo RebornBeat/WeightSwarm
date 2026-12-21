@@ -166,7 +166,7 @@ impl Model {
             final_norm.iter_mut().for_each(|x| *x += 1.0);
         }
         let rotary = cfg.arch.rotary_dim.unwrap_or(cfg.head_dim);
-        if rotary == 0 || rotary > cfg.head_dim || rotary % 2 != 0 {
+        if rotary == 0 || rotary > cfg.head_dim || !rotary.is_multiple_of(2) {
             return Err(Error::Config(format!("rotary dimension {rotary} must be even and at most the head size {}", cfg.head_dim)));
         }
         let mut freqs: Vec<f32> = rope_freqs(rotary, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
