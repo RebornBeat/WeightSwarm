@@ -1,0 +1,46 @@
+//! A CPU inference runtime for Llama-family decoder models.
+//!
+//! It reads weights through the [`ws_provider::WeightProvider`] (so the same
+//! verified, content-addressed bytes that the swarm distributes are what run),
+//! executes the forward pass on quantized or float matrices, keeps a KV
+//! cache that can roll back, samples, tokenizes, and speeds decoding up with
+//! exact speculative sampling. It is a real engine — small and unfused, not
+//! a replacement for GPU runtimes.
+
+pub mod config;
+pub mod engine;
+pub mod kv;
+pub mod loader;
+pub mod matrix;
+pub mod model;
+pub mod ops;
+pub mod sampler;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+pub mod tokenizer;
+
+pub use config::Config;
+pub use engine::{Engine, GenParams, Stats};
+pub use kv::{KvCache, KvFormat};
+pub use matrix::Matrix;
+pub use model::{Model, Want};
+pub use sampler::{Sampler, SamplerConfig};
+pub use tokenizer::Tokenizer;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Config(String),
+    #[error("missing tensor '{0}'")]
+    MissingTensor(String),
+    #[error("tensor '{name}': {why}")]
+    BadTensor { name: String, why: String },
+    #[error("tokenizer: {0}")]
+    Tokenizer(String),
+    #[error("{0}")]
+    Context(String),
+    #[error(transparent)]
+    Provider(#[from] ws_core::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

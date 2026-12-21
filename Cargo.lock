@@ -1832,6 +1832,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-runtime"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "half",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "ws-core",
+ "ws-provider",
+ "ws-quant",
+ "ws-runtime",
+ "ws-spec",
+ "ws-store",
+ "ws-telemetry",
+]
+
+[[package]]
 name = "ws-spec"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,129 @@
+use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
+
+/// A weight matrix, float or block-quantized.
+#[derive(Clone, Debug)]
+pub enum Matrix {
+    F32 { rows: usize, cols: usize, data: Vec<f32> },
+    Quant(QuantMatrix),
+}
+
+impl Matrix {
+    pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Matrix {
+        assert_eq!(data.len(), rows * cols);
+        Matrix::F32 { rows, cols, data }
+    }
+
+    /// Quantizes to `fmt` when the width allows it, otherwise keeps floats.
+    pub fn quantized(rows: usize, cols: usize, data: &[f32], fmt: Format) -> Matrix {
+        if cols.is_multiple_of(BLOCK) && !matches!(fmt, Format::F32 | Format::F16) {
+            Matrix::Quant(QuantMatrix::quantize(fmt, data, cols, None))
+        } else {
+            Matrix::from_f32(rows, cols, data.to_vec())
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Matrix::F32 { rows, .. } => *rows,
+            Matrix::Quant(q) => q.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Matrix::F32 { cols, .. } => *cols,
+            Matrix::Quant(q) => q.cols,
+        }
+    }
+
+    /// Resident bytes.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Matrix::F32 { data, .. } => data.len() * 4,
+            Matrix::Quant(q) => q.data.len(),
+        }
+    }
+
+    /// Dequantizes row `i` into `out`.
+    pub fn row(&self, i: usize, out: &mut [f32]) {
+        match self {
+            Matrix::F32 { cols, data, .. } => out.copy_from_slice(&data[i * cols..(i + 1) * cols]),
+            Matrix::Quant(q) => {
+                let rb = q.format.row_bytes(q.cols);
+                dequantize_row(q.format, &q.data[i * rb..(i + 1) * rb], out);
+            }
+        }
+    }
+
+    fn rows_into(&self, x: &[f32], first: usize, out: &mut [f32]) {
+        match self {
+            Matrix::F32 { cols, data, .. } => {
+                for (r, o) in out.iter_mut().enumerate() {
+                    let row = &data[(first + r) * cols..(first + r + 1) * cols];
+                    *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
+                }
+            }
+            Matrix::Quant(q) => q.matvec_rows(x, first, out),
+        }
+    }
+
+    /// `y = W·x`, split across `threads` when the matrix is big enough to pay for it.
+    pub fn matvec(&self, x: &[f32], y: &mut [f32], threads: usize) {
+        assert_eq!(x.len(), self.cols());
+        assert_eq!(y.len(), self.rows());
+        let work = self.rows() * self.cols();
+        if threads <= 1 || work < (1 << 18) {
+            self.rows_into(x, 0, y);
+            return;
+        }
+        let per = y.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for (i, chunk) in y.chunks_mut(per).enumerate() {
+                s.spawn(move || self.rows_into(x, i * per, chunk));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn threaded_and_serial_matvec_agree_for_float_and_quantized() {
+        let (rows, cols) = (700, 512); // large enough to take the threaded path
+        let w = data(rows * cols, 1);
+        let x = data(cols, 2);
+        for m in [Matrix::from_f32(rows, cols, w.clone()), Matrix::quantized(rows, cols, &w, Format::Q8_0)] {
+            let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
+            m.matvec(&x, &mut a, 1);
+            m.matvec(&x, &mut b, 4);
+            assert_eq!(a, b, "splitting rows must not change a single bit");
+        }
+    }
+
+    #[test]
+    fn row_access_matches_the_stored_values_and_quantization_saves_memory() {
+        let w = data(4 * 64, 3);
+        let f = Matrix::from_f32(4, 64, w.clone());
+        let q = Matrix::quantized(4, 64, &w, Format::Q8_0);
+        let (mut r1, mut r2) = (vec![0.0; 64], vec![0.0; 64]);
+        f.row(2, &mut r1);
+        q.row(2, &mut r2);
+        assert_eq!(r1, w[128..192]);
+        assert!(r1.iter().zip(&r2).all(|(a, b)| (a - b).abs() < 0.01));
+        assert!(q.bytes() < f.bytes() / 3);
+        // widths that do not fit a block stay float
+        assert!(matches!(Matrix::quantized(2, 10, &data(20, 4), Format::Q4_0), Matrix::F32 { .. }));
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "ws-runtime"
+description = "CPU inference runtime: Llama-family forward pass over the weight provider, KV cache, sampling, tokenizer, speculative decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+half = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+ws-core.workspace = true
+ws-provider.workspace = true
+ws-quant.workspace = true
+ws-spec.workspace = true
+ws-telemetry.workspace = true
+
+[features]
+testing = ["ws-core/testing"]
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
+ws-store.workspace = true
+ws-runtime = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
