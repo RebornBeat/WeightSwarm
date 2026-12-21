@@ -591,7 +591,7 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
         norm_eps: 1e-6,
         rope_theta: 1_000_000.0,
         max_seq: 512,
-        rope_interleaved: true,
+        rope_interleaved: false, // Gemma GGUFs use split-half (NEOX) rotation
         tie_embeddings: true,
     };
     let set = random_tensors(&expect, 29, Scheme::Gguf);

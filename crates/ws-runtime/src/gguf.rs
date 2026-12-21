@@ -214,7 +214,9 @@ impl Header {
             norm_eps: self.f64(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
             rope_theta: self.f64(&key("rope.freq_base")).unwrap_or(10_000.0) as f32,
             max_seq: self.u64(&key("context_length")).map_or(4096, |v| v as usize),
-            rope_interleaved: true,
+            // llama.cpp rotates adjacent pairs for Llama-family models (whose q/k weights the converter
+            // permutes to suit it) and split halves (NEOX style) for Gemma
+            rope_interleaved: !arch_name.starts_with("gemma"),
             tie_embeddings: false,
         };
         cfg.validate()?;
@@ -348,7 +350,7 @@ mod tests {
         assert_eq!(h.bool("tokenizer.ggml.add_bos_token"), Some(true));
         let c = h.config(1000).unwrap();
         assert_eq!((c.layers, c.dim, c.heads, c.kv_heads, c.head_dim, c.ffn, c.max_seq, c.vocab), (4, 64, 8, 2, 8, 128, 2048, 1000));
-        assert_eq!((c.rope_theta, c.rope_interleaved), (500000.0, true));
+        assert_eq!((c.rope_theta, c.rope_interleaved), (500000.0, true), "llama: adjacent pairs");
         assert!((c.norm_eps - 1e-6).abs() < 1e-9);
     }
 
