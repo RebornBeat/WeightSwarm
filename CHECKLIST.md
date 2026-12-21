@@ -301,8 +301,8 @@ Several "planned" items are now *buildable on CPU* because a runtime exists: 4, 
 - [ ] Packaging: `cargo install`/binaries per OS, systemd unit, Windows/macOS builds (the code is portable Rust; AVX2 paths are gated; `O_DIRECT` has fallbacks — untested off Linux).
 - [ ] A real model catalog + curation list (which models, tiers, budgets); licence checks at ingestion; signing keys.
 - [~] Observability: DONE — `/metrics/prometheus` (text exposition), JSON `/metrics`, `weightswarm doctor` (kernels, memory, disk, store, models). Open: tracing configuration, swarm-side metrics endpoint.
-- [ ] Security review (`code-review`/`security-review` skills): HTTP server exposure, API-key handling, path traversal in importer, decompression-bomb limits (done for rANS), QUIC cert pinning, DoS limits.
-- [ ] Documentation: user guide, operator guide, API reference for the OpenAI-compatible endpoints and the C ABI.
+- [~] Security review — first pass DONE: manifest path validation (absolute/`..`/NUL rejected), constant-time API-key check, request/body/timeout caps, connection cap with load shedding (new: `max_connections`, tested), web-seed token never leaves the origin host, mutation fuzzing of all parsers. Still open: QUIC cert pinning review, Sybil/eclipse tests, TLS for the HTTP server (documented as proxy-only). Original scope: (`code-review`/`security-review` skills): HTTP server exposure, API-key handling, path traversal in importer, decompression-bomb limits (done for rANS), QUIC cert pinning, DoS limits.
+- [~] Documentation: `docs/USER_GUIDE.md` and `docs/OPERATOR_GUIDE.md` written (commands, options, HTTP API, hardening, sizing). Open: a C ABI reference (`ws-ffi`), architecture deep-dive for contributors.
 
 ### E. Research items from the design docs not yet explored
 

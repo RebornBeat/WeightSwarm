@@ -51,6 +51,8 @@ weightswarm import-hf Qwen/Qwen2.5-0.5B --include '*.safetensors' --include '*.j
 weightswarm import-url weights=https://host/model.gguf config.json=https://host/config.json --name m
 #   add --copy to keep chunks on disk; without it only the manifest is stored (disks too small for the model)
 
+# guides: docs/USER_GUIDE.md, docs/OPERATOR_GUIDE.md
+
 # check this machine and store
 weightswarm doctor
 

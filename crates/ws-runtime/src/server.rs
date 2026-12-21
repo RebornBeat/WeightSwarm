@@ -36,11 +36,13 @@ pub struct ServerConfig {
     /// Use n-gram speculative decoding with this many drafted tokens.
     pub speculative: Option<usize>,
     pub read_timeout: Duration,
+    /// Simultaneous open connections (reading, waiting or streaming); beyond it new ones get 503 at once.
+    pub max_connections: usize,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        ServerConfig { model_name: "weightswarm".into(), max_concurrent: 4, max_body_bytes: 1 << 20, max_tokens_cap: 4096, kv: KvFormat::F32, api_key: None, speculative: None, read_timeout: Duration::from_secs(10) }
+        ServerConfig { model_name: "weightswarm".into(), max_concurrent: 4, max_body_bytes: 1 << 20, max_tokens_cap: 4096, kv: KvFormat::F32, api_key: None, speculative: None, read_timeout: Duration::from_secs(10), max_connections: 256 }
     }
 }
 
@@ -717,8 +719,13 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>, shutdown: impl Fu
         tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    tasks.spawn(server.clone().connection(stream));
+                if let Ok((mut stream, _)) = accepted {
+                    if tasks.len() >= server.cfg.max_connections.max(1) {
+                        // shed load instead of exhausting file descriptors and memory
+                        tasks.spawn(async move { write_error(&mut stream, api_err(503, "server_busy", "too many open connections")).await });
+                    } else {
+                        tasks.spawn(server.clone().connection(stream));
+                    }
                 }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}

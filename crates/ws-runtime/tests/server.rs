@@ -295,3 +295,24 @@ async fn json_mode_returns_only_valid_json_and_bad_formats_are_refused() {
     assert_eq!(r.status, 400);
     assert!(json(&r)["error"]["message"].as_str().unwrap().contains("speculative"));
 }
+
+#[tokio::test]
+async fn connections_beyond_the_cap_are_shed_and_capacity_returns_when_they_close() {
+    let f = start(ServerConfig { max_connections: 2, read_timeout: Duration::from_secs(30), ..ServerConfig::default() }).await;
+    // two clients that connect and say nothing hold the two slots
+    let (a, b) = (TcpStream::connect(f.addr).await.unwrap(), TcpStream::connect(f.addr).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let shed = request(f.addr, &get("/health")).await;
+    assert_eq!(shed.status, 503, "a third connection is refused immediately");
+    drop((a, b));
+    // once they hang up, service resumes
+    let mut ok = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if request(f.addr, &get("/health")).await.status == 200 {
+            ok = true;
+            break;
+        }
+    }
+    assert!(ok, "capacity comes back after clients leave");
+}
