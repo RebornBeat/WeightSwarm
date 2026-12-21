@@ -138,10 +138,18 @@ impl Tokenizer {
         self.vocab.get(s).copied().or_else(|| self.specials.iter().find(|(k, _)| k == s).map(|(_, id)| *id))
     }
 
-    /// Reads a Hugging Face `tokenizer.json` with a byte-level BPE model.
+    /// Reads a Hugging Face `tokenizer.json`: byte-level BPE (GPT-2, Llama 3, Qwen)
+    /// or SentencePiece-style BPE with `▁` spaces and byte fallback (Llama 2, Gemma, Mistral).
     pub fn from_hf_json(text: &str) -> Result<Tokenizer> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
         let model = v.get("model").ok_or_else(|| Error::Tokenizer("no 'model' section".into()))?;
+        let vocab_obj = model.get("vocab").and_then(|x| x.as_object());
+        let (to_char, _) = byte_chars();
+        let byte_level = vocab_obj.is_some_and(|m| to_char.iter().all(|c| m.contains_key(&c.to_string())));
+        let sentencepiece = model.get("byte_fallback").and_then(|b| b.as_bool()).unwrap_or(false) || (!byte_level && vocab_obj.is_some_and(|m| m.keys().any(|k| k.starts_with('▁'))));
+        if sentencepiece && !byte_level {
+            return Tokenizer::from_hf_spm_json(&v);
+        }
         let vocab = model.get("vocab").and_then(|x| x.as_object()).ok_or_else(|| Error::Tokenizer("no vocabulary".into()))?;
         let mut tokens = vec![String::new(); vocab.len()];
         for (t, id) in vocab {
@@ -345,6 +353,63 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn from_hf_spm_json(v: &serde_json::Value) -> Result<Tokenizer> {
+        let model = &v["model"];
+        let vocab = model.get("vocab").and_then(|x| x.as_object()).ok_or_else(|| Error::Tokenizer("no vocabulary".into()))?;
+        let mut tokens = vec![String::new(); vocab.len()];
+        for (t, id) in vocab {
+            let id = id.as_u64().ok_or_else(|| Error::Tokenizer("non-numeric token id".into()))? as usize;
+            *tokens.get_mut(id).ok_or_else(|| Error::Tokenizer("token ids are not contiguous".into()))? = t.clone();
+        }
+        let mut types = vec![1i64; tokens.len()];
+        let mut scores = vec![0f32; tokens.len()];
+        let index: HashMap<&str, usize> = tokens.iter().enumerate().map(|(i, t)| (t.as_str(), i)).collect();
+        // a merge's rank becomes the score of the piece it creates: earlier merges win
+        for (rank, m) in model.get("merges").and_then(|m| m.as_array()).into_iter().flatten().enumerate() {
+            let pair = match m {
+                serde_json::Value::String(s) => s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())),
+                serde_json::Value::Array(a) if a.len() == 2 => Some((a[0].as_str().unwrap_or("").to_string(), a[1].as_str().unwrap_or("").to_string())),
+                _ => None,
+            }
+            .ok_or_else(|| Error::Tokenizer("malformed merge entry".into()))?;
+            if let Some(&id) = index.get(format!("{}{}", pair.0, pair.1).as_str())
+                && scores[id] == 0.0
+            {
+                scores[id] = -(rank as f32) - 1.0;
+            }
+        }
+        for (i, t) in tokens.iter().enumerate() {
+            if t.len() == 6 && t.starts_with("<0x") && t.ends_with('>') && u8::from_str_radix(&t[3..5], 16).is_ok() {
+                types[i] = 6;
+            }
+        }
+        if let Some(unk) = model.get("unk_token").and_then(|u| u.as_str()).and_then(|u| index.get(u)) {
+            types[*unk] = 2;
+        }
+        for a in v.get("added_tokens").and_then(|a| a.as_array()).into_iter().flatten() {
+            if let (Some(c), Some(id)) = (a.get("content").and_then(|c| c.as_str()), a.get("id").and_then(|i| i.as_u64())) {
+                let id = id as usize;
+                if id >= tokens.len() {
+                    tokens.resize(id + 1, String::new());
+                    types.resize(id + 1, 1);
+                    scores.resize(id + 1, 0.0);
+                }
+                tokens[id] = c.to_string();
+                if a.get("special").and_then(|s| s.as_bool()).unwrap_or(false) && types[id] != 2 {
+                    types[id] = 3;
+                }
+            }
+        }
+        // the normalizer decides whether a dummy "▁" is prepended to the text
+        let norm = v.get("normalizer").map(|n| n.to_string()).unwrap_or_default();
+        let add_prefix = norm.contains("\"Prepend\"");
+        let mut t = Tokenizer::new_spm(tokens, scores, types, add_prefix)?;
+        t.bos = ["<bos>", "<s>"].iter().find_map(|n| t.vocab.get(*n).copied());
+        t.add_bos = t.bos.is_some();
+        t.eos = ["<eos>", "</s>"].iter().filter_map(|n| t.vocab.get(*n).copied()).collect();
+        Ok(t)
     }
 
     /// Serialises as a Hugging Face `tokenizer.json` that [`from_hf_json`](Self::from_hf_json) reads back.
@@ -566,6 +631,42 @@ mod spm_tests {
         t.bos = Some(1);
         t.add_bos = true;
         t
+    }
+
+    fn hf_spm_json(prepend: bool) -> String {
+        let mut vocab = serde_json::Map::new();
+        let mut toks: Vec<String> = vec!["<unk>".into(), "<bos>".into(), "<eos>".into()];
+        toks.extend((0..=255u32).map(|b| format!("<0x{b:02X}>")));
+        toks.extend(["▁", "t", "h", "e", "th", "▁th", "▁the", "d", "o", "g", "do", "▁do", "▁dog"].map(String::from));
+        for (i, t) in toks.iter().enumerate() {
+            vocab.insert(t.clone(), serde_json::json!(i));
+        }
+        let normalizer = if prepend { serde_json::json!({"type": "Sequence", "normalizers": [{"type": "Prepend", "prepend": "▁"}, {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]}) } else { serde_json::json!({"type": "Replace", "pattern": {"String": " "}, "content": "▁"}) };
+        serde_json::json!({
+            "normalizer": normalizer,
+            "model": {"type": "BPE", "unk_token": "<unk>", "byte_fallback": true, "vocab": vocab, "merges": ["t h", "▁ th", "▁th e", "d o", "▁ do", "▁do g"]},
+            "added_tokens": [{"id": 0, "content": "<unk>", "special": true}, {"id": 1, "content": "<bos>", "special": true}, {"id": 2, "content": "<eos>", "special": true}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn hugging_face_sentencepiece_style_tokenizers_load_and_merge_by_rank() {
+        let t = Tokenizer::from_hf_json(&hf_spm_json(false)).unwrap();
+        let pieces = |s: &str| t.encode(s).iter().map(|i| t.tokens[*i as usize].clone()).collect::<Vec<_>>();
+        assert_eq!(pieces("the dog"), vec!["th", "e", "▁dog"], "no dummy prefix: the first word has no leading ▁");
+        assert_eq!(pieces(" the dog"), vec!["▁the", "▁dog"]);
+        assert_eq!(t.decode(&t.encode("the dog")), "the dog");
+        assert_eq!((t.bos, t.add_bos, t.eos.clone()), (Some(1), true, vec![2]));
+        assert_eq!(t.encode_prompt("the")[0], 1);
+        // bytes with no piece fall back to <0xNN>; everything round-trips
+        for s in ["日本語 the", "ünï", "x\ty\n"] {
+            assert_eq!(t.decode(&t.encode(s)), s);
+        }
+        let p = Tokenizer::from_hf_json(&hf_spm_json(true)).unwrap();
+        let pp: Vec<String> = p.encode("the dog").iter().map(|i| p.tokens[*i as usize].clone()).collect();
+        assert_eq!(pp, vec!["▁the", "▁dog"], "a Prepend normalizer adds the dummy prefix");
+        assert_eq!(p.encode("<eos>"), vec![2], "special tokens in the text are recognised");
     }
 
     #[test]
