@@ -420,13 +420,14 @@ async fn popular_chunks_gain_providers_as_demand_grows() {
         s.join(&[seeder.contact()]).await;
         others.push(s);
     }
-    // several consumers pull the model; they do NOT re-announce, so the seeder stays the only provider
-    for l in &others[..3] {
-        let env = l.pull_manifest(&model.root, None).await.unwrap();
-        let p = WeightProvider::new(env.manifest.clone(), l.sources(), None, ProviderConfig::default()).unwrap();
-        read_all(&p, &model).await;
-    }
+    // Several consumers request a chunk straight from the seeder (asking directly keeps
+    // demand deterministic: through the provider, LAN peers could serve each other).
+    // They do not re-announce, so the seeder stays the only provider.
     let chunk = *model.manifest.unique_chunk_ids().iter().next().unwrap();
+    for l in &others[..3] {
+        let r = l.node.request(&seeder.contact(), &Request::GetChunk { id: chunk }).await.unwrap();
+        assert!(matches!(r, Response::Chunk(_)), "{r:?}");
+    }
     let providers_before = others[5].dht.find_providers(&others[5].node, &chunk, &ws_net::dht::LookupOptions::default()).await.into_iter().filter(|r| r.kind == ProviderKind::Whole).count();
     assert_eq!(providers_before, 1);
     assert!(seeder.service.demand.hottest(100, 3).iter().any(|(c, n)| *c == chunk && *n >= 3));
