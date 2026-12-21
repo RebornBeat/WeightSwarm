@@ -1,6 +1,7 @@
 //! WeightSwarm peer-to-peer layer.
 
 pub mod fragstore;
+pub mod curation;
 pub mod lan;
 pub mod ledger;
 pub mod placement;
