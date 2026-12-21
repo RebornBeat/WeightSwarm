@@ -72,6 +72,7 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 }
 
 /// Decodes one 256-weight block.
+#[inline(always)]
 pub fn dequantize_block(fmt: KFormat, b: &[u8], out: &mut [f32]) {
     debug_assert!(b.len() == fmt.block_bytes() && out.len() == QK_K);
     match fmt {
@@ -207,7 +208,8 @@ impl KMatrix {
         (cols.is_multiple_of(QK_K) && data.len() == rows * format.row_bytes(cols)).then_some(KMatrix { format, rows, cols, data })
     }
 
-    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+    #[inline(always)]
+    fn decode_row(&self, r: usize, out: &mut [f32]) {
         let rb = self.format.row_bytes(self.cols);
         let bb = self.format.block_bytes();
         for (blk, o) in self.data[r * rb..(r + 1) * rb].chunks_exact(bb).zip(out.chunks_exact_mut(QK_K)) {
@@ -215,17 +217,39 @@ impl KMatrix {
         }
     }
 
-    /// Rows `first .. first + n` of `Y = X·Wᵀ` for `batch` inputs (`out[b * n + r]`).
-    pub fn matmul_rows(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
-        assert_eq!(xs.len(), batch * self.cols);
-        assert_eq!(out.len(), batch * n);
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+        self.decode_row(r, out)
+    }
+
+    #[inline(always)]
+    fn matmul_body(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
         let mut row = vec![0f32; self.cols];
         for r in 0..n {
-            self.dequantize_row(first + r, &mut row);
+            self.decode_row(first + r, &mut row);
             for b in 0..batch {
                 out[b * n + r] = crate::simd::dot(&row, &xs[b * self.cols..(b + 1) * self.cols]);
             }
         }
+    }
+
+    /// The same body compiled with AVX2 enabled so the decode loops vectorise.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn matmul_avx2(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
+        self.matmul_body(xs, batch, first, n, out)
+    }
+
+    /// Rows `first .. first + n` of `Y = X·Wᵀ` for `batch` inputs (`out[b * n + r]`).
+    pub fn matmul_rows(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
+        assert_eq!(xs.len(), batch * self.cols);
+        assert_eq!(out.len(), batch * n);
+        assert!(first + n <= self.rows, "row range out of bounds");
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::use_avx2() {
+            // SAFETY: AVX2 and FMA support verified by `use_avx2`.
+            return unsafe { self.matmul_avx2(xs, batch, first, n, out) };
+        }
+        self.matmul_body(xs, batch, first, n, out)
     }
 }
 
@@ -435,6 +459,33 @@ mod tests {
         for (i, o) in out.iter().enumerate() {
             let want = d * (sc6[i / 16] as i32 - 32) as f32 * vals[i] as f32;
             assert_eq!(*o, want, "element {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn bench_kquant_matvec() {
+        let (rows, cols) = (4096, 4096);
+        let mut r = Lcg(9);
+        for fmt in [KFormat::Q4K, KFormat::Q6K] {
+            let mut data: Vec<u8> = (0..rows * fmt.row_bytes(cols)).map(|_| r.below(256) as u8).collect();
+            for blk in data.chunks_exact_mut(fmt.block_bytes()) {
+                let off = if fmt == KFormat::Q6K { 208 } else { 0 };
+                blk[off..off + 2].copy_from_slice(&f16b(0.01));
+                if fmt == KFormat::Q4K {
+                    blk[2..4].copy_from_slice(&f16b(0.005));
+                }
+            }
+            let m = KMatrix::from_bytes(fmt, rows, cols, data).unwrap();
+            let x: Vec<f32> = (0..cols).map(|_| (r.below(2000) as f32 - 1000.0) / 1000.0).collect();
+            let mut y = vec![0.0; rows];
+            m.matmul_rows(&x, 1, 0, rows, &mut y);
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                m.matmul_rows(&x, 1, 0, rows, &mut y);
+            }
+            let per = t.elapsed().as_secs_f64() / 5.0;
+            println!("{fmt:?}: {:.1} ms per 4096x4096 matvec, {:.2} GB/s of weights", per * 1e3, m.data.len() as f64 / per / 1e9);
         }
     }
 
