@@ -409,7 +409,7 @@ fn expert_packs_are_built_from_hf_and_gguf_layouts_and_verify() {
     let mut buf = r.buffer();
     let payload = r.read(ws_moe::ExpertKey::new(0, 2), &mut buf).unwrap().to_vec();
     let slice = (inner * rows * 4) as usize;
-    assert_eq!(&r.parts(ws_moe::ExpertKey::new(0, 2), &payload).unwrap()[0].1[..], &stacked[2 * slice..3 * slice], "expert 2 is the third slice of the stack");
+    assert_eq!(r.parts(ws_moe::ExpertKey::new(0, 2), &payload).unwrap()[0].1, &stacked[2 * slice..3 * slice], "expert 2 is the third slice of the stack");
 
     // a model with no experts is rejected clearly
     let plain = f16_model(&e);
