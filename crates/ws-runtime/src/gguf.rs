@@ -400,7 +400,7 @@ mod tests {
         assert!(a.gated_attention && a.qk_norm && a.post_norms && a.embed_norm && !a.norm_plus_one && !a.final_norm_plain);
         assert_eq!((c.head_dim, c.kv_heads, c.rope_interleaved, a.sliding_window, a.logit_softcap), (128, 2, false, Some(2048), Some(20.0)));
         assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && !a.is_local(7));
-        assert_eq!(a.rope_layers.as_ref().unwrap()[3], false, "global layers have no RoPE");
+        assert!(!a.rope_layers.as_ref().unwrap()[3], "global layers have no RoPE");
         assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
     }
 
