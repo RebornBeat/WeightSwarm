@@ -22,10 +22,13 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
     let n = set.scheme.names();
     let mv = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> { (0..rows).map(|r| (0..cols).map(|k| w[r * cols + k] * x[k]).sum()).collect() };
     let plus = if a.norm_plus_one { 1.0 } else { 0.0 };
-    let norm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+    let norm_with = |x: &[f32], w: &[f32], eps: f32, plus: f32| -> Vec<f32> {
         let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-        x.iter().zip(w).map(|(v, w)| v / (ms + c.norm_eps).sqrt() * (w + plus)).collect()
+        x.iter().zip(w).map(|(v, w)| v / (ms + eps).sqrt() * (w + plus)).collect()
     };
+    let norm = |x: &[f32], w: &[f32]| norm_with(x, w, c.norm_eps, plus);
+    let plain = |x: &[f32]| -> Vec<f32> { norm_with(x, &vec![1.0; x.len()], c.norm_eps, 0.0) };
+    let post_eps = a.post_norm_eps.unwrap_or(c.norm_eps);
     let rope = |v: &mut [f32], heads: usize, pos: usize, theta_base: f32, factor: f32| {
         for h in 0..heads {
             for i in 0..c.head_dim / 2 {
@@ -40,20 +43,26 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
     let gelu = |x: f32| 0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh());
     let mut x: Vec<Vec<f32>> = tokens
         .iter()
-        .map(|t| set.get(n.embed)[*t as usize * c.dim..(*t as usize + 1) * c.dim].iter().map(|v| v * a.embed_scale.unwrap_or(1.0)).collect())
+        .map(|t| {
+            let e: Vec<f32> = set.get(n.embed)[*t as usize * c.dim..(*t as usize + 1) * c.dim].iter().map(|v| v * a.embed_scale.unwrap_or(1.0)).collect();
+            if a.embed_norm { plain(&e) } else { e }
+        })
         .collect();
     for li in 0..c.layers {
         let g = |s: &str| set.get(&n.layer(li, s)).to_vec();
         let (wq, wk, wv, wo, wg, wu, wd) = (g(n.q), g(n.k), g(n.v), g(n.o), g(n.gate), g(n.up), g(n.down));
         let an = g(n.attn_norm);
         let fnw = g(if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm });
-        let local = match (a.sliding_window, a.local_layers) {
+        let local = match (a.sliding_window, &a.local_layers) {
             (None, _) => false,
             (Some(_), LocalLayers::AllButEvery(k)) => (li + 1) % k != 0,
             (Some(_), LocalLayers::EvenOnly) => li % 2 == 0,
+            (Some(_), LocalLayers::List(l)) => l[li],
         };
+        let use_rope = a.rope_layers.as_ref().is_none_or(|r| r[li]);
         let (base, factor) = if local { (a.rope_local_theta.unwrap_or(c.rope_theta), 1.0) } else { (c.rope_theta, a.rope_linear_factor) };
         let (mut qs, mut ks, mut vs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut gate_in: Vec<Vec<f32>> = Vec::new();
         for (pos, xi) in x.iter().enumerate() {
             let h = norm(xi, &an);
             let (mut q, mut k, v) = (mv(&wq, c.q_dim(), c.dim, &h), mv(&wk, c.kv_dim(), c.dim, &h), mv(&wv, c.kv_dim(), c.dim, &h));
@@ -77,8 +86,24 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                     k[hh * c.head_dim..(hh + 1) * c.head_dim].copy_from_slice(&r);
                 }
             }
-            rope(&mut q, c.heads, pos, base, factor);
-            rope(&mut k, c.kv_heads, pos, base, factor);
+            if a.qk_plain_norm {
+                for hh in 0..c.heads {
+                    let r = plain(&q[hh * c.head_dim..(hh + 1) * c.head_dim]);
+                    q[hh * c.head_dim..(hh + 1) * c.head_dim].copy_from_slice(&r);
+                }
+                for hh in 0..c.kv_heads {
+                    let r = plain(&k[hh * c.head_dim..(hh + 1) * c.head_dim]);
+                    k[hh * c.head_dim..(hh + 1) * c.head_dim].copy_from_slice(&r);
+                }
+            }
+            if let Some(qs) = a.q_scale {
+                q.iter_mut().for_each(|x| *x *= qs);
+            }
+            if use_rope {
+                rope(&mut q, c.heads, pos, base, factor);
+                rope(&mut k, c.kv_heads, pos, base, factor);
+            }
+            gate_in.push(h.clone());
             qs.push(q);
             ks.push(k);
             vs.push(v);
@@ -102,9 +127,13 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                     att[h * c.head_dim + d] = (lo..=pos).map(|t| e[t - lo] / z * vs[t][kvh * c.head_dim + d]).sum();
                 }
             }
+            if a.gated_attention {
+                let gate = mv(&g(n.attn_gate), c.q_dim(), c.dim, &gate_in[pos]);
+                att.iter_mut().zip(&gate).for_each(|(x, gv)| *x *= 1.0 / (1.0 + (-gv).exp()));
+            }
             let mut o = mv(&wo, c.dim, c.q_dim(), &att);
             if a.post_norms {
-                o = norm(&o, &g(n.post_attn));
+                o = norm_with(&o, &g(n.post_attn), post_eps, plus);
             }
             for (xa, b) in x[pos].iter_mut().zip(&o) {
                 *xa += b;
@@ -123,7 +152,7 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                 .collect();
             let mut d = mv(&wd, c.dim, c.ffn, &act);
             if a.post_norms {
-                d = norm(&d, &g(n.post_ffn));
+                d = norm_with(&d, &g(n.post_ffn), post_eps, plus);
             }
             for (xa, b) in x[pos].iter_mut().zip(&d) {
                 *xa += b;
@@ -134,7 +163,11 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
     let out = if c.tie_embeddings { set.get(n.embed).to_vec() } else { set.get(n.output).to_vec() };
     x.iter()
         .map(|xi| {
-            let l = mv(&out, c.vocab, c.dim, &norm(xi, &fnorm));
+            let fplus = if a.final_norm_plain { 0.0 } else { plus };
+            let mut l = mv(&out, c.vocab, c.dim, &norm_with(xi, &fnorm, c.norm_eps, fplus));
+            if let Some(m) = a.output_multiplier {
+                l.iter_mut().for_each(|x| *x *= m);
+            }
             match a.logit_softcap {
                 Some(cap) => l.iter().map(|v| cap * (v / cap).tanh()).collect(),
                 None => l,
@@ -770,4 +803,98 @@ fn qwen_configs_are_recognised() {
     assert_eq!((q2.head_dim, q2.kv_heads, q2.arch.qk_norm, q2.tie_embeddings), (64, 2, false, true));
     let q3 = Config::from_hf_json(r#"{"model_type":"qwen3","vocab_size":151936,"hidden_size":1024,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"intermediate_size":3072,"rope_theta":1000000.0}"#).unwrap();
     assert_eq!((q3.head_dim, q3.q_dim(), q3.arch.qk_norm), (128, 2048, true));
+}
+
+fn glimmer_like() -> Config {
+    use ws_runtime::config::{Arch, LocalLayers};
+    let local: Vec<bool> = (0..8).map(|i| (i + 1) % 4 != 0).collect();
+    Config {
+        layers: 8,
+        heads: 4,
+        kv_heads: 1,
+        head_dim: 16,
+        dim: 64,
+        ffn: 96,
+        rope_theta: 500_000.0,
+        tie_embeddings: false,
+        arch: Arch {
+            norm_plus_one: true,
+            embed_norm: true,
+            qk_plain_norm: true,
+            q_scale: Some(3.87),
+            gated_attention: true,
+            post_norms: true,
+            final_norm_plain: true,
+            post_norm_eps: Some(1e-8),
+            output_multiplier: Some(0.196),
+            logit_softcap: Some(20.0),
+            sliding_window: Some(5),
+            local_layers: LocalLayers::List(local),
+            rope_layers: Some((0..8).map(|i| (i + 1) % 4 != 0).collect()),
+            ..Arch::default()
+        },
+        ..tiny_config()
+    }
+}
+
+#[test]
+fn the_muse_glimmer_architecture_matches_the_reference() {
+    let cfg = glimmer_like();
+    for scheme in [Scheme::Hf, Scheme::HfNested] {
+        let set = random_tensors(&cfg, 61, scheme);
+        let model = set.model(None, 1);
+        let toks = prompt(14, cfg.vocab, 23); // longer than the window, with NoPE layers in play
+        let got = model.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap();
+        let want = reference_logits(&set, &toks);
+        for (p, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(max_abs_diff(g, w) < 3e-3, "{scheme:?} position {p}: {}", max_abs_diff(g, w));
+        }
+        let mut step = KvCache::new(&cfg, KvFormat::F32);
+        for (i, t) in toks.iter().enumerate() {
+            assert_eq!(model.forward(&[*t], &mut step, Want::Last).unwrap().remove(0), got[i], "incremental decoding at {i}");
+        }
+        let finite = got.iter().all(|l| l.iter().all(|x| x.is_finite() && x.abs() <= 20.0));
+        assert!(finite, "the soft cap bounds every logit by 20");
+    }
+}
+
+#[test]
+fn every_glimmer_feature_changes_the_output() {
+    use ws_runtime::config::Arch;
+    let cfg = glimmer_like();
+    let toks = prompt(14, cfg.vocab, 5);
+    let run = |a: Arch| {
+        let c = Config { arch: a, ..cfg.clone() };
+        let mut set = random_tensors(&cfg, 62, Scheme::Hf); // same weights; the architecture flags differ
+        set.cfg = c.clone();
+        set.model(None, 1).forward(&toks, &mut KvCache::new(&c, KvFormat::F32), Want::Last).unwrap().remove(0)
+    };
+    let base = run(cfg.arch.clone());
+    for (name, a) in [
+        ("embed_norm", Arch { embed_norm: false, ..cfg.arch.clone() }),
+        ("qk_plain_norm", Arch { qk_plain_norm: false, ..cfg.arch.clone() }),
+        ("q_scale", Arch { q_scale: Some(1.0), ..cfg.arch.clone() }),
+        ("nope", Arch { rope_layers: None, ..cfg.arch.clone() }),
+        ("output_multiplier", Arch { output_multiplier: Some(0.5), ..cfg.arch.clone() }),
+        ("softcap", Arch { logit_softcap: Some(2.0), ..cfg.arch.clone() }),
+        ("final_norm_plain", Arch { final_norm_plain: false, ..cfg.arch.clone() }),
+    ] {
+        assert!(max_abs_diff(&base, &run(a)) > 1e-4, "{name} has no effect");
+    }
+}
+
+#[test]
+fn a_muse_glimmer_config_json_maps_onto_the_architecture() {
+    let json = r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","vocab_size":202048,"hidden_size":6656,"num_hidden_layers":8,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"intermediate_size":19968,
+      "rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,"sliding_window":2048,"max_position_embeddings":1048576,
+      "rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"layer_rope_theta":[500000,500000,500000,0,500000,500000,500000,0],
+      "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"tie_word_embeddings":false}}"#;
+    let c = Config::from_hf_json(json).unwrap();
+    let a = &c.arch;
+    assert_eq!((c.dim, c.heads, c.kv_heads, c.head_dim, c.rope_theta, c.tie_embeddings), (6656, 32, 2, 128, 500_000.0, false));
+    assert!(a.embed_norm && a.qk_plain_norm && a.gated_attention && a.post_norms && a.norm_plus_one && a.final_norm_plain);
+    assert_eq!((a.q_scale, a.logit_softcap, a.sliding_window, a.post_norm_eps), (Some(3.87), Some(20.0), Some(2048), Some(1e-8)));
+    assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && a.is_local(4) && !a.is_local(7));
+    assert_eq!(a.rope_layers.as_ref().unwrap(), &vec![true, true, true, false, true, true, true, false]);
+    assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
 }

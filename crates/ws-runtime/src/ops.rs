@@ -10,6 +10,15 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     }
 }
 
+/// RMS normalisation without a learned weight.
+pub fn rmsnorm_plain(out: &mut [f32], x: &[f32], eps: f32) {
+    let ss = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let inv = 1.0 / ((ss + eps as f64).sqrt() as f32);
+    for (o, v) in out.iter_mut().zip(x) {
+        *o = v * inv;
+    }
+}
+
 /// In-place softmax with the usual max subtraction.
 pub fn softmax(x: &mut [f32]) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);

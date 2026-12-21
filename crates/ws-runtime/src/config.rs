@@ -10,8 +10,10 @@ pub enum Activation {
 }
 
 /// Which layers use sliding-window attention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalLayers {
+    /// An explicit per-layer list (`true` = sliding window), as in `layer_types`.
+    List(Vec<bool>),
     /// Every layer except each `n`th (Gemma 3: global when `(i + 1) % n == 0`).
     AllButEvery(usize),
     /// Even layers are local, odd ones global (Gemma 2).
@@ -42,6 +44,21 @@ pub struct Arch {
     pub rope_linear_factor: f32,
     /// Llama 3.1-style wavelength-dependent RoPE scaling.
     pub rope_llama3: Option<Llama3Rope>,
+    /// Weight-less RMS norm on the embeddings after lookup (Muse Glimmer).
+    pub embed_norm: bool,
+    /// Weight-less RMS norm on queries and keys, then queries are multiplied by `q_scale`.
+    pub qk_plain_norm: bool,
+    pub q_scale: Option<f32>,
+    /// A sigmoid gate computed from the layer input multiplies the attention output.
+    pub gated_attention: bool,
+    /// Which layers apply RoPE (`false` = no positional rotation); `None` means all.
+    pub rope_layers: Option<Vec<bool>>,
+    /// Epsilon of the post-attention / post-FFN norms when it differs from `norm_eps`.
+    pub post_norm_eps: Option<f32>,
+    /// The final norm is `x·w` rather than `x·(1+w)` even when the layer norms are centered.
+    pub final_norm_plain: bool,
+    /// Logits are multiplied by this before the soft cap.
+    pub output_multiplier: Option<f32>,
     /// Per-frequency divisors (`rope_freqs.weight` in GGUF files), applied to the global RoPE frequencies.
     pub rope_freq_factors: Option<Vec<f32>>,
 }
@@ -78,7 +95,7 @@ impl Llama3Rope {
 
 impl Default for Arch {
     fn default() -> Self {
-        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, rope_freq_factors: None }
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0, rope_llama3: None, embed_norm: false, qk_plain_norm: false, q_scale: None, gated_attention: false, rope_layers: None, post_norm_eps: None, final_norm_plain: false, output_multiplier: None, rope_freq_factors: None }
     }
 }
 
@@ -86,8 +103,9 @@ impl Arch {
     /// Whether layer `i` attends only to a recent window.
     pub fn is_local(&self, i: usize) -> bool {
         self.sliding_window.is_some()
-            && match self.local_layers {
-                LocalLayers::AllButEvery(n) => !(i + 1).is_multiple_of(n.max(1)),
+            && match &self.local_layers {
+                LocalLayers::List(l) => l.get(i).copied().unwrap_or(false),
+                LocalLayers::AllButEvery(n) => !(i + 1).is_multiple_of((*n).max(1)),
                 LocalLayers::EvenOnly => i.is_multiple_of(2),
             }
     }
@@ -149,7 +167,13 @@ impl Config {
 
     /// Reads a Hugging Face `config.json`.
     pub fn from_hf_json(text: &str) -> Result<Config> {
-        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| Error::Config(format!("config.json: {e}")))?;
+        let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| Error::Config(format!("config.json: {e}")))?;
+        // multimodal wrappers keep the language model's settings under `text_config`
+        if v.get("model_type").and_then(|m| m.as_str()) == Some("muse_glimmer")
+            && let Some(tc) = v.get("text_config").cloned()
+        {
+            v = tc;
+        }
         let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
         let need = |k: &str| num(k).ok_or_else(|| Error::Config(format!("config.json lacks '{k}'")));
         let dim = need("hidden_size")?;
@@ -185,6 +209,25 @@ impl Config {
                 }
                 arch.rope_linear_factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
             }
+        } else if model_type == "muse_glimmer_text" {
+            let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+            arch.norm_plus_one = true;
+            arch.embed_norm = true;
+            arch.qk_plain_norm = true;
+            arch.q_scale = f32of("qk_scale_factor");
+            arch.gated_attention = true;
+            arch.post_norms = true;
+            arch.final_norm_plain = true;
+            arch.post_norm_eps = f32of("post_norm_eps");
+            arch.output_multiplier = f32of("output_multiplier");
+            arch.logit_softcap = f32of("final_logit_softcapping");
+            arch.sliding_window = num("sliding_window");
+            if let Some(types) = v.get("layer_types").and_then(|t| t.as_array()) {
+                arch.local_layers = LocalLayers::List(types.iter().map(|t| t.as_str() == Some("sliding_attention")).collect());
+            }
+            if let Some(th) = v.get("layer_rope_theta").and_then(|t| t.as_array()) {
+                arch.rope_layers = Some(th.iter().map(|x| x.as_f64().unwrap_or(0.0) != 0.0).collect());
+            }
         } else if !matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3") {
             return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
         } else if model_type == "qwen3" {
@@ -219,7 +262,7 @@ impl Config {
             head_dim: num("head_dim").unwrap_or(dim / heads.max(1)),
             ffn: need("intermediate_size")?,
             norm_eps: v.get("rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(1e-5) as f32,
-            rope_theta: v.get("rope_theta").and_then(|x| x.as_f64()).unwrap_or(10_000.0) as f32,
+            rope_theta: v.get("rope_theta").or_else(|| v.pointer("/rope_parameters/rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10_000.0) as f32,
             max_seq: num("max_position_embeddings").unwrap_or(4096),
             rope_interleaved: false,
             tie_embeddings: v.get("tie_word_embeddings").and_then(|x| x.as_bool()).unwrap_or(false),

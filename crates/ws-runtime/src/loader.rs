@@ -18,6 +18,9 @@ pub enum Scheme {
     Hf,
     /// GGUF / ggml (`blk.N.attn_q.weight`).
     Gguf,
+    /// Hugging Face with the language model nested in a multimodal wrapper
+    /// (`model.language_model.layers.N…`).
+    HfNested,
 }
 
 pub struct Names {
@@ -43,6 +46,7 @@ pub struct Names {
     pub bq: &'static str,
     pub bk: &'static str,
     pub bv: &'static str,
+    pub attn_gate: &'static str,
 }
 
 impl Names {
@@ -76,6 +80,14 @@ impl Scheme {
                 bq: "self_attn.q_proj.bias",
                 bk: "self_attn.k_proj.bias",
                 bv: "self_attn.v_proj.bias",
+                attn_gate: "self_attn.gate_proj.weight",
+            },
+            Scheme::HfNested => Names {
+                embed: "model.language_model.embed_tokens.weight",
+                output: "lm_head.weight",
+                final_norm: "model.language_model.norm.weight",
+                prefix: "model.language_model.layers",
+                ..Scheme::Hf.names()
             },
             Scheme::Gguf => Names {
                 embed: "token_embd.weight",
@@ -99,6 +111,7 @@ impl Scheme {
                 bq: "attn_q.bias",
                 bk: "attn_k.bias",
                 bv: "attn_v.bias",
+                attn_gate: "attn_gate.weight",
             },
         }
     }
@@ -107,6 +120,8 @@ impl Scheme {
 pub fn detect_scheme(m: &Manifest) -> Option<Scheme> {
     if m.tensor(Scheme::Hf.names().embed).is_some() {
         Some(Scheme::Hf)
+    } else if m.tensor(Scheme::HfNested.names().embed).is_some() {
+        Some(Scheme::HfNested)
     } else if m.tensor(Scheme::Gguf.names().embed).is_some() {
         Some(Scheme::Gguf)
     } else {
@@ -117,7 +132,7 @@ pub fn detect_scheme(m: &Manifest) -> Option<Scheme> {
 /// `(rows, cols)` of a 2-D tensor. GGUF lists the fastest dimension first.
 pub fn shape_2d(t: &TensorEntry, scheme: Scheme) -> Result<(usize, usize)> {
     match (t.shape.as_slice(), scheme) {
-        ([r, c], Scheme::Hf) => Ok((*r as usize, *c as usize)),
+        ([r, c], Scheme::Hf | Scheme::HfNested) => Ok((*r as usize, *c as usize)),
         ([c, r], Scheme::Gguf) => Ok((*r as usize, *c as usize)),
         _ => Err(Error::BadTensor { name: t.name.clone(), why: format!("expected a 2-D tensor, found shape {:?}", t.shape) }),
     }
@@ -272,6 +287,11 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
     let a = &cfg.arch;
     let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
     let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
+    let gate_name = a.gated_attention.then(|| n.layer(i, n.attn_gate));
+    let gate_tensor = match &gate_name {
+        Some(g) => Some(read(p, g).await?),
+        None => None,
+    };
     let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
     let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
     let mat = |k: usize| -> Result<Matrix> {
@@ -321,6 +341,10 @@ pub async fn load_layer(p: &WeightProvider, cfg: &Config, scheme: Scheme, q: Opt
         bq,
         bk,
         bv,
+        attn_gate: match (&gate_name, &gate_tensor) {
+            (Some(g), Some((e, b))) => Some(matrix(g, e, b, scheme, q, true)?),
+            _ => None,
+        },
     })
 }
 

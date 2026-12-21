@@ -48,6 +48,9 @@ pub fn random_tensors(cfg: &Config, seed: u64, scheme: Scheme) -> TensorSet {
             t.push((n.layer(i, n.post_attn), vec![cfg.dim as u64], norm(cfg.dim, &mut r)));
             t.push((n.layer(i, n.post_ffn), vec![cfg.dim as u64], norm(cfg.dim, &mut r)));
         }
+        if cfg.arch.gated_attention {
+            mat(&mut t, scheme, n.layer(i, n.attn_gate), cfg.q_dim(), cfg.dim, 0.3, &mut r);
+        }
         if cfg.arch.qk_norm {
             t.push((n.layer(i, n.q_norm), vec![cfg.head_dim as u64], norm(cfg.head_dim, &mut r)));
             t.push((n.layer(i, n.k_norm), vec![cfg.head_dim as u64], norm(cfg.head_dim, &mut r)));
@@ -95,6 +98,7 @@ impl TensorSet {
                 ffn_norm: self.get(&n.layer(i, if c.arch.post_norms { n.pre_ffn_alt } else { n.ffn_norm })).to_vec(),
                 post_attn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_attn)).to_vec()),
                 post_ffn_norm: c.arch.post_norms.then(|| self.get(&n.layer(i, n.post_ffn)).to_vec()),
+                attn_gate: c.arch.gated_attention.then(|| m(&n.layer(i, n.attn_gate), c.q_dim(), c.dim, true)),
                 bq: self.maybe(&n.layer(i, n.bq)),
                 bk: self.maybe(&n.layer(i, n.bk)),
                 bv: self.maybe(&n.layer(i, n.bv)),

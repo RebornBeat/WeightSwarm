@@ -1,6 +1,6 @@
 use crate::kv::KvCache;
 use crate::matrix::Matrix;
-use crate::ops::{dot, gelu_tanh, rmsnorm, rope, rope_freqs, silu, softmax};
+use crate::ops::{dot, gelu_tanh, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax};
 use crate::config::Activation;
 use crate::{Config, Error, Result};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub struct Layer {
     pub bq: Option<Vec<f32>>,
     pub bk: Option<Vec<f32>>,
     pub bv: Option<Vec<f32>>,
+    /// The attention output gate's projection (Muse Glimmer).
+    pub attn_gate: Option<Matrix>,
 }
 
 /// Where layer weights come from: all in memory, or streamed on demand.
@@ -80,6 +82,11 @@ impl Layer {
         want(&self.post_ffn_norm, cfg.dim, "post-FFN norm", cfg.arch.post_norms)?;
         want(&self.q_norm, cfg.head_dim, "query norm", cfg.arch.qk_norm)?;
         want(&self.k_norm, cfg.head_dim, "key norm", cfg.arch.qk_norm)?;
+        match (&self.attn_gate, cfg.arch.gated_attention) {
+            (Some(g), true) => shape(g, cfg.q_dim(), cfg.dim, "attention gate")?,
+            (None, false) => {}
+            _ => return Err(Error::Config(format!("layer {i}: the attention gate does not match the architecture"))),
+        }
         for (b, len, name) in [(&self.bq, cfg.q_dim(), "query bias"), (&self.bk, cfg.kv_dim(), "key bias"), (&self.bv, cfg.kv_dim(), "value bias")] {
             if b.as_ref().is_some_and(|v| v.len() != len) {
                 return Err(Error::Config(format!("layer {i}: {name} has the wrong length")));
@@ -153,7 +160,7 @@ impl Model {
             (None, true) => {}
             (None, false) => return Err(Error::Config("no output matrix and embeddings are not tied".into())),
         }
-        if cfg.arch.norm_plus_one {
+        if cfg.arch.norm_plus_one && !cfg.arch.final_norm_plain {
             final_norm.iter_mut().for_each(|x| *x += 1.0);
         }
         let mut freqs: Vec<f32> = rope_freqs(cfg.head_dim, cfg.rope_theta).into_iter().map(|f| f / cfg.arch.rope_linear_factor).collect();
@@ -202,6 +209,10 @@ impl Model {
             if let Some(k) = c.arch.embed_scale {
                 x.iter_mut().for_each(|v| *v *= k);
             }
+            if c.arch.embed_norm {
+                s.row2.copy_from_slice(x);
+                rmsnorm_plain(x, &s.row2, c.norm_eps);
+            }
         }
         let group = c.heads / c.kv_heads;
         let scale = c.arch.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
@@ -242,8 +253,23 @@ impl Model {
                         rmsnorm(h, &s.row, kn, c.norm_eps);
                     }
                 }
-                rope(q, c.heads, c.head_dim, pos, freqs, c.rope_interleaved);
-                rope(k, c.kv_heads, c.head_dim, pos, freqs, c.rope_interleaved);
+                if c.arch.qk_plain_norm {
+                    for h in q.chunks_exact_mut(c.head_dim) {
+                        s.row.copy_from_slice(h);
+                        rmsnorm_plain(h, &s.row, c.norm_eps);
+                    }
+                    for h in k.chunks_exact_mut(c.head_dim) {
+                        s.row.copy_from_slice(h);
+                        rmsnorm_plain(h, &s.row, c.norm_eps);
+                    }
+                }
+                if let Some(qs) = c.arch.q_scale {
+                    q.iter_mut().for_each(|v| *v *= qs);
+                }
+                if c.arch.rope_layers.as_ref().is_none_or(|r| r.get(li).copied().unwrap_or(true)) {
+                    rope(q, c.heads, c.head_dim, pos, freqs, c.rope_interleaved);
+                    rope(k, c.kv_heads, c.head_dim, pos, freqs, c.rope_interleaved);
+                }
                 sl.cache.push(li, k, v);
                 let n = pos + 1;
                 for h in 0..c.heads {
@@ -279,12 +305,17 @@ impl Model {
                     }
                 }
             }
+            if let Some(g) = &l.attn_gate {
+                // the gate reads the same normalised input the projections did (still in `xb`)
+                g.matmul(&s.xb[..bn * dim], bn, &mut s.gate[..bn * qd], self.threads);
+                s.att[..bn * qd].iter_mut().zip(&s.gate[..bn * qd]).for_each(|(a, gv)| *a *= 1.0 / (1.0 + (-gv).exp()));
+            }
             l.wo.matmul(&s.att[..bn * qd], bn, &mut s.xb[..bn * dim], self.threads);
             for b in 0..bn {
                 let xb = &mut s.xb[b * dim..(b + 1) * dim];
                 if let Some(pn) = &l.post_attn_norm {
                     s.row2.copy_from_slice(xb);
-                    rmsnorm(xb, &s.row2, pn, c.norm_eps);
+                    rmsnorm(xb, &s.row2, pn, c.arch.post_norm_eps.unwrap_or(c.norm_eps));
                 }
                 s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v);
             }
@@ -303,7 +334,7 @@ impl Model {
                 let xb = &mut s.xb[b * dim..(b + 1) * dim];
                 if let Some(pn) = &l.post_ffn_norm {
                     s.row2.copy_from_slice(xb);
-                    rmsnorm(xb, &s.row2, pn, c.norm_eps);
+                    rmsnorm(xb, &s.row2, pn, c.arch.post_norm_eps.unwrap_or(c.norm_eps));
                 }
                 s.x[b * dim..(b + 1) * dim].iter_mut().zip(xb.iter()).for_each(|(a, v)| *a += v);
             }
@@ -322,6 +353,9 @@ impl Model {
         }
         let mut out = vec![0.0; bn * vocab];
         self.output.as_ref().unwrap_or(&self.embed).matmul(&s.xb[..bn * dim], bn, &mut out, self.threads);
+        if let Some(m) = self.cfg.arch.output_multiplier {
+            out.iter_mut().for_each(|v| *v *= m);
+        }
         if let Some(cap) = self.cfg.arch.logit_softcap {
             out.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
         }
@@ -375,6 +409,7 @@ struct Scratch {
     scores: Vec<f32>,
     row: Vec<f32>,
     row2: Vec<f32>,
+    gate: Vec<f32>,
 }
 
 impl Scratch {
@@ -391,6 +426,7 @@ impl Scratch {
             scores: vec![0.0; c.max_seq],
             row: vec![0.0; c.head_dim],
             row2: vec![0.0; c.dim],
+            gate: vec![0.0; if c.arch.gated_attention { batch * c.q_dim() } else { 0 }],
         }
     }
 }
