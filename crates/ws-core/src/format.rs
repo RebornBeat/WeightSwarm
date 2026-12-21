@@ -615,3 +615,47 @@ mod tests {
         assert!(parse_gguf(&huge[..], huge.len() as u64, "t").is_err());
     }
 }
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::testing::*;
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    fn mutate(input: &[u8], s: &mut u64) -> Vec<u8> {
+        let mut v = input.to_vec();
+        for _ in 0..1 + (xorshift(s) % 5) as usize {
+            let at = (xorshift(s) % v.len().max(1) as u64) as usize;
+            match xorshift(s) % 4 {
+                0 => v[at] ^= 1 << (xorshift(s) % 8),
+                1 => v[at] = xorshift(s) as u8,
+                2 => v.truncate(at.max(1)),
+                _ => v.insert(at, xorshift(s) as u8),
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn corrupted_model_files_are_rejected_without_panics_or_runaway_allocation() {
+        let st = safetensors(&[StTensor { name: "a", dtype: "F32", shape: vec![4, 4], data: random_bytes(64, 1) }, StTensor { name: "b", dtype: "F16", shape: vec![8], data: random_bytes(16, 2) }], &[("format", "pt")]);
+        let gg = gguf(&[GgufTensor { name: "t", ggml_type: 0, dims: vec![4, 2], data: random_bytes(32, 3) }], &[("general.architecture", "llama")], &[("llama.block_count", 2)], 32);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut st_ok, mut gg_ok) = (0, 0);
+        for _ in 0..3000 {
+            let (a, b) = (mutate(&st, &mut seed), mutate(&gg, &mut seed));
+            let r = catch_unwind(AssertUnwindSafe(|| parse_safetensors(a.as_slice(), a.len() as u64, "fuzz.safetensors"))).expect("parse_safetensors panicked");
+            st_ok += r.is_ok() as usize;
+            let r = catch_unwind(AssertUnwindSafe(|| parse_gguf(b.as_slice(), b.len() as u64, "fuzz.gguf"))).expect("parse_gguf panicked");
+            gg_ok += r.is_ok() as usize;
+        }
+        assert!(st_ok > 20 && gg_ok > 20, "harmless mutations exist, so the test is not vacuous: {st_ok} {gg_ok}");
+    }
+}

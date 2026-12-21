@@ -161,6 +161,8 @@ impl Engine {
 /// one. It keeps its own cache and reuses the prefix between calls.
 pub struct ModelLm {
     model: Arc<Model>,
+    /// Layers to run before the output head (`usize::MAX` = all).
+    depth: usize,
     state: Mutex<(KvCache, Vec<u32>)>,
     sampler: crate::sampler::SamplerConfig,
 }
@@ -168,7 +170,16 @@ pub struct ModelLm {
 impl ModelLm {
     pub fn new(model: Arc<Model>, sampler: crate::sampler::SamplerConfig) -> ModelLm {
         let cache = KvCache::new(&model.cfg, KvFormat::F32);
-        ModelLm { model, state: Mutex::new((cache, Vec::new())), sampler }
+        ModelLm { model, depth: usize::MAX, state: Mutex::new((cache, Vec::new())), sampler }
+    }
+
+    /// A self-speculative drafter: the *same* weights run only through their first `depth` layers and
+    /// then the output head. No second model is needed; acceptance depends on how well early layers
+    /// already predict the next token (verification keeps the output exact either way).
+    pub fn early_exit(model: Arc<Model>, depth: usize, sampler: crate::sampler::SamplerConfig) -> ModelLm {
+        let mut m = ModelLm::new(model, sampler);
+        m.depth = depth.max(1);
+        m
     }
 }
 
@@ -178,7 +189,7 @@ impl LanguageModel for ModelLm {
         let (cache, seen) = &mut *g;
         let common = seen.iter().zip(context).take_while(|(a, b)| a == b).count().min(context.len().saturating_sub(1)).min(cache.len());
         cache.truncate(common);
-        let logits = self.model.forward(&context[common..], cache, Want::Last).ok().and_then(|mut v| v.pop());
+        let logits = self.model.forward_depth(&context[common..], cache, Want::Last, self.depth).ok().and_then(|mut v| v.pop());
         *seen = context.to_vec();
         match logits {
             Some(l) => Sampler::new(self.sampler.clone()).distribution(&l, context),

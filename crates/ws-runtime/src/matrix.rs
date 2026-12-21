@@ -1,6 +1,13 @@
 use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
 use ws_quant::kquants::KMatrix;
 
+/// A persistent worker pool per thread count, so a matrix product costs a hand-off, not thread creation.
+fn pool(threads: usize) -> std::sync::Arc<rayon::ThreadPool> {
+    static POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rayon::ThreadPool>>>> = std::sync::OnceLock::new();
+    let mut m = POOLS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    m.entry(threads).or_insert_with(|| std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("ws-matmul-{i}")).build().expect("thread pool"))).clone()
+}
+
 fn widen_row(src: &[u16], brain: bool, out: &mut [f32]) {
     ws_quant::simd::widen_row(src, brain, out);
 }
@@ -166,19 +173,19 @@ impl Matrix {
             return self.matmul_rows(xs, batch, 0, rows, ys);
         }
         let per = rows.div_ceil(threads);
-        let parts: Vec<(usize, Vec<f32>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..rows)
+        let parts: Vec<(usize, Vec<f32>)> = pool(threads).install(|| {
+            use rayon::prelude::*;
+            (0..rows)
                 .step_by(per)
+                .collect::<Vec<_>>()
+                .into_par_iter()
                 .map(|first| {
                     let n = per.min(rows - first);
-                    s.spawn(move || {
-                        let mut local = vec![0.0f32; batch * n];
-                        self.matmul_rows(xs, batch, first, n, &mut local);
-                        (first, local)
-                    })
+                    let mut local = vec![0.0f32; batch * n];
+                    self.matmul_rows(xs, batch, first, n, &mut local);
+                    (first, local)
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("matmul worker")).collect()
+                .collect()
         });
         for (first, local) in parts {
             let n = local.len() / batch;
@@ -198,10 +205,9 @@ impl Matrix {
             return;
         }
         let per = y.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            for (i, chunk) in y.chunks_mut(per).enumerate() {
-                s.spawn(move || self.rows_into(x, i * per, chunk));
-            }
+        pool(threads).install(|| {
+            use rayon::prelude::*;
+            y.par_chunks_mut(per).enumerate().for_each(|(i, chunk)| self.rows_into(x, i * per, chunk));
         });
     }
 }

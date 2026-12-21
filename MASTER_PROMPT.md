@@ -1,6 +1,6 @@
 # WeightSwarm — Master Prompt
 
-*Last reviewed: 2026-12-21 (configurable activations; MoE/Phi-3 verified with tiny random checkpoints).*
+*Last reviewed: 2026-12-21 (fuzz tests, early-exit self-speculation, thread pool added; hostile-input rule: every parser has a mutation test).*
 
 Give this whole file to any capable coding model (or human) as its standing
 instructions, then attach the context files listed in §2. It is written to be
@@ -148,6 +148,7 @@ then — write the final report (§8).
   one. No `unwrap()` on user/network/file input in library code; errors carry the tensor
   name, file or field that caused them.
 - Public behaviour is deterministic given a seed. Anything random in tests is seeded.
+- Every parser of untrusted bytes has a seeded mutation (fuzz) test asserting no panic and bounded work (`ws-runtime/tests/fuzz.rs`, `ws-core` `fuzz_tests`); add one with each new parser.
 - Bound everything that comes from outside: sizes, counts, depths, header lengths,
   decompression ratios, request bodies, concurrent requests.
 - Comments explain *why* and the invariant, not what. Doc-comment public items.

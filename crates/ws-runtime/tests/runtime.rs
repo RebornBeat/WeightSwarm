@@ -1075,3 +1075,35 @@ fn the_configured_activation_is_used_not_assumed() {
         assert!(max_abs_diff(&silu, &run(a)) > 1e-4, "{a:?} behaves like silu");
     }
 }
+
+#[test]
+fn self_speculation_with_an_early_exit_drafter_is_exact_and_hidden_states_feed_the_head() {
+    use ws_runtime::engine::ModelLm;
+    let cfg = tiny_config();
+    let model = Arc::new(random_tensors(&cfg, 99, Scheme::Hf).model(None, 1));
+    let mut p = prompt(6, cfg.vocab, 12);
+    let again = p.clone();
+    p.extend_from_slice(&again);
+    let params = GenParams { max_new: 30, stop: vec![] };
+    let mut plain = Engine::new(model.clone(), KvFormat::F32);
+    let want = plain.generate(&p, &params, &mut Sampler::new(SamplerConfig::greedy())).unwrap();
+    for depth in [1usize, 2] {
+        let mut drafter = ModelDrafter { model: ModelLm::early_exit(model.clone(), depth, SamplerConfig::greedy()), label: format!("exit@{depth}") };
+        let mut e = Engine::new(model.clone(), KvFormat::F32);
+        let got = e.generate_speculative(&p, &params, &mut Sampler::new(SamplerConfig::greedy()), &mut drafter, 3).unwrap();
+        assert_eq!(got, want, "verification keeps self-speculative output identical (depth {depth})");
+        assert!(e.stats.drafted > 0);
+    }
+    // a shallow forward is genuinely different from the full one
+    let toks = prompt(7, cfg.vocab, 4);
+    let full = model.forward(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::Last).unwrap();
+    let shallow = model.forward_depth(&toks, &mut KvCache::new(&cfg, KvFormat::F32), Want::Last, 1).unwrap();
+    assert!(max_abs_diff(&full[0], &shallow[0]) > 1e-3);
+    // hidden states are exactly the output head's input
+    let hidden = model.forward_hidden(&toks, &mut KvCache::new(&cfg, KvFormat::F32)).unwrap();
+    assert_eq!(hidden.len(), toks.len());
+    let head = model.output.as_ref().unwrap_or(&model.embed);
+    let mut logits = vec![0.0; cfg.vocab];
+    head.matmul(hidden.last().unwrap(), 1, &mut logits, 1);
+    assert_eq!(logits, full[0], "head(hidden) = logits");
+}

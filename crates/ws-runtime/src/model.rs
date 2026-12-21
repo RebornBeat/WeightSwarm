@@ -289,7 +289,7 @@ impl Model {
     /// Runs one new token for each sequence in `slots` through every layer
     /// (each at its own cache position), leaving the final hidden states in
     /// `s.x`. Weight matrices are applied to all sequences at once.
-    fn step_batch(&self, caches: &mut [&mut KvCache], items: &[(usize, u32)], s: &mut Scratch) -> Result<()> {
+    fn step_batch(&self, caches: &mut [&mut KvCache], items: &[(usize, u32)], s: &mut Scratch, depth: usize) -> Result<()> {
         let c = &self.cfg;
         let bn = items.len();
         // an item's position is its cache's length plus the number of earlier items on the same cache,
@@ -322,7 +322,7 @@ impl Model {
         }
         let group = c.heads / c.kv_heads;
         let scale = c.arch.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
-        for li in 0..self.source.count() {
+        for li in 0..depth.min(self.source.count()) {
             let layer = self.source.get(li)?;
             let l = &*layer;
             let local = c.arch.is_local(li);
@@ -553,6 +553,12 @@ impl Model {
     /// Feeds `tokens` after whatever the cache holds and returns the logits
     /// requested by `want` (none, the last position, or one per token).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, want: Want) -> Result<Vec<Vec<f32>>> {
+        self.forward_depth(tokens, cache, want, usize::MAX)
+    }
+
+    /// Like [`forward`](Self::forward) but runs only the first `depth` layers before the output head
+    /// (early exit). The cache fills only those layers, so it must not be shared with a full-depth run.
+    pub fn forward_depth(&self, tokens: &[u32], cache: &mut KvCache, want: Want, depth: usize) -> Result<Vec<Vec<f32>>> {
         // prompt tokens go through in chunks: each chunk reads every layer's weights once
         const CHUNK: usize = 64;
         let mut out = Vec::new();
@@ -560,7 +566,7 @@ impl Model {
         let chunks: Vec<&[u32]> = tokens.chunks(CHUNK).collect();
         for (ci, chunk) in chunks.iter().enumerate() {
             let items: Vec<(usize, u32)> = chunk.iter().map(|t| (0, *t)).collect();
-            self.step_batch(&mut [&mut *cache], &items, &mut s)?;
+            self.step_batch(&mut [&mut *cache], &items, &mut s, depth)?;
             let rows: Vec<usize> = match want {
                 Want::None => Vec::new(),
                 Want::All => (0..chunk.len()).collect(),
@@ -569,6 +575,25 @@ impl Model {
             };
             if !rows.is_empty() {
                 out.extend(self.logits_batch(&mut s, &rows));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The final-normed hidden state (the input of the output head) of every token fed, for draft
+    /// heads, route predictors and other consumers of the model's internal features.
+    pub fn forward_hidden(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<Vec<f32>>> {
+        const CHUNK: usize = 64;
+        let dim = self.cfg.dim;
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut s = Scratch::new(&self.cfg, CHUNK.min(tokens.len().max(1)));
+        for chunk in tokens.chunks(CHUNK) {
+            let items: Vec<(usize, u32)> = chunk.iter().map(|t| (0, *t)).collect();
+            self.step_batch(&mut [&mut *cache], &items, &mut s, usize::MAX)?;
+            for b in 0..chunk.len() {
+                let mut h = vec![0f32; dim];
+                rmsnorm(&mut h, &s.x[b * dim..(b + 1) * dim], &self.final_norm, self.cfg.norm_eps);
+                out.push(h);
             }
         }
         Ok(out)
@@ -585,7 +610,7 @@ impl Model {
         let mut s = Scratch::new(&self.cfg, slots.len());
         let items: Vec<(usize, u32)> = slots.iter().enumerate().map(|(i, sl)| (i, sl.token)).collect();
         let mut caches: Vec<&mut KvCache> = slots.iter_mut().map(|sl| &mut *sl.cache).collect();
-        self.step_batch(&mut caches, &items, &mut s)?;
+        self.step_batch(&mut caches, &items, &mut s, usize::MAX)?;
         let rows: Vec<usize> = (0..slots.len()).collect();
         Ok(self.logits_batch(&mut s, &rows))
     }

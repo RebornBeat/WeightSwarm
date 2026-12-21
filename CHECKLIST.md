@@ -10,7 +10,7 @@ Legend: **[x]** done and tested · **[~]** partly done (the gap is stated) ·
 hosts, a decision from the owner).
 
 Last updated: 2026-12-21 (after MoE, web seeds, Phi-3). Workspace: 18 crates, ~38k lines of Rust, ~95 commits,
-~535 tests, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+~540 tests, `cargo clippy --workspace --all-targets -- -D warnings` clean.
 
 ---
 
@@ -268,17 +268,16 @@ Several "planned" items are now *buildable on CPU* because a runtime exists: 4, 
 - [~] **A6. Mistral and Gemma 2 verified with tiny random checkpoints** (real-checkpoint runs still pending). Original note: (needs RAM: use a bf16 reference; Gemma-2-2B ≈5 GB bf16).
   Mistral v0.1 has a 4096 sliding window that is currently ignored (correct below 4096 tokens).
 - [ ] **A7. Real LoRA test** with a published PEFT adapter; merge-on-load option; per-request adapters in the server.
-- [ ] **A8. Self-speculative / early-exit drafter (lever 4), lookahead decoding (28), tokenizer warm-up (61), prefill/decode
-  profile selection (100)** — all CPU-buildable now.
+- [~] **A8. Self-speculative early-exit drafter (lever 4: `ModelLm::early_exit`, exactness tested), hidden-state interface (97: `Model::forward_hidden`), tokenizer warm-up in parallel with weight loading (61) are done.** Still open: lookahead/Jacobi decoding (28), prefill/decode profile selection (100), trained exit heads (needs training).
 - [ ] **A9. Muse Glimmer on a real file**: (1) `weightswarm import` of the GGUF + the repo's `tokenizer.json` (pass `--tokenizer`),
   (2) `check` the first-token logits vs a reference if one becomes available (llama.cpp or a >64 GB machine), (3) run with
   `--stream-budget` from a USB drive; (4) consider the DFlash-2 drafter (`dflash-…gguf`, 1.9 GB) as a block-diffusion draft model
   (needs its architecture from llama.cpp PR #35154 / transformers); (5) vision tower (`mmproj-…gguf`, SigLIP-like, "ij" position
   encoding) if image input is wanted.
 - [ ] **A10. Vision/multimodal input** for any family (Gemma 3 vision, Qwen-VL, Glimmer ViT-G). Not started.
-- [ ] **A11. Robustness**: fuzz the GGUF/safetensors/tokenizer.json parsers, add property tests for the HTTP parser, long-context
+- [~] **A11. Robustness**: DONE — seeded mutation fuzzing of GGUF headers, safetensors/GGUF tensor tables, tokenizer.json, config.json and the HTTP server (no panics, server stays healthy). Still open: coverage-guided fuzzing (cargo-fuzz), long-context
   tests (>32k) for memory growth of the KV cache (currently grows by `Vec` extension, no paging), request cancellation under load.
-- [ ] **A12. Performance**: persistent thread pool for matmul (thread spawn per call costs ~10% on small models); AVX2 decoders for
+- [~] **A12. Performance**: persistent rayon thread pool for matmul is DONE. Open: AVX2 decoders for
   Q5_x/Q4_1/IQ4 and fused dequant-dot kernels; AVX-512/NEON paths; paged KV cache; KV Q4/FP8; flash-style attention tiling;
   profile-guided choice of thread count; optional `mmap` of local files for zero-copy resident weights.
 
