@@ -55,9 +55,9 @@ impl HiddenStatePredictor {
         }
         let p = self.probs(h);
         let target = 1.0 / chosen.len() as f32;
-        for e in 0..self.experts {
+        for (e, pe) in p.iter().enumerate() {
             let t = if chosen.contains(&e) { target } else { 0.0 };
-            let g = p[e] - t; // d(cross-entropy)/d(logit)
+            let g = pe - t; // d(cross-entropy)/d(logit)
             let row = &mut self.w[e * self.dim..(e + 1) * self.dim];
             for (wi, hi) in row.iter_mut().zip(h) {
                 *wi -= self.lr * (g * hi + self.l2 * *wi);
