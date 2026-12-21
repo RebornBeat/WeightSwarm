@@ -187,7 +187,7 @@ pub static LEVERS: [Lever; 120] = [
     lever!(22, "Live router-stat feedback", Ly::Moe, S::Core, I, "ws-moe::predict (Ensemble::observe)", [Moe]),
     lever!(23, "Cross-layer expert prediction", Ly::Moe, S::External, I, "ws-moe::predict::TransitionModel", [Moe]),
     lever!(24, "Hidden-state route predictor", Ly::Moe, S::Research, P, "ws-moe::hidden (online learner, tested on synthetic routers); needs hidden states from a runtime", [Moe]),
-    lever!(25, "Draft-to-target route predictor", Ly::Moe, S::Research, L, "research; token identity alone does not determine routes", [Moe, Resident]),
+    lever!(25, "Draft-to-target route predictor", Ly::Moe, S::Research, P, "ws-moe::token_route (token-conditioned expert odds with backoff, prefetch sets); needs draft tokens from a runtime", [Moe, Resident]),
     lever!(26, "Batch prefill route census", Ly::Moe, S::Core, I, "ws-moe::census", [Moe]),
     lever!(27, "Prefill-chasing expert prefetch", Ly::Moe, S::Conditional, P, "policy and simulation: ws-moe::prefetch/sim; no runtime hook", [Moe, Oversubscribed]),
     lever!(28, "Decode lookahead / generate-ahead", Ly::Moe, S::Conditional, L, "runtime scheduling", [Oversubscribed]),

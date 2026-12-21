@@ -9,6 +9,7 @@ pub mod pack;
 pub mod precision;
 pub mod predict;
 pub mod prune;
+pub mod token_route;
 pub mod prefetch;
 pub mod sim;
 
