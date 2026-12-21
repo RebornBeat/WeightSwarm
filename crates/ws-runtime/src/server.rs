@@ -237,7 +237,11 @@ impl Server {
     }
 
     fn stop_ids(&self) -> Vec<u32> {
-        ["<|endoftext|>", "</s>", "<|im_end|>", "<|eot_id|>"].iter().filter_map(|s| self.tokenizer.token_id(s)).collect()
+        let mut ids: Vec<u32> = ["<|endoftext|>", "</s>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>"].iter().filter_map(|s| self.tokenizer.token_id(s)).collect();
+        ids.extend(self.tokenizer.eos.iter().copied());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Takes the idle engine whose context shares the longest prefix with `prompt`.
@@ -373,7 +377,7 @@ impl Server {
                 } else {
                     v.get("prompt").and_then(|p| p.as_str()).ok_or_else(|| api_err(400, "invalid_request_error", "'prompt' must be a string"))?.to_string()
                 };
-                let prompt = self.tokenizer.encode(&prompt_text);
+                let prompt = self.tokenizer.encode_prompt(&prompt_text);
                 if prompt.is_empty() {
                     return Err(api_err(400, "invalid_request_error", "the prompt is empty"));
                 }

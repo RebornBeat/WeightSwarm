@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod gguf;
 pub mod kv;
 pub mod loader;
 pub mod matrix;

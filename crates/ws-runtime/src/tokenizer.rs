@@ -97,6 +97,24 @@ pub struct Tokenizer {
     specials: Vec<(String, u32)>,
     to_char: [char; 256],
     to_byte: HashMap<char, u8>,
+    /// Present for SentencePiece-style (Llama/Gemma) vocabularies.
+    spm: Option<Spm>,
+    /// Beginning-of-sequence token and whether encoders should prepend it.
+    pub bos: Option<u32>,
+    pub add_bos: bool,
+    /// Tokens that end a generation.
+    pub eos: Vec<u32>,
+}
+
+#[derive(Clone)]
+struct Spm {
+    scores: Vec<f32>,
+    /// Token id for each raw byte (`<0xNN>`), when the vocabulary has them.
+    byte_ids: Vec<Option<u32>>,
+    /// Token id -> byte, for decoding.
+    id_byte: HashMap<u32, u8>,
+    add_space_prefix: bool,
+    unk: Option<u32>,
 }
 
 impl Tokenizer {
@@ -109,7 +127,7 @@ impl Tokenizer {
         let ranks = merges.iter().cloned().enumerate().map(|(i, m)| (m, i)).collect();
         let mut specials = specials;
         specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        Ok(Tokenizer { vocab, tokens, ranks, merge_list: merges, specials, to_char, to_byte })
+        Ok(Tokenizer { vocab, tokens, ranks, merge_list: merges, specials, to_char, to_byte, spm: None, bos: None, add_bos: false, eos: Vec::new() })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -156,6 +174,177 @@ impl Tokenizer {
             }
         }
         Tokenizer::new(tokens, merges, specials)
+    }
+
+    /// `encode`, preceded by the BOS token when the model expects one.
+    pub fn encode_prompt(&self, text: &str) -> Vec<u32> {
+        let mut v = Vec::new();
+        if self.add_bos
+            && let Some(b) = self.bos
+        {
+            v.push(b);
+        }
+        v.extend(self.encode(text));
+        v
+    }
+
+    /// Builds a SentencePiece-style tokenizer (Llama, Gemma): pieces use `▁`
+    /// for spaces, merges are driven by piece scores, and bytes without a
+    /// piece fall back to `<0xNN>` tokens.
+    pub fn new_spm(tokens: Vec<String>, scores: Vec<f32>, types: Vec<i64>, add_space_prefix: bool) -> Result<Tokenizer> {
+        if tokens.len() != scores.len() || (!types.is_empty() && types.len() != tokens.len()) {
+            return Err(Error::Tokenizer("tokens, scores and token types disagree in length".into()));
+        }
+        let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+        let mut byte_ids = vec![None; 256];
+        let mut id_byte = HashMap::new();
+        let mut specials = Vec::new();
+        let mut unk = None;
+        for (i, t) in tokens.iter().enumerate() {
+            let ty = types.get(i).copied().unwrap_or(1);
+            if ty == 6 || (t.len() == 6 && t.starts_with("<0x") && t.ends_with('>')) {
+                if let Ok(b) = u8::from_str_radix(&t[3..t.len() - 1], 16) {
+                    byte_ids[b as usize] = Some(i as u32);
+                    id_byte.insert(i as u32, b);
+                }
+            } else if ty == 2 {
+                unk = Some(i as u32);
+            } else if (ty == 3 || ty == 4) && !t.is_empty() {
+                specials.push((t.clone(), i as u32));
+            }
+        }
+        specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        let (to_char, to_byte) = byte_chars();
+        Ok(Tokenizer { vocab, tokens, ranks: HashMap::new(), merge_list: Vec::new(), specials, to_char, to_byte, spm: Some(Spm { scores, byte_ids, id_byte, add_space_prefix, unk }), bos: None, add_bos: false, eos: Vec::new() })
+    }
+
+    /// Reads the tokenizer tables of a GGUF header (`gpt2` byte-level BPE or `llama` SentencePiece).
+    pub fn from_gguf(h: &crate::gguf::Header) -> Result<Tokenizer> {
+        let tokens = h.strings("tokenizer.ggml.tokens").ok_or_else(|| Error::Tokenizer("GGUF has no tokenizer.ggml.tokens".into()))?;
+        let kind = h.str("tokenizer.ggml.model").unwrap_or("llama");
+        let mut t = match kind {
+            "gpt2" => {
+                let merges = h
+                    .strings("tokenizer.ggml.merges")
+                    .ok_or_else(|| Error::Tokenizer("GGUF has no tokenizer.ggml.merges".into()))?
+                    .iter()
+                    .map(|m| m.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::Tokenizer("malformed merge entry".into()))?;
+                let types = h.ints("tokenizer.ggml.token_type").unwrap_or_default();
+                let specials = tokens.iter().enumerate().filter(|(i, t)| matches!(types.get(*i), Some(3 | 4)) && !t.is_empty()).map(|(i, t)| (t.clone(), i as u32)).collect();
+                Tokenizer::new(tokens, merges, specials)?
+            }
+            "llama" | "gemma" => {
+                let scores = h.floats("tokenizer.ggml.scores").unwrap_or_else(|| vec![0.0; tokens.len()]);
+                let types = h.ints("tokenizer.ggml.token_type").unwrap_or_default();
+                Tokenizer::new_spm(tokens, scores, types, h.bool("tokenizer.ggml.add_space_prefix").unwrap_or(true))?
+            }
+            other => return Err(Error::Tokenizer(format!("unsupported tokenizer model '{other}'"))),
+        };
+        t.bos = h.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
+        t.add_bos = h.bool("tokenizer.ggml.add_bos_token").unwrap_or(false);
+        t.eos = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| h.u64(k)).map(|v| v as u32).collect();
+        Ok(t)
+    }
+
+    fn spm_encode(&self, text: &str, first_segment: bool) -> Vec<u32> {
+        let spm = self.spm.as_ref().expect("spm tokenizer");
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut s = String::with_capacity(text.len() + 3);
+        if spm.add_space_prefix && first_segment {
+            s.push('▁');
+        }
+        s.extend(text.chars().map(|c| if c == ' ' { '▁' } else { c }));
+        // initial symbols: single characters
+        struct Sym {
+            text: String,
+            prev: isize,
+            next: isize,
+            alive: bool,
+        }
+        let mut syms: Vec<Sym> = s.chars().enumerate().map(|(i, c)| Sym { text: c.to_string(), prev: i as isize - 1, next: i as isize + 1, alive: true }).collect();
+        if let Some(last) = syms.last_mut() {
+            last.next = -1;
+        }
+        #[derive(PartialEq)]
+        struct Bigram {
+            score: f32,
+            left: usize,
+            right: usize,
+            size: usize,
+        }
+        impl Eq for Bigram {}
+        impl PartialOrd for Bigram {
+            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Bigram {
+            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                self.score.total_cmp(&o.score).then(o.left.cmp(&self.left))
+            }
+        }
+        let mut heap = std::collections::BinaryHeap::new();
+        let try_push = |heap: &mut std::collections::BinaryHeap<Bigram>, syms: &[Sym], l: isize, r: isize| {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (l, r) = (l as usize, r as usize);
+            let merged = format!("{}{}", syms[l].text, syms[r].text);
+            if let Some(id) = self.vocab.get(&merged) {
+                heap.push(Bigram { score: spm.scores[*id as usize], left: l, right: r, size: merged.len() });
+            }
+        };
+        for i in 0..syms.len().saturating_sub(1) {
+            try_push(&mut heap, &syms, i as isize, i as isize + 1);
+        }
+        while let Some(b) = heap.pop() {
+            if !syms[b.left].alive || !syms[b.right].alive || syms[b.left].text.len() + syms[b.right].text.len() != b.size {
+                continue;
+            }
+            let right_text = std::mem::take(&mut syms[b.right].text);
+            syms[b.left].text.push_str(&right_text);
+            syms[b.right].alive = false;
+            let next = syms[b.right].next;
+            syms[b.left].next = next;
+            if next >= 0 {
+                syms[next as usize].prev = b.left as isize;
+            }
+            let prev = syms[b.left].prev;
+            try_push(&mut heap, &syms, prev, b.left as isize);
+            try_push(&mut heap, &syms, b.left as isize, next);
+        }
+        // symbol 0 is never absorbed (merges fold the right symbol into the left), and live
+        // symbols link only to live symbols, so following `next` from 0 visits exactly the survivors
+        let mut out = Vec::new();
+        let mut i = 0isize;
+        while i >= 0 {
+            let sym = &syms[i as usize];
+            match self.vocab.get(&sym.text) {
+                Some(id) => out.push(*id),
+                None => out.extend(sym.text.bytes().filter_map(|b| spm.byte_ids[b as usize].or(spm.unk))),
+            }
+            i = sym.next;
+        }
+        out
+    }
+
+    fn spm_decode(&self, spm: &Spm, ids: &[u32]) -> String {
+        let mut bytes = Vec::new();
+        for id in ids {
+            let Some(t) = self.tokens.get(*id as usize) else { continue };
+            if let Some(b) = spm.id_byte.get(id) {
+                bytes.push(*b);
+            } else if self.specials.iter().any(|(_, s)| s == id) {
+                bytes.extend_from_slice(t.as_bytes());
+            } else {
+                bytes.extend_from_slice(t.replace('▁', " ").as_bytes());
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Serialises as a Hugging Face `tokenizer.json` that [`from_hf_json`](Self::from_hf_json) reads back.
@@ -238,8 +427,13 @@ impl Tokenizer {
                 Some((p, len, id)) => (&rest[..p], Some(id), &rest[p + len..]),
                 None => (rest, None, ""),
             };
-            for piece in pre_split(plain) {
-                out.extend(self.bpe(&piece));
+            if self.spm.is_some() {
+                // a special token splits the text, so only the first segment gets the dummy prefix
+                out.extend(self.spm_encode(plain, out.is_empty()));
+            } else {
+                for piece in pre_split(plain) {
+                    out.extend(self.bpe(&piece));
+                }
             }
             if let Some(id) = special {
                 out.push(id);
@@ -250,6 +444,9 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
+        if let Some(spm) = &self.spm {
+            return self.spm_decode(spm, ids);
+        }
         let mut bytes = Vec::new();
         for id in ids {
             let Some(t) = self.tokens.get(*id as usize) else { continue };
@@ -337,5 +534,132 @@ mod tests {
         assert_eq!(pre_split("a  b"), vec!["a", " ", " b"]);
         assert_eq!(pre_split("x=12"), vec!["x", "=", "12"]);
         assert_eq!(pre_split("end. "), vec!["end", ".", " "]);
+    }
+}
+
+#[cfg(test)]
+mod spm_tests {
+    use super::*;
+
+    /// A toy SentencePiece vocabulary: specials, byte fallbacks, characters, and merged pieces with scores.
+    fn spm(add_prefix: bool) -> Tokenizer {
+        let mut tokens = vec!["<unk>".to_string(), "<s>".into(), "</s>".into()];
+        let mut types = vec![2i64, 3, 3];
+        let mut scores = vec![0.0f32; 3];
+        for b in 0..=255u32 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(6);
+            scores.push(0.0);
+        }
+        for c in ["▁", "t", "h", "e", "a", "n", "d", "o", "g", "c", "▁t"] {
+            tokens.push(c.to_string());
+            types.push(1);
+            scores.push(-10.0);
+        }
+        // merged pieces: higher (less negative) score merges first
+        for (p, s) in [("th", -3.0f32), ("he", -4.0), ("▁the", -1.0), ("▁and", -1.5), ("an", -5.0), ("nd", -5.5), ("▁dog", -2.0), ("do", -6.0), ("og", -6.5), ("▁th", -2.5), ("▁do", -3.0), ("▁an", -3.5)] {
+            tokens.push(p.to_string());
+            types.push(1);
+            scores.push(s);
+        }
+        let mut t = Tokenizer::new_spm(tokens, scores, types, add_prefix).unwrap();
+        t.bos = Some(1);
+        t.add_bos = true;
+        t
+    }
+
+    #[test]
+    fn highest_scoring_merges_win_and_text_round_trips() {
+        let t = spm(true);
+        let ids = t.encode("the dog and the");
+        let pieces: Vec<&str> = ids.iter().map(|i| t.tokens[*i as usize].as_str()).collect();
+        assert_eq!(pieces, vec!["▁the", "▁dog", "▁and", "▁the"], "{pieces:?}");
+        assert_eq!(t.decode(&ids), " the dog and the", "the dummy prefix shows up as a leading space");
+        assert_eq!(t.decode(&ids).strip_prefix(' ').unwrap(), "the dog and the");
+    }
+
+    #[test]
+    fn the_prefix_is_optional_and_bos_is_added_on_request() {
+        let t = spm(false);
+        assert_eq!(t.decode(&t.encode("the")), "the");
+        assert_eq!(t.encode_prompt("the")[0], 1);
+        assert_eq!(t.encode_prompt("the").len(), t.encode("the").len() + 1);
+        let mut no_bos = spm(false);
+        no_bos.add_bos = false;
+        assert_eq!(no_bos.encode_prompt("the"), no_bos.encode("the"));
+    }
+
+    #[test]
+    fn characters_outside_the_vocabulary_fall_back_to_bytes_and_round_trip() {
+        let t = spm(false);
+        for s in ["日本語", "ünï", "🙂 the", "x\ty", "the\n"] {
+            assert_eq!(t.decode(&t.encode(s)), s, "{s:?}");
+        }
+        // 日 is 3 bytes -> 3 byte tokens
+        assert_eq!(t.encode("日").len(), 3);
+    }
+
+    #[test]
+    fn control_tokens_in_the_text_are_recognised() {
+        let t = spm(false);
+        let ids = t.encode("the</s>the");
+        assert_eq!(ids.iter().filter(|i| **i == 2).count(), 1);
+        assert_eq!(t.decode(&ids), "the</s>the");
+    }
+
+    #[test]
+    fn long_input_is_handled_efficiently() {
+        let t = spm(true);
+        let text = "the dog and the dog ".repeat(2000);
+        let started = std::time::Instant::now();
+        let ids = t.encode(&text);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(t.decode(&ids).trim_start(), text.trim_start().trim_end().to_string() + " ");
+    }
+
+    #[test]
+    fn gguf_tokenizer_tables_load_for_both_kinds() {
+        use crate::gguf::{Value, parse_header, writer::write};
+        let s = |x: &str| Value::Str(x.into());
+        // gpt2-style: byte tokens + one merge
+        let (to_char, _) = byte_chars();
+        let mut toks: Vec<Value> = to_char.iter().map(|c| s(&c.to_string())).collect();
+        toks.push(s("th"));
+        toks.push(s("<|eot|>"));
+        let mut types = vec![Value::I64(1); 257];
+        types.push(Value::I64(3));
+        let bytes = write(
+            &[
+                ("general.architecture", s("llama")),
+                ("tokenizer.ggml.model", s("gpt2")),
+                ("tokenizer.ggml.tokens", Value::Array(toks)),
+                ("tokenizer.ggml.merges", Value::Array(vec![s("t h")])),
+                ("tokenizer.ggml.token_type", Value::Array(types)),
+                ("tokenizer.ggml.eos_token_id", Value::U64(257)),
+                ("tokenizer.ggml.bos_token_id", Value::U64(256)),
+                ("tokenizer.ggml.add_bos_token", Value::Bool(false)),
+            ],
+            &[],
+        );
+        let t = Tokenizer::from_gguf(&parse_header(&bytes).unwrap()).unwrap();
+        assert_eq!(t.encode("th"), vec![256]);
+        assert_eq!(t.encode("th<|eot|>"), vec![256, 257]);
+        assert_eq!(t.eos, vec![257]);
+        assert!(!t.add_bos);
+        // llama-style
+        let bytes = write(
+            &[
+                ("tokenizer.ggml.model", s("llama")),
+                ("tokenizer.ggml.tokens", Value::Array(vec![s("<unk>"), s("▁"), s("a"), s("▁a")])),
+                ("tokenizer.ggml.scores", Value::Array(vec![Value::F64(0.0), Value::F64(-2.0), Value::F64(-2.0), Value::F64(-1.0)])),
+                ("tokenizer.ggml.token_type", Value::Array(vec![Value::I64(2), Value::I64(1), Value::I64(1), Value::I64(1)])),
+            ],
+            &[],
+        );
+        let t = Tokenizer::from_gguf(&parse_header(&bytes).unwrap()).unwrap();
+        assert_eq!(t.encode("a"), vec![3], "▁ + a merge into ▁a");
+        let bad = write(&[("tokenizer.ggml.model", s("unigram")), ("tokenizer.ggml.tokens", Value::Array(vec![s("a")]))], &[]);
+        assert!(Tokenizer::from_gguf(&parse_header(&bad).unwrap()).is_err());
+        assert!(Tokenizer::from_gguf(&parse_header(&write(&[], &[])).unwrap()).is_err());
     }
 }

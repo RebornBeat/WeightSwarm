@@ -31,6 +31,11 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// The tanh approximation of GELU (`gelu_pytorch_tanh`).
+pub fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
+}
+
 /// Per-pair rotation frequencies `theta^(-2i/head_dim)`.
 pub fn rope_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
     (0..head_dim / 2).map(|i| theta.powf(-2.0 * i as f32 / head_dim as f32)).collect()
@@ -97,6 +102,14 @@ mod tests {
             assert!((a - b).abs() < 1e-3, "score depends on the offset (6) only: {a} vs {b}");
             assert!((rot(&q, 0).iter().zip(&q).all(|(x, y)| (x - y).abs() < 1e-6)), "position 0 is the identity");
         }
+    }
+
+    #[test]
+    fn gelu_tanh_known_values() {
+        assert!(gelu_tanh(0.0).abs() < 1e-9);
+        assert!((gelu_tanh(1.0) - 0.841_192).abs() < 1e-4, "{}", gelu_tanh(1.0));
+        assert!((gelu_tanh(-1.0) + 0.158_808).abs() < 1e-4);
+        assert!((gelu_tanh(6.0) - 6.0).abs() < 1e-3 && gelu_tanh(-6.0).abs() < 1e-3);
     }
 
     #[test]

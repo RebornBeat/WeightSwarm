@@ -1,9 +1,68 @@
 use crate::{Error, Result};
+
 use ws_core::manifest::Manifest;
 
-/// Architecture of a Llama-family decoder (RMSNorm, RoPE, GQA, SwiGLU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Silu,
+    /// `gelu_pytorch_tanh`, used by Gemma.
+    GeluTanh,
+}
+
+/// Which layers use sliding-window attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalLayers {
+    /// Every layer except each `n`th (Gemma 3: global when `(i + 1) % n == 0`).
+    AllButEvery(usize),
+    /// Even layers are local, odd ones global (Gemma 2).
+    EvenOnly,
+}
+
+/// Differences from the plain Llama recipe. The default is plain Llama.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arch {
+    /// Norm weights are stored as `w` and applied as `1 + w` (Gemma checkpoints; GGUF files bake the +1 in).
+    pub norm_plus_one: bool,
+    /// Multiply token embeddings by this (Gemma: √dim).
+    pub embed_scale: Option<f32>,
+    pub activation: Activation,
+    /// Extra norms on the attention and FFN outputs before they join the residual stream.
+    pub post_norms: bool,
+    /// RMS-normalise queries and keys per head before RoPE.
+    pub qk_norm: bool,
+    /// Attention score scale; default `1/√head_dim`. Gemma uses `query_pre_attn_scalar^-½`.
+    pub attn_scale: Option<f32>,
+    pub attn_softcap: Option<f32>,
+    pub logit_softcap: Option<f32>,
+    pub sliding_window: Option<usize>,
+    pub local_layers: LocalLayers,
+    /// RoPE base for local (sliding) layers when it differs from `rope_theta`.
+    pub rope_local_theta: Option<f32>,
+    /// Linear RoPE position scaling for global layers (`factor` > 1 stretches positions).
+    pub rope_linear_factor: f32,
+}
+
+impl Default for Arch {
+    fn default() -> Self {
+        Arch { norm_plus_one: false, embed_scale: None, activation: Activation::Silu, post_norms: false, qk_norm: false, attn_scale: None, attn_softcap: None, logit_softcap: None, sliding_window: None, local_layers: LocalLayers::EvenOnly, rope_local_theta: None, rope_linear_factor: 1.0 }
+    }
+}
+
+impl Arch {
+    /// Whether layer `i` attends only to a recent window.
+    pub fn is_local(&self, i: usize) -> bool {
+        self.sliding_window.is_some()
+            && match self.local_layers {
+                LocalLayers::AllButEvery(n) => !(i + 1).is_multiple_of(n.max(1)),
+                LocalLayers::EvenOnly => i.is_multiple_of(2),
+            }
+    }
+}
+
+/// Architecture of a decoder-only transformer (RMSNorm, RoPE, GQA, gated FFN).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub arch: Arch,
     pub vocab: usize,
     pub dim: usize,
     pub layers: usize,
@@ -21,6 +80,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// A baseline Llama-style architecture to build on with struct-update syntax.
+    pub fn default_arch() -> Config {
+        Config { arch: Arch::default(), vocab: 1, dim: 1, layers: 1, heads: 1, kv_heads: 1, head_dim: 2, ffn: 1, norm_eps: 1e-5, rope_theta: 10_000.0, max_seq: 2048, rope_interleaved: false, tie_embeddings: false }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(Error::Config(m.to_string()));
         if self.vocab == 0 || self.dim == 0 || self.layers == 0 || self.heads == 0 || self.kv_heads == 0 || self.ffn == 0 {
@@ -34,6 +98,9 @@ impl Config {
         }
         if !(self.norm_eps > 0.0 && self.rope_theta > 0.0) || self.max_seq == 0 {
             return bad("norm_eps, rope_theta and max_seq must be positive");
+        }
+        if self.arch.sliding_window == Some(0) || self.arch.rope_linear_factor < 1.0 || self.arch.attn_scale.is_some_and(|s| s.is_nan() || s <= 0.0) {
+            return bad("sliding_window, rope scaling and attention scale are out of range");
         }
         Ok(())
     }
@@ -53,7 +120,42 @@ impl Config {
         let need = |k: &str| num(k).ok_or_else(|| Error::Config(format!("config.json lacks '{k}'")));
         let dim = need("hidden_size")?;
         let heads = need("num_attention_heads")?;
+        let model_type = v.get("model_type").and_then(|m| m.as_str()).unwrap_or("llama");
+        let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+        let mut arch = Arch::default();
+        if model_type.starts_with("gemma") {
+            arch.norm_plus_one = true;
+            arch.embed_scale = Some((dim as f32).sqrt());
+            arch.activation = Activation::GeluTanh;
+            arch.attn_scale = f("query_pre_attn_scalar").map(|q| (1.0 / q.sqrt()) as f32);
+            arch.sliding_window = num("sliding_window");
+            match model_type {
+                "gemma3_text" | "gemma3" => {
+                    arch.post_norms = true;
+                    arch.qk_norm = true;
+                    arch.local_layers = LocalLayers::AllButEvery(num("sliding_window_pattern").unwrap_or(6));
+                    arch.rope_local_theta = Some(f("rope_local_base_freq").unwrap_or(10_000.0) as f32);
+                }
+                "gemma2" => {
+                    arch.post_norms = true;
+                    arch.local_layers = LocalLayers::EvenOnly;
+                    arch.attn_softcap = f("attn_logit_softcapping").map(|x| x as f32);
+                    arch.logit_softcap = f("final_logit_softcapping").map(|x| x as f32);
+                }
+                _ => arch.sliding_window = None, // Gemma 1 has no local attention
+            }
+            if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
+                let kind = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|t| t.as_str()).unwrap_or("linear");
+                if kind != "linear" {
+                    return Err(Error::Config(format!("rope scaling '{kind}' is not supported")));
+                }
+                arch.rope_linear_factor = rs.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            }
+        } else if !matches!(model_type, "llama" | "mistral") {
+            return Err(Error::Config(format!("model_type '{model_type}' is not a supported architecture")));
+        }
         let cfg = Config {
+            arch,
             vocab: need("vocab_size")?,
             dim,
             layers: need("num_hidden_layers")?,
@@ -90,6 +192,7 @@ impl Config {
         let (kv_rows, _) = shape(&names.layer(0, names.k)).and_then(|s| s.ok()).ok_or_else(|| Error::MissingTensor(names.layer(0, names.k)))?;
         let (ffn, _) = shape(&names.layer(0, names.gate)).and_then(|s| s.ok()).ok_or_else(|| Error::MissingTensor(names.layer(0, names.gate)))?;
         let cfg = Config {
+            arch: Arch::default(),
             vocab,
             dim,
             layers,

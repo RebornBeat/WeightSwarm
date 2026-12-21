@@ -13,71 +13,125 @@ use ws_spec::draft::{ModelDrafter, NgramDrafter};
 
 /// Full-sequence forward with no cache and no cleverness: every position
 /// recomputes attention over all earlier positions from scratch, using plain
-/// `Vec<Vec<f32>>` matrices. Returns logits per position.
+/// `Vec<Vec<f32>>` matrices. Returns logits per position. Written against the
+/// published architecture descriptions, independently of the optimised code.
 fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
+    use ws_runtime::config::{Activation, LocalLayers};
     let c = &set.cfg;
+    let a = &c.arch;
     let n = set.scheme.names();
     let mv = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> { (0..rows).map(|r| (0..cols).map(|k| w[r * cols + k] * x[k]).sum()).collect() };
+    let plus = if a.norm_plus_one { 1.0 } else { 0.0 };
     let norm = |x: &[f32], w: &[f32]| -> Vec<f32> {
         let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-        x.iter().zip(w).map(|(v, w)| v / (ms + c.norm_eps).sqrt() * w).collect()
+        x.iter().zip(w).map(|(v, w)| v / (ms + c.norm_eps).sqrt() * (w + plus)).collect()
     };
-    let rope = |v: &mut [f32], heads: usize, pos: usize| {
+    let rope = |v: &mut [f32], heads: usize, pos: usize, theta_base: f32, factor: f32| {
         for h in 0..heads {
             for i in 0..c.head_dim / 2 {
-                let theta = pos as f32 * c.rope_theta.powf(-2.0 * i as f32 / c.head_dim as f32);
-                let (a, b) = if c.rope_interleaved { (2 * i, 2 * i + 1) } else { (i, i + c.head_dim / 2) };
-                let (x0, x1) = (v[h * c.head_dim + a], v[h * c.head_dim + b]);
-                v[h * c.head_dim + a] = x0 * theta.cos() - x1 * theta.sin();
-                v[h * c.head_dim + b] = x0 * theta.sin() + x1 * theta.cos();
+                let theta = pos as f32 / factor * theta_base.powf(-2.0 * i as f32 / c.head_dim as f32);
+                let (p, q) = if c.rope_interleaved { (2 * i, 2 * i + 1) } else { (i, i + c.head_dim / 2) };
+                let (x0, x1) = (v[h * c.head_dim + p], v[h * c.head_dim + q]);
+                v[h * c.head_dim + p] = x0 * theta.cos() - x1 * theta.sin();
+                v[h * c.head_dim + q] = x0 * theta.sin() + x1 * theta.cos();
             }
         }
     };
-    let mut x: Vec<Vec<f32>> = tokens.iter().map(|t| set.get(n.embed)[*t as usize * c.dim..(*t as usize + 1) * c.dim].to_vec()).collect();
+    let gelu = |x: f32| 0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh());
+    let mut x: Vec<Vec<f32>> = tokens
+        .iter()
+        .map(|t| set.get(n.embed)[*t as usize * c.dim..(*t as usize + 1) * c.dim].iter().map(|v| v * a.embed_scale.unwrap_or(1.0)).collect())
+        .collect();
     for li in 0..c.layers {
         let g = |s: &str| set.get(&n.layer(li, s)).to_vec();
         let (wq, wk, wv, wo, wg, wu, wd) = (g(n.q), g(n.k), g(n.v), g(n.o), g(n.gate), g(n.up), g(n.down));
-        let (an, fnw) = (g(n.attn_norm), g(n.ffn_norm));
-        let mut qs = Vec::new();
-        let mut ks = Vec::new();
-        let mut vs = Vec::new();
+        let an = g(n.attn_norm);
+        let fnw = g(if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm });
+        let local = match (a.sliding_window, a.local_layers) {
+            (None, _) => false,
+            (Some(_), LocalLayers::AllButEvery(k)) => (li + 1) % k != 0,
+            (Some(_), LocalLayers::EvenOnly) => li % 2 == 0,
+        };
+        let (base, factor) = if local { (a.rope_local_theta.unwrap_or(c.rope_theta), 1.0) } else { (c.rope_theta, a.rope_linear_factor) };
+        let (mut qs, mut ks, mut vs) = (Vec::new(), Vec::new(), Vec::new());
         for (pos, xi) in x.iter().enumerate() {
             let h = norm(xi, &an);
             let (mut q, mut k, v) = (mv(&wq, c.q_dim(), c.dim, &h), mv(&wk, c.kv_dim(), c.dim, &h), mv(&wv, c.kv_dim(), c.dim, &h));
-            rope(&mut q, c.heads, pos);
-            rope(&mut k, c.kv_heads, pos);
+            if a.qk_norm {
+                let (qn, kn) = (g(n.q_norm), g(n.k_norm));
+                for hh in 0..c.heads {
+                    let r = norm(&q[hh * c.head_dim..(hh + 1) * c.head_dim], &qn);
+                    q[hh * c.head_dim..(hh + 1) * c.head_dim].copy_from_slice(&r);
+                }
+                for hh in 0..c.kv_heads {
+                    let r = norm(&k[hh * c.head_dim..(hh + 1) * c.head_dim], &kn);
+                    k[hh * c.head_dim..(hh + 1) * c.head_dim].copy_from_slice(&r);
+                }
+            }
+            rope(&mut q, c.heads, pos, base, factor);
+            rope(&mut k, c.kv_heads, pos, base, factor);
             qs.push(q);
             ks.push(k);
             vs.push(v);
         }
+        let scale = a.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
         for pos in 0..x.len() {
             let mut att = vec![0.0f32; c.q_dim()];
+            let lo = if local { (pos + 1).saturating_sub(a.sliding_window.unwrap()) } else { 0 };
             for h in 0..c.heads {
                 let kvh = h / (c.heads / c.kv_heads);
-                let mut sc: Vec<f32> = (0..=pos).map(|t| (0..c.head_dim).map(|d| qs[pos][h * c.head_dim + d] * ks[t][kvh * c.head_dim + d]).sum::<f32>() / (c.head_dim as f32).sqrt()).collect();
+                let mut sc: Vec<f32> = (lo..=pos)
+                    .map(|t| {
+                        let s = (0..c.head_dim).map(|d| qs[pos][h * c.head_dim + d] * ks[t][kvh * c.head_dim + d]).sum::<f32>() * scale;
+                        a.attn_softcap.map_or(s, |cap| cap * (s / cap).tanh())
+                    })
+                    .collect();
                 let m = sc.iter().cloned().fold(f32::MIN, f32::max);
                 let e: Vec<f32> = sc.iter_mut().map(|s| (*s - m).exp()).collect();
                 let z: f32 = e.iter().sum();
                 for d in 0..c.head_dim {
-                    att[h * c.head_dim + d] = (0..=pos).map(|t| e[t] / z * vs[t][kvh * c.head_dim + d]).sum();
+                    att[h * c.head_dim + d] = (lo..=pos).map(|t| e[t - lo] / z * vs[t][kvh * c.head_dim + d]).sum();
                 }
             }
-            let o = mv(&wo, c.dim, c.q_dim(), &att);
-            for (a, b) in x[pos].iter_mut().zip(&o) {
-                *a += b;
+            let mut o = mv(&wo, c.dim, c.q_dim(), &att);
+            if a.post_norms {
+                o = norm(&o, &g(n.post_attn));
+            }
+            for (xa, b) in x[pos].iter_mut().zip(&o) {
+                *xa += b;
             }
             let h = norm(&x[pos], &fnw);
             let (gt, up) = (mv(&wg, c.ffn, c.dim, &h), mv(&wu, c.ffn, c.dim, &h));
-            let act: Vec<f32> = gt.iter().zip(&up).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-            let d = mv(&wd, c.dim, c.ffn, &act);
-            for (a, b) in x[pos].iter_mut().zip(&d) {
-                *a += b;
+            let act: Vec<f32> = gt
+                .iter()
+                .zip(&up)
+                .map(|(gv, u)| {
+                    (match a.activation {
+                        Activation::Silu => gv / (1.0 + (-gv).exp()),
+                        Activation::GeluTanh => gelu(*gv),
+                    }) * u
+                })
+                .collect();
+            let mut d = mv(&wd, c.dim, c.ffn, &act);
+            if a.post_norms {
+                d = norm(&d, &g(n.post_ffn));
+            }
+            for (xa, b) in x[pos].iter_mut().zip(&d) {
+                *xa += b;
             }
         }
     }
     let fnorm = set.get(n.final_norm).to_vec();
     let out = if c.tie_embeddings { set.get(n.embed).to_vec() } else { set.get(n.output).to_vec() };
-    x.iter().map(|xi| mv(&out, c.vocab, c.dim, &norm(xi, &fnorm))).collect()
+    x.iter()
+        .map(|xi| {
+            let l = mv(&out, c.vocab, c.dim, &norm(xi, &fnorm));
+            match a.logit_softcap {
+                Some(cap) => l.iter().map(|v| cap * (v / cap).tanh()).collect(),
+                None => l,
+            }
+        })
+        .collect()
 }
 
 fn provider_for(store: &ws_store::ObjectStore, dir: &std::path::Path, name: &str) -> WeightProvider {
@@ -336,4 +390,236 @@ async fn gguf_style_tensors_are_recognised_and_missing_ones_reported() {
     let c2 = Config { layers: 3, ..tiny_config() };
     let err = load_model(&p2, &c2, &LoadOptions::default()).await.err().expect("must fail");
     assert!(err.to_string().contains("model.layers.1.mlp.up_proj.weight"), "{err}");
+}
+
+fn gemma_like(kind: &str) -> Config {
+    use ws_runtime::config::{Activation, Arch, LocalLayers};
+    let base = Config { layers: 4, head_dim: 16, heads: 4, kv_heads: 1, dim: 48, ffn: 96, ..tiny_config() };
+    let arch = match kind {
+        "gemma3" => Arch {
+            norm_plus_one: true,
+            embed_scale: Some((48f32).sqrt()),
+            activation: Activation::GeluTanh,
+            post_norms: true,
+            qk_norm: true,
+            attn_scale: Some(1.0 / 20.0f32.sqrt()),
+            sliding_window: Some(5),
+            local_layers: LocalLayers::AllButEvery(3),
+            rope_local_theta: Some(10_000.0),
+            rope_linear_factor: 2.0,
+            ..Arch::default()
+        },
+        "gemma2" => Arch {
+            norm_plus_one: true,
+            embed_scale: Some((48f32).sqrt()),
+            activation: Activation::GeluTanh,
+            post_norms: true,
+            attn_softcap: Some(8.0),
+            logit_softcap: Some(6.0),
+            sliding_window: Some(4),
+            local_layers: LocalLayers::EvenOnly,
+            ..Arch::default()
+        },
+        _ => Arch { norm_plus_one: true, embed_scale: Some((48f32).sqrt()), activation: Activation::GeluTanh, ..Arch::default() },
+    };
+    Config { arch, rope_theta: 1_000_000.0, tie_embeddings: true, ..base }
+}
+
+#[test]
+fn gemma_family_architectures_match_the_naive_reference() {
+    for kind in ["gemma1", "gemma2", "gemma3"] {
+        for scheme in [Scheme::Hf, Scheme::Gguf] {
+            let cfg = Config { rope_interleaved: scheme == Scheme::Gguf, ..gemma_like(kind) };
+            let set = random_tensors(&cfg, 13, scheme);
+            let model = set.model(None, 1);
+            let toks = prompt(14, cfg.vocab, 17); // longer than every sliding window
+            let mut cache = KvCache::new(&cfg, KvFormat::F32);
+            let got = model.forward(&toks, &mut cache, Want::All).unwrap();
+            let want = reference_logits(&set, &toks);
+            for (p, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(max_abs_diff(g, w) < 3e-3, "{kind} {scheme:?} position {p}: {}", max_abs_diff(g, w));
+            }
+            // and incremental decoding still equals the batched pass with all these features on
+            let mut step = KvCache::new(&cfg, KvFormat::F32);
+            for (i, t) in toks.iter().enumerate() {
+                assert_eq!(model.forward(&[*t], &mut step, Want::Last).unwrap().remove(0), got[i], "{kind} position {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_features_really_change_the_output() {
+    // guards against a flag that is parsed but never applied
+    let cfg = gemma_like("gemma3");
+    let set = random_tensors(&cfg, 23, Scheme::Hf);
+    let toks = prompt(14, cfg.vocab, 3);
+    let logits = |c: &Config| {
+        let mut s2 = random_tensors(c, 23, Scheme::Hf);
+        s2.tensors = set.tensors.iter().filter(|t| s2.tensors.iter().any(|u| u.0 == t.0)).cloned().collect();
+        let mut cache = KvCache::new(c, KvFormat::F32);
+        s2.model(None, 1).forward(&toks, &mut cache, Want::Last).unwrap().remove(0)
+    };
+    let base = logits(&cfg);
+    let mut flipped = vec![];
+    let mut push = |name: &str, c: Config| flipped.push((name.to_string(), max_abs_diff(&base, &logits(&c))));
+    push("embed_scale", Config { arch: ws_runtime::config::Arch { embed_scale: None, ..cfg.arch.clone() }, ..cfg.clone() });
+    push("attn_scale", Config { arch: ws_runtime::config::Arch { attn_scale: None, ..cfg.arch.clone() }, ..cfg.clone() });
+    push("sliding_window", Config { arch: ws_runtime::config::Arch { sliding_window: Some(2), ..cfg.arch.clone() }, ..cfg.clone() });
+    push("rope_local", Config { arch: ws_runtime::config::Arch { rope_local_theta: Some(500.0), ..cfg.arch.clone() }, ..cfg.clone() });
+    push("rope_factor", Config { arch: ws_runtime::config::Arch { rope_linear_factor: 4.0, ..cfg.arch.clone() }, ..cfg.clone() });
+    push("activation", Config { arch: ws_runtime::config::Arch { activation: ws_runtime::config::Activation::Silu, ..cfg.arch.clone() }, ..cfg.clone() });
+    push("norm_plus_one", Config { arch: ws_runtime::config::Arch { norm_plus_one: false, ..cfg.arch.clone() }, ..cfg.clone() });
+    for (name, d) in flipped {
+        assert!(d > 1e-4, "{name} has no effect on the output ({d})");
+    }
+}
+
+#[test]
+fn sliding_window_attention_really_forgets_distant_tokens() {
+    use ws_runtime::config::{Arch, LocalLayers};
+    // one layer, every layer local, window 4: position 9 cannot see position 0
+    let cfg = Config { layers: 1, arch: Arch { sliding_window: Some(4), local_layers: LocalLayers::AllButEvery(1000), ..Arch::default() }, ..tiny_config() };
+    let m = random_tensors(&cfg, 5, Scheme::Hf).model(None, 1);
+    let a = prompt(10, cfg.vocab, 1);
+    let mut b = a.clone();
+    b[0] = (b[0] + 7) % cfg.vocab as u32;
+    let run = |t: &[u32]| m.forward(t, &mut KvCache::new(&cfg, KvFormat::F32), Want::All).unwrap();
+    let (la, lb) = (run(&a), run(&b));
+    assert_ne!(la[2], lb[2], "inside the window the token matters");
+    assert_eq!(la[4..], lb[4..], "from position 4 on, token 0 is out of sight");
+}
+
+#[test]
+fn hf_gemma_configs_parse_into_the_right_architecture() {
+    let g3 = Config::from_hf_json(
+        r#"{"model_type":"gemma3_text","vocab_size":262144,"hidden_size":640,"num_hidden_layers":18,"num_attention_heads":4,"num_key_value_heads":1,"head_dim":256,"intermediate_size":2048,
+            "rms_norm_eps":1e-6,"rope_theta":1000000.0,"rope_local_base_freq":10000.0,"sliding_window":512,"sliding_window_pattern":6,"query_pre_attn_scalar":256,"max_position_embeddings":32768}"#,
+    )
+    .unwrap();
+    let a = &g3.arch;
+    assert!(a.norm_plus_one && a.post_norms && a.qk_norm);
+    assert_eq!((g3.head_dim, g3.heads, g3.kv_heads, a.sliding_window, a.rope_local_theta), (256, 4, 1, Some(512), Some(10000.0)));
+    assert!((a.attn_scale.unwrap() - 1.0 / 16.0).abs() < 1e-6, "query_pre_attn_scalar 256 → 1/16");
+    assert!((a.embed_scale.unwrap() - 640f32.sqrt()).abs() < 1e-4);
+    assert!(a.is_local(0) && a.is_local(4) && !a.is_local(5) && !a.is_local(11), "every 6th layer is global");
+    let g2 = Config::from_hf_json(
+        r#"{"model_type":"gemma2","vocab_size":256000,"hidden_size":2304,"num_hidden_layers":26,"num_attention_heads":8,"num_key_value_heads":4,"head_dim":256,"intermediate_size":9216,
+            "sliding_window":4096,"attn_logit_softcapping":50.0,"final_logit_softcapping":30.0,"query_pre_attn_scalar":256}"#,
+    )
+    .unwrap();
+    assert_eq!((g2.arch.attn_softcap, g2.arch.logit_softcap), (Some(50.0), Some(30.0)));
+    assert!(g2.arch.is_local(0) && !g2.arch.is_local(1));
+    let scaled = Config::from_hf_json(r#"{"model_type":"gemma3_text","vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64,"rope_scaling":{"rope_type":"linear","factor":8.0}}"#).unwrap();
+    assert_eq!(scaled.arch.rope_linear_factor, 8.0);
+    assert!(Config::from_hf_json(r#"{"model_type":"gemma3_text","vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64,"rope_scaling":{"rope_type":"yarn","factor":2.0}}"#).is_err());
+    assert!(Config::from_hf_json(r#"{"model_type":"mamba","vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64}"#).is_err());
+    let llama = Config::from_hf_json(r#"{"vocab_size":10,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64}"#).unwrap();
+    assert_eq!(llama.arch, ws_runtime::config::Arch::default());
+}
+
+/// Writes `set` as a complete GGUF file: Gemma-3 style metadata, a SentencePiece tokenizer,
+/// Q8_0 matrices and F32 norms.
+fn gguf_file(set: &TensorSet, tokens: &[String]) -> Vec<u8> {
+    use ws_runtime::gguf::{Value, writer};
+    let c = &set.cfg;
+    let s = |x: &str| Value::Str(x.into());
+    let meta = vec![
+        ("general.architecture", s("gemma3")),
+        ("gemma3.block_count", Value::U64(c.layers as u64)),
+        ("gemma3.embedding_length", Value::U64(c.dim as u64)),
+        ("gemma3.attention.head_count", Value::U64(c.heads as u64)),
+        ("gemma3.attention.head_count_kv", Value::U64(c.kv_heads as u64)),
+        ("gemma3.attention.key_length", Value::U64(c.head_dim as u64)),
+        ("gemma3.feed_forward_length", Value::U64(c.ffn as u64)),
+        ("gemma3.rope.freq_base", Value::F64(c.rope_theta as f64)),
+        ("gemma3.attention.layer_norm_rms_epsilon", Value::F64(c.norm_eps as f64)),
+        ("gemma3.context_length", Value::U64(c.max_seq as u64)),
+        ("gemma3.attention.sliding_window", Value::U64(5)),
+        ("tokenizer.ggml.model", s("llama")),
+        ("tokenizer.ggml.tokens", Value::Array(tokens.iter().map(|t| s(t)).collect())),
+        ("tokenizer.ggml.scores", Value::Array(tokens.iter().enumerate().map(|(i, _)| Value::F64(-(i as f64) / 10.0)).collect())),
+        ("tokenizer.ggml.token_type", Value::Array(tokens.iter().enumerate().map(|(i, _)| Value::I64(if i == 0 { 2 } else if i < 3 { 3 } else if (3..259).contains(&i) { 6 } else { 1 })).collect())),
+        ("tokenizer.ggml.bos_token_id", Value::U64(1)),
+        ("tokenizer.ggml.eos_token_id", Value::U64(2)),
+        ("tokenizer.ggml.add_bos_token", Value::Bool(true)),
+    ];
+    let datas: Vec<(String, Vec<u64>, u32, Vec<u8>)> = set
+        .tensors
+        .iter()
+        .map(|(name, shape, v)| {
+            let quantizable = shape.len() == 2 && shape[0] % 32 == 0 && name != "token_embd.weight";
+            if quantizable {
+                let q = ws_quant::QuantMatrix::quantize(Format::Q8_0, v, shape[0] as usize, None);
+                (name.clone(), shape.clone(), 8, q.data)
+            } else {
+                (name.clone(), shape.clone(), 0, v.iter().flat_map(|x| x.to_le_bytes()).collect())
+            }
+        })
+        .collect();
+    let ts: Vec<writer::T<'_>> = datas.iter().map(|(n, d, ty, b)| writer::T { name: n, dims: d.clone(), ggml_type: *ty, data: b.clone() }).collect();
+    writer::write(&meta, &ts)
+}
+
+#[tokio::test]
+async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
+    use ws_runtime::config::{Activation, Arch, LocalLayers};
+    // SentencePiece tokens: <unk> <s> </s> + 256 byte tokens + pieces
+    let mut tokens: Vec<String> = vec!["<unk>".into(), "<s>".into(), "</s>".into()];
+    tokens.extend((0..=255u32).map(|b| format!("<0x{b:02X}>")));
+    tokens.extend(["▁", "t", "h", "e", "▁t", "th", "▁th", "▁the", "d", "o", "g", "▁d", "▁do", "▁dog"].map(String::from));
+    // the config the file's metadata should produce (norm +1 is baked into GGUF weights; attention scale comes from key_length)
+    let expect = Config {
+        arch: Arch {
+            embed_scale: Some((48f32).sqrt()),
+            activation: Activation::GeluTanh,
+            post_norms: true,
+            qk_norm: true,
+            attn_scale: Some(1.0 / 4.0),
+            sliding_window: Some(5),
+            local_layers: LocalLayers::AllButEvery(6),
+            rope_local_theta: Some(10_000.0),
+            ..Arch::default()
+        },
+        vocab: tokens.len(),
+        dim: 48,
+        layers: 6,
+        heads: 4,
+        kv_heads: 1,
+        head_dim: 16,
+        ffn: 96,
+        norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        max_seq: 512,
+        rope_interleaved: true,
+        tie_embeddings: true,
+    };
+    let set = random_tensors(&expect, 29, Scheme::Gguf);
+    let home = tempfile::tempdir().unwrap();
+    let store = ws_store::ObjectStore::open(home.path().join("store")).unwrap();
+    let dir = home.path().join("gemma");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tiny-gemma3-Q8_0.gguf"), gguf_file(&set, &tokens)).unwrap();
+    let provider = provider_for(&store, &dir, "tiny-gemma3");
+
+    let (cfg, tok) = ws_runtime::loader::discover(&provider, None).await.unwrap();
+    assert_eq!(cfg, expect, "the GGUF metadata fully determines the architecture");
+    let tok = tok.expect("the file embeds its tokenizer");
+    assert_eq!(tok.bos, Some(1));
+    assert!(tok.add_bos && tok.eos == vec![2]);
+    let ids = tok.encode_prompt("the dog");
+    assert_eq!(ids[0], 1, "BOS first");
+    assert_eq!(tok.decode(&ids[1..]), " the dog");
+
+    let streamed = load_model(&provider, &cfg, &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+    // the same weights built directly (matrices quantized to Q8_0 exactly as the file stores them)
+    let direct = set.model(Some(Format::Q8_0), 1);
+    let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
+    let toks = prompt(12, cfg.vocab, 4);
+    assert_eq!(streamed.forward(&toks, &mut c1, Want::All).unwrap(), direct.forward(&toks, &mut c2, Want::All).unwrap(), "loading from GGUF is exact");
+    // and a full generation through the engine
+    let model = Arc::new(streamed);
+    let mut e = Engine::new(model, KvFormat::Q8_0);
+    let out = e.generate(&ids, &GenParams { max_new: 10, stop: tok.eos.clone() }, &mut Sampler::new(SamplerConfig::greedy())).unwrap();
+    assert!(!out.is_empty() && out.iter().all(|t| (*t as usize) < cfg.vocab));
 }

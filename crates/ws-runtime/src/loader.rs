@@ -31,6 +31,12 @@ pub struct Names {
     pub gate: &'static str,
     pub up: &'static str,
     pub down: &'static str,
+    /// The norm in front of the FFN when the architecture also has post-norms (Gemma 2/3).
+    pub pre_ffn_alt: &'static str,
+    pub post_attn: &'static str,
+    pub post_ffn: &'static str,
+    pub q_norm: &'static str,
+    pub k_norm: &'static str,
 }
 
 impl Names {
@@ -56,6 +62,11 @@ impl Scheme {
                 gate: "mlp.gate_proj.weight",
                 up: "mlp.up_proj.weight",
                 down: "mlp.down_proj.weight",
+                pre_ffn_alt: "pre_feedforward_layernorm.weight",
+                post_attn: "post_attention_layernorm.weight",
+                post_ffn: "post_feedforward_layernorm.weight",
+                q_norm: "self_attn.q_norm.weight",
+                k_norm: "self_attn.k_norm.weight",
             },
             Scheme::Gguf => Names {
                 embed: "token_embd.weight",
@@ -71,6 +82,11 @@ impl Scheme {
                 gate: "ffn_gate.weight",
                 up: "ffn_up.weight",
                 down: "ffn_down.weight",
+                pre_ffn_alt: "ffn_norm.weight",
+                post_attn: "post_attention_norm.weight",
+                post_ffn: "post_ffw_norm.weight",
+                q_norm: "attn_q_norm.weight",
+                k_norm: "attn_k_norm.weight",
             },
         }
     }
@@ -163,10 +179,23 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
     };
 
     let mut layers = Vec::with_capacity(cfg.layers);
+    let a = &cfg.arch;
     for i in 0..cfg.layers {
-        let names = [n.attn_norm, n.q, n.k, n.v, n.o, n.ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
-        let got = futures::future::try_join_all(names.iter().map(|nm| read(p, nm))).await?;
+        let ffn_norm = if a.post_norms { n.pre_ffn_alt } else { n.ffn_norm };
+        let names = [n.attn_norm, n.q, n.k, n.v, n.o, ffn_norm, n.gate, n.up, n.down].map(|s| n.layer(i, s));
+        let extra_names: Vec<String> = [(a.post_norms, n.post_attn), (a.post_norms, n.post_ffn), (a.qk_norm, n.q_norm), (a.qk_norm, n.k_norm)].iter().filter(|(on, _)| *on).map(|(_, s)| n.layer(i, s)).collect();
+        let (got, extra) = futures::future::try_join(futures::future::try_join_all(names.iter().map(|nm| read(p, nm))), futures::future::try_join_all(extra_names.iter().map(|nm| read(p, nm)))).await?;
         let mat = |k: usize| matrix(&names[k], &got[k].0, &got[k].1, scheme, q, true);
+        let mut extra = extra.into_iter().zip(&extra_names);
+        let mut next_norm = |on: bool, len: usize| -> Result<Option<Vec<f32>>> {
+            if !on {
+                return Ok(None);
+            }
+            let ((e, b), name) = extra.next().expect("one fetched tensor per enabled norm");
+            Ok(Some(vector(name, &e, &b, len)?))
+        };
+        let (post_attn_norm, post_ffn_norm) = (next_norm(a.post_norms, cfg.dim)?, next_norm(a.post_norms, cfg.dim)?);
+        let (q_norm, k_norm) = (next_norm(a.qk_norm, cfg.head_dim)?, next_norm(a.qk_norm, cfg.head_dim)?);
         layers.push(Layer {
             attn_norm: vector(&names[0], &got[0].0, &got[0].1, cfg.dim)?,
             wq: mat(1)?,
@@ -177,7 +206,48 @@ pub async fn load_model(p: &WeightProvider, cfg: &Config, opts: &LoadOptions) ->
             gate: mat(6)?,
             up: mat(7)?,
             down: mat(8)?,
+            post_attn_norm,
+            post_ffn_norm,
+            q_norm,
+            k_norm,
         });
     }
     Model::new(cfg.clone(), embed, layers, final_norm, output, opts.threads)
+}
+
+/// Reads the model's own description of itself: GGUF metadata, a stored
+/// `config.json`, or (failing both) an inference from tensor shapes.
+/// Returns the configuration and, for GGUF files, the embedded tokenizer.
+pub async fn discover(p: &WeightProvider, heads: Option<usize>) -> Result<(Config, Option<crate::Tokenizer>)> {
+    let m = p.manifest();
+    let scheme = detect_scheme(m).ok_or_else(|| Error::Config("no Llama-style tensor names found".into()))?;
+    let names = scheme.names();
+    let (vocab, _) = m.tensor(names.embed).map(|t| shape_2d(t, scheme)).ok_or_else(|| Error::MissingTensor(names.embed.into()))??;
+    // a GGUF file carries everything
+    if let Some(f) = m.files.iter().find(|f| f.path.ends_with(".gguf")) {
+        let mut want = 4usize << 20;
+        loop {
+            let len = (f.size as usize).min(want);
+            let bytes = p.read_range(&f.path, 0, len as u64, ReadOptions::default()).await?.to_bytes();
+            match crate::gguf::parse_header(&bytes) {
+                Ok(h) => {
+                    let mut cfg = h.config(vocab)?;
+                    cfg.tie_embeddings = m.tensor(names.output).is_none();
+                    let tok = crate::Tokenizer::from_gguf(&h).ok();
+                    return Ok((cfg, tok));
+                }
+                Err(e) if e.to_string().contains("truncated") && len < f.size as usize && want < (512 << 20) => want *= 4,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if let Some(f) = m.files.iter().find(|f| f.path == "config.json")
+        && let Ok(text) = p.read_range(&f.path, 0, f.size, ReadOptions::default()).await.map(|s| String::from_utf8_lossy(&s.to_bytes()).into_owned())
+    {
+        let mut cfg = Config::from_hf_json(&text)?;
+        cfg.rope_interleaved = false;
+        cfg.tie_embeddings = m.tensor(names.output).is_none();
+        return Ok((cfg, None));
+    }
+    Ok((Config::infer(m, heads)?, None))
 }

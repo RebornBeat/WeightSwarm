@@ -60,23 +60,29 @@ pub fn parse_kv(s: &str) -> Result<KvFormat> {
 /// Reads configuration and tokenizer, then streams the weights into memory.
 pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
     let started = Instant::now();
-    // configuration: explicit file, the model's own config.json, or inference from weights
-    let cfg_text = match &a.config {
-        Some(p) => Some(std::fs::read_to_string(p)?),
-        None => manifest_file(provider, "config.json").await.and_then(|b| String::from_utf8(b).ok()),
-    };
+    // configuration: an explicit file wins; otherwise the model describes itself (GGUF
+    // metadata, a stored config.json) and only then is it inferred from tensor shapes
+    let (discovered, embedded_tok) = if a.config.is_some() && a.tokenizer.is_some() { (None, None) } else { ws_runtime::loader::discover(provider, a.heads).await.map(|(c, t)| (Some(c), t)).map_err(err)? };
     let scheme = detect_scheme(provider.manifest()).ok_or_else(|| err("this model has no Llama-style tensor names; only Llama-family decoders can run"))?;
-    let mut cfg = match cfg_text {
-        Some(t) => Config::from_hf_json(&t).map_err(err)?,
-        None => Config::infer(provider.manifest(), a.heads).map_err(err)?,
+    let mut cfg = match (&a.config, discovered) {
+        (Some(p), _) => {
+            let mut c = Config::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?;
+            c.rope_interleaved = scheme == Scheme::Gguf;
+            c.tie_embeddings = provider.manifest().tensor(scheme.names().output).is_none();
+            c
+        }
+        (None, Some(c)) => c,
+        (None, None) => return Err(err("no configuration available")),
     };
-    cfg.rope_interleaved = scheme == Scheme::Gguf;
     cfg.max_seq = cfg.max_seq.min(8192); // the KV cache grows with use; cap what is reserved up front
-    let tok_text = match &a.tokenizer {
-        Some(p) => Some(std::fs::read_to_string(p)?),
-        None => manifest_file(provider, "tokenizer.json").await.and_then(|b| String::from_utf8(b).ok()),
+    let tok = match (&a.tokenizer, embedded_tok) {
+        (Some(p), _) => Tokenizer::from_hf_json(&std::fs::read_to_string(p)?).map_err(err)?,
+        (None, Some(t)) => t,
+        (None, None) => match manifest_file(provider, "tokenizer.json").await.and_then(|b| String::from_utf8(b).ok()) {
+            Some(t) => Tokenizer::from_hf_json(&t).map_err(err)?,
+            None => return Err(err("no tokenizer: pass --tokenizer, or import a model directory containing tokenizer.json, or use a GGUF file that embeds one")),
+        },
     };
-    let tok = Tokenizer::from_hf_json(&tok_text.ok_or_else(|| err("no tokenizer: pass --tokenizer or import a model directory containing tokenizer.json"))?).map_err(err)?;
     let quantize = match a.quantize.as_deref() {
         None | Some("none") => None,
         Some(s) => Some(Format::parse(s).ok_or_else(|| err(format!("unknown quantization format '{s}'")))?),
@@ -91,7 +97,7 @@ pub async fn load(provider: &WeightProvider, a: &LoadArgs) -> Result<Loaded> {
 pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
     let kv = parse_kv(&a.kv)?;
     let Loaded { model, tokenizer: tok, cfg } = load(provider, &LoadArgs { heads: a.heads, quantize: a.quantize.clone(), tokenizer: a.tokenizer.clone(), config: a.config.clone(), threads: a.threads }).await?;
-    let prompt = tok.encode(&a.prompt);
+    let prompt = tok.encode_prompt(&a.prompt);
     if prompt.is_empty() {
         return Err(err("the prompt is empty"));
     }
@@ -99,7 +105,7 @@ pub async fn run(provider: &WeightProvider, a: RunArgs) -> Result<()> {
         return Err(err(format!("the tokenizer produced id {bad}, outside the model's vocabulary of {}", cfg.vocab)));
     }
     let mut sampler = Sampler::new(SamplerConfig { temperature: a.temperature, top_k: a.top_k, top_p: a.top_p, repetition_penalty: 1.0, seed: a.seed });
-    let params = GenParams { max_new: a.max_new, stop: tok.token_id("<|endoftext|>").into_iter().chain(tok.token_id("</s>")).collect() };
+    let params = GenParams { max_new: a.max_new, stop: tok.token_id("<|endoftext|>").into_iter().chain(tok.token_id("</s>")).chain(tok.eos.iter().copied()).collect() };
     let mut engine = Engine::new(model, kv);
     let t0 = Instant::now();
     let out = match a.speculative {
