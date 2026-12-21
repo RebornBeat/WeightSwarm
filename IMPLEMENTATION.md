@@ -7,6 +7,8 @@ workspace; everything below builds with `cargo build --release` and is
 covered by `cargo test --workspace` and `cargo clippy --workspace
 --all-targets -- -D warnings`.
 
+Companion docs: `CHECKLIST.md` (ledger of findings, verified results and remaining work) and `MASTER_PROMPT.md` (standing instructions to continue the project with any model).
+
 ## Crates
 
 | Crate | Responsibility |
