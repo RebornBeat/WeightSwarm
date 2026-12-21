@@ -9,7 +9,10 @@ pub mod convert;
 pub mod derive;
 pub mod formats;
 pub mod gguf;
+pub mod lowrank;
 pub mod metrics;
+pub mod sparsity;
+pub mod ternary;
 pub mod tournament;
 
 pub use formats::{Format, QuantMatrix, quantize_weighted};
