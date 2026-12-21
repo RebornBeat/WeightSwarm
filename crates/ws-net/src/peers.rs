@@ -42,7 +42,7 @@ impl PeerBook {
         f(&mut self.inner.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
-    fn entry<'a>(m: &'a mut HashMap<NodeId, PeerStats>, id: NodeId, addr: SocketAddr) -> &'a mut PeerStats {
+    fn entry(m: &mut HashMap<NodeId, PeerStats>, id: NodeId, addr: SocketAddr) -> &mut PeerStats {
         let e = m.entry(id).or_insert_with(|| PeerStats { addr, rtt: None, goodput: None, successes: 0, failures: 0, bytes_in: 0, last_seen: Instant::now(), strikes: 0 });
         e.addr = addr;
         e
