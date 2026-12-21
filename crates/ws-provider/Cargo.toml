@@ -1,0 +1,21 @@
+[package]
+name = "ws-provider"
+description = "WeightSwarm weight provider: verified, prioritised, coalescing tensor streaming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ws-core.workspace = true
+ws-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
