@@ -240,6 +240,7 @@ impl Server {
 
     fn stop_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = ["<|endoftext|>", "</s>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>"].iter().filter_map(|s| self.tokenizer.token_id(s)).collect();
+        ids.extend(crate::chat::ChatTemplate::detect(&self.tokenizer).end_tokens(&self.tokenizer));
         ids.extend(self.tokenizer.eos.iter().copied());
         ids.sort_unstable();
         ids.dedup();
@@ -456,8 +457,7 @@ impl Server {
     }
 
     fn chat_prompt(&self, messages: &[Value]) -> std::result::Result<String, ApiError> {
-        let chatml = self.tokenizer.token_id("<|im_start|>").is_some();
-        let mut out = String::new();
+        let mut parsed = Vec::with_capacity(messages.len());
         for m in messages {
             let (Some(role), Some(content)) = (m.get("role").and_then(|r| r.as_str()), m.get("content").and_then(|c| c.as_str())) else {
                 return Err(api_err(400, "invalid_request_error", "every message needs a string 'role' and 'content'"));
@@ -465,19 +465,9 @@ impl Server {
             if !matches!(role, "system" | "user" | "assistant") {
                 return Err(api_err(400, "invalid_request_error", format!("unsupported role '{role}'")));
             }
-            if chatml {
-                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
-            } else {
-                let name = match role {
-                    "system" => "System",
-                    "user" => "User",
-                    _ => "Assistant",
-                };
-                out.push_str(&format!("{name}: {content}\n"));
-            }
+            parsed.push(crate::chat::Message { role, content });
         }
-        out.push_str(if chatml { "<|im_start|>assistant\n" } else { "Assistant:" });
-        Ok(out)
+        Ok(crate::chat::ChatTemplate::detect(&self.tokenizer).render(&parsed))
     }
 
     async fn handle(self: &Arc<Self>, req: Req, stream: &mut TcpStream) -> std::result::Result<(), ApiError> {

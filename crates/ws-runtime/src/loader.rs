@@ -155,6 +155,17 @@ fn matrix(name: &str, e: &TensorEntry, b: &[u8], scheme: Scheme, quantize: Optio
     if let Some(fmt) = Format::parse(&e.dtype).filter(|f| !matches!(f, Format::F32 | Format::F16)) {
         return ws_quant::QuantMatrix::from_bytes(fmt, rows, cols, b.to_vec()).map(Matrix::Quant).ok_or_else(|| bad(name, "byte length does not match its quantized shape"));
     }
+    // 16-bit checkpoints stay 16-bit in memory unless the caller asks to re-quantize them
+    if quantize.is_none() || !requantize {
+        let brain = match e.dtype.to_ascii_uppercase().as_str() {
+            "BF16" => Some(true),
+            "F16" => Some(false),
+            _ => None,
+        };
+        if let Some(brain) = brain {
+            return Matrix::from_half_bytes(rows, cols, b, brain).ok_or_else(|| bad(name, "byte length does not match its shape"));
+        }
+    }
     let f = decode_float(&e.dtype, b).ok_or_else(|| bad(name, format!("unsupported dtype {}", e.dtype)))?;
     if f.len() != rows * cols {
         return Err(bad(name, format!("has {} values, shape implies {}", f.len(), rows * cols)));

@@ -68,6 +68,12 @@ impl TensorSet {
         &self.tensors.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no tensor {name}")).2
     }
 
+    /// The same tensors after a round trip through `dtype` ("F16" or "BF16"), i.e. what a loader sees.
+    pub fn rounded_through(&self, dtype: &str) -> TensorSet {
+        let r = |x: f32| if dtype == "BF16" { half::bf16::from_f32(x).to_f32() } else { half::f16::from_f32(x).to_f32() };
+        TensorSet { cfg: self.cfg.clone(), scheme: self.scheme, tensors: self.tensors.iter().map(|(n, s, v)| (n.clone(), s.clone(), v.iter().map(|x| r(*x)).collect())).collect() }
+    }
+
     /// Builds the model directly, bypassing the provider.
     pub fn model(&self, quantize: Option<Format>, threads: usize) -> Model {
         let (c, n) = (&self.cfg, self.scheme.names());
@@ -96,7 +102,7 @@ impl TensorSet {
         Model::new(c.clone(), m(n.embed, c.vocab, c.dim, false), layers, self.get(n.final_norm).to_vec(), output, threads).expect("synthetic model is consistent")
     }
 
-    /// A safetensors file holding every tensor (`dtype` "F32" or "F16").
+    /// A safetensors file holding every tensor (`dtype` "F32", "F16" or "BF16").
     pub fn safetensors(&self, dtype: &str) -> Vec<u8> {
         let tensors: Vec<StTensor<'_>> = self
             .tensors
@@ -105,7 +111,11 @@ impl TensorSet {
                 name,
                 dtype,
                 shape: shape.clone(),
-                data: if dtype == "F16" { v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect() } else { v.iter().flat_map(|x| x.to_le_bytes()).collect() },
+                data: match dtype {
+                    "F16" => v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect(),
+                    "BF16" => v.iter().flat_map(|x| half::bf16::from_f32(*x).to_le_bytes()).collect(),
+                    _ => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                },
             })
             .collect();
         safetensors(&tensors, &[])

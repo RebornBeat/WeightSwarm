@@ -1,6 +1,10 @@
 use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
 use ws_quant::kquants::KMatrix;
 
+fn widen(bits: u16, brain: bool) -> f32 {
+    if brain { half::bf16::from_bits(bits).to_f32() } else { half::f16::from_bits(bits).to_f32() }
+}
+
 /// A weight matrix, float or block-quantized.
 #[derive(Clone, Debug)]
 pub enum Matrix {
@@ -8,9 +12,16 @@ pub enum Matrix {
     Quant(QuantMatrix),
     /// ggml K-quants (Q2_K … Q8_K), decoded block by block.
     K(KMatrix),
+    /// 16-bit floats kept as stored (half the memory of `F32`), widened as they are used.
+    Half { rows: usize, cols: usize, data: Vec<u16>, brain: bool },
 }
 
 impl Matrix {
+    /// Keeps little-endian 16-bit floats (`brain` selects bfloat16 over IEEE half) without widening them.
+    pub fn from_half_bytes(rows: usize, cols: usize, bytes: &[u8], brain: bool) -> Option<Matrix> {
+        (bytes.len() == rows * cols * 2).then(|| Matrix::Half { rows, cols, data: bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(), brain })
+    }
+
     pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Matrix {
         assert_eq!(data.len(), rows * cols);
         Matrix::F32 { rows, cols, data }
@@ -30,6 +41,7 @@ impl Matrix {
             Matrix::F32 { rows, .. } => *rows,
             Matrix::Quant(q) => q.rows,
             Matrix::K(k) => k.rows,
+            Matrix::Half { rows, .. } => *rows,
         }
     }
 
@@ -38,6 +50,7 @@ impl Matrix {
             Matrix::F32 { cols, .. } => *cols,
             Matrix::Quant(q) => q.cols,
             Matrix::K(k) => k.cols,
+            Matrix::Half { cols, .. } => *cols,
         }
     }
 
@@ -47,6 +60,7 @@ impl Matrix {
             Matrix::F32 { data, .. } => data.len() * 4,
             Matrix::Quant(q) => q.data.len(),
             Matrix::K(k) => k.data.len(),
+            Matrix::Half { data, .. } => data.len() * 2,
         }
     }
 
@@ -59,6 +73,7 @@ impl Matrix {
                 dequantize_row(q.format, &q.data[i * rb..(i + 1) * rb], out);
             }
             Matrix::K(k) => k.dequantize_row(i, out),
+            Matrix::Half { cols, data, brain, .. } => out.iter_mut().zip(&data[i * cols..(i + 1) * cols]).for_each(|(o, b)| *o = widen(*b, *brain)),
         }
     }
 
@@ -72,6 +87,12 @@ impl Matrix {
             }
             Matrix::Quant(q) => q.matvec_rows(x, first, out),
             Matrix::K(k) => k.matmul_rows(x, 1, first, out.len(), out),
+            Matrix::Half { cols, data, brain, .. } => {
+                for (r, o) in out.iter_mut().enumerate() {
+                    let row = &data[(first + r) * cols..(first + r + 1) * cols];
+                    *o = row.iter().zip(x).map(|(w, v)| widen(*w, *brain) * v).sum();
+                }
+            }
         }
     }
 
@@ -88,6 +109,15 @@ impl Matrix {
             }
             Matrix::Quant(q) => q.matmul_rows(xs, batch, first, n, out),
             Matrix::K(k) => k.matmul_rows(xs, batch, first, n, out),
+            Matrix::Half { cols, data, brain, .. } => {
+                for b in 0..batch {
+                    let x = &xs[b * cols..(b + 1) * cols];
+                    for r in 0..n {
+                        let row = &data[(first + r) * cols..(first + r + 1) * cols];
+                        out[b * n + r] = row.iter().zip(x).map(|(w, v)| widen(*w, *brain) * v).sum();
+                    }
+                }
+            }
         }
     }
 
@@ -189,6 +219,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn half_precision_matrices_compute_exactly_what_their_widened_values_would() {
+        let (rows, cols, batch) = (40, 96, 3);
+        let w = data(rows * cols, 8);
+        let xs = data(batch * cols, 9);
+        for brain in [false, true] {
+            let bytes: Vec<u8> = w.iter().flat_map(|v| if brain { half::bf16::from_f32(*v).to_le_bytes() } else { half::f16::from_f32(*v).to_le_bytes() }).collect();
+            let h = Matrix::from_half_bytes(rows, cols, &bytes, brain).unwrap();
+            let widened: Vec<f32> = bytes.chunks_exact(2).map(|c| widen(u16::from_le_bytes([c[0], c[1]]), brain)).collect();
+            let f = Matrix::from_f32(rows, cols, widened.clone());
+            assert_eq!(h.bytes() * 2, f.bytes());
+            let (mut a, mut b) = (vec![0.0; batch * rows], vec![0.0; batch * rows]);
+            h.matmul(&xs, batch, &mut a, 2);
+            f.matmul(&xs, batch, &mut b, 2);
+            assert_eq!(a, b, "brain={brain}");
+            let (mut r1, mut r2) = (vec![0.0; cols], vec![0.0; cols]);
+            h.row(7, &mut r1);
+            f.row(7, &mut r2);
+            assert_eq!(r1, r2);
+        }
+        assert!(Matrix::from_half_bytes(2, 2, &[0; 7], false).is_none());
     }
 
     #[test]

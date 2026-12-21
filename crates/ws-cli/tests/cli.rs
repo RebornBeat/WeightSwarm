@@ -829,3 +829,43 @@ fn serve_answers_openai_style_requests_for_a_stored_model() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[test]
+fn chat_answers_each_line_from_stdin_and_remembers_the_conversation() {
+    use std::io::Write;
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let corpus = "the quick brown fox jumps over the lazy dog. ".repeat(12);
+    let tok = ws_runtime::Tokenizer::train(&corpus, 180, &["<start_of_turn>", "<end_of_turn>"]).unwrap();
+    let cfg = ws_runtime::Config { vocab: tok.vocab_size(), ..tiny_config() };
+    let dir = e.work.path().join("chatmodel");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), random_tensors(&cfg, 8, Scheme::Hf).safetensors("F32")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(r#"{{"vocab_size":{},"hidden_size":{},"num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},"intermediate_size":{}}}"#, cfg.vocab, cfg.dim, cfg.layers, cfg.heads, cfg.kv_heads, cfg.ffn),
+    )
+    .unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "chatty", "--revision", "r1"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .arg("--home")
+        .arg(e.home.path())
+        .args(["chat", "chatty", "--temperature", "0", "--max-new", "6", "--system", "be brief"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"the quick\n\nthe lazy dog\n/reset\nthe fox\n/exit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Gemma format") && stderr.contains("conversation cleared"), "{stderr}");
+    // three user lines → three replies, each on its own line after the loader's status lines
+    let replies = stdout.lines().filter(|l| !l.starts_with("model ") && !l.starts_with("loaded") && !l.starts_with("streaming")).count();
+    assert_eq!(replies, 3, "{stdout}");
+    assert!(stderr.contains("reused from the cache"), "turn two must reuse turn one's cache: {stderr}");
+}

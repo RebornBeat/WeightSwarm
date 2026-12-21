@@ -162,6 +162,38 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         prefetch: usize,
     },
+    /// Talk to a stored model interactively (reads lines from stdin).
+    Chat {
+        reference: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, default_value_t = 256)]
+        max_new: usize,
+        #[arg(long, default_value_t = 0.7)]
+        temperature: f32,
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value = "f32")]
+        kv: String,
+        #[arg(long)]
+        heads: Option<usize>,
+        #[arg(long)]
+        quantize: Option<String>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long, value_parser = parse_size)]
+        stream_budget: Option<u64>,
+        #[arg(long, default_value_t = 2)]
+        prefetch: usize,
+    },
     /// Serve a stored Llama-family model over an OpenAI-compatible HTTP API.
     Serve {
         reference: String,
@@ -969,6 +1001,12 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::run(&provider, run_cmd::RunArgs { prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+        }
+
+        Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::chat(&provider, run_cmd::ChatArgs { system, max_new, temperature, top_k, top_p, seed, kv, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch } }).await?;
         }
 
         Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, stream_budget, prefetch } => {

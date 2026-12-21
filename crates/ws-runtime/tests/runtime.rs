@@ -693,3 +693,27 @@ async fn k_quant_gguf_tensors_load_and_compute_like_their_dequantized_weights() 
         assert!(max_abs_diff(x, y) < 1e-3 * y.iter().fold(1.0f32, |m, v| m.max(v.abs())), "{}", max_abs_diff(x, y));
     }
 }
+
+#[tokio::test]
+async fn sixteen_bit_checkpoints_stay_sixteen_bit_in_memory_and_compute_the_same() {
+    let cfg = tiny_config();
+    let set = random_tensors(&cfg, 97, Scheme::Hf);
+    for dtype in ["F16", "BF16"] {
+        let home = tempfile::tempdir().unwrap();
+        let store = ws_store::ObjectStore::open(home.path().join("store")).unwrap();
+        let dir = home.path().join("m");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), set.safetensors(dtype)).unwrap();
+        let provider = provider_for(&store, &dir, "half");
+        let inferred = Config::infer(provider.manifest(), Some(cfg.heads)).unwrap();
+        let loaded = load_model(&provider, &inferred, &LoadOptions { quantize: None, threads: 1 }).await.unwrap();
+        let widened = set.rounded_through(dtype).model(None, 1);
+        assert!(loaded.bytes() * 19 < widened.bytes() * 10, "{dtype}: {} vs {} bytes", loaded.bytes(), widened.bytes());
+        let toks = prompt(9, cfg.vocab, 3);
+        let (mut c1, mut c2) = (KvCache::new(&cfg, KvFormat::F32), KvCache::new(&cfg, KvFormat::F32));
+        assert_eq!(loaded.forward(&toks, &mut c1, Want::All).unwrap(), widened.forward(&toks, &mut c2, Want::All).unwrap(), "{dtype}");
+        // asking to re-quantize still works from a 16-bit file
+        let q = load_model(&provider, &inferred, &LoadOptions { quantize: Some(Format::Q8_0), threads: 1 }).await.unwrap();
+        assert!(q.bytes() < loaded.bytes());
+    }
+}

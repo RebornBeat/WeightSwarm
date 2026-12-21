@@ -171,3 +171,73 @@ pub async fn serve(provider: &WeightProvider, reference: &str, a: ServeArgs) -> 
     println!("stopped");
     Ok(())
 }
+
+pub struct ChatArgs {
+    pub system: Option<String>,
+    pub max_new: usize,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+    pub kv: String,
+    pub load: LoadArgs,
+}
+
+/// An interactive conversation on stdin/stdout. The engine keeps its cache
+/// between turns, so each reply only has to process the new user message.
+pub async fn chat(provider: &WeightProvider, a: ChatArgs) -> Result<()> {
+    use ws_runtime::chat::{ChatTemplate, Message};
+    let kv = parse_kv(&a.kv)?;
+    let Loaded { model, tokenizer: tok, .. } = load(provider, &a.load).await?;
+    let template = ChatTemplate::detect(&tok);
+    eprintln!("chat        {template:?} format; /reset starts over, /exit (or end of input) quits");
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::{BufRead, Write};
+        let mut engine = Engine::new(model, kv);
+        let mut sampler = Sampler::new(SamplerConfig { temperature: a.temperature, top_k: a.top_k, top_p: a.top_p, repetition_penalty: 1.0, seed: a.seed });
+        let params = GenParams { max_new: a.max_new, stop: template.end_tokens(&tok) };
+        let mut history: Vec<(String, String)> = a.system.iter().map(|s| ("system".to_string(), s.clone())).collect();
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let line = line.trim();
+            match line {
+                "" => continue,
+                "/exit" | "/quit" => break,
+                "/reset" => {
+                    history.retain(|(r, _)| r == "system");
+                    eprintln!("(conversation cleared)");
+                    continue;
+                }
+                _ => {}
+            }
+            history.push(("user".into(), line.to_string()));
+            let msgs: Vec<Message<'_>> = history.iter().map(|(r, c)| Message { role: r, content: c }).collect();
+            let prompt = tok.encode_prompt(&template.render(&msgs));
+            let (mut shown, mut produced) = (String::new(), Vec::new());
+            let out = std::io::stdout();
+            let reply = engine
+                .generate_streaming(&prompt, &params, &mut sampler, &mut |t| {
+                    produced.push(t);
+                    let text = tok.decode(&produced);
+                    // hold back an incomplete character until it is whole
+                    if !text.ends_with('\u{FFFD}') && text.len() > shown.len() && text.is_char_boundary(shown.len()) {
+                        let mut o = out.lock();
+                        let _ = write!(o, "{}", &text[shown.len()..]);
+                        let _ = o.flush();
+                        shown = text;
+                    }
+                    true
+                })
+                .map_err(err)?;
+            println!();
+            let text: Vec<u32> = reply.into_iter().filter(|t| !params.stop.contains(t)).collect();
+            history.push(("assistant".into(), tok.decode(&text)));
+        }
+        let s = &engine.stats;
+        eprintln!("---\n{} prompt tokens ({} reused from the cache), {} generated", s.prompt_tokens, s.reused_prefix, s.generated);
+        Ok(())
+    })
+    .await
+    .map_err(err)?
+}

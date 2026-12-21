@@ -7,7 +7,10 @@
 //! exact speculative sampling. It is a real engine — small and unfused, not
 //! a replacement for GPU runtimes.
 
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 pub mod batch;
+pub mod chat;
 pub mod config;
 pub mod engine;
 pub mod gguf;
