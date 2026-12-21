@@ -1,0 +1,10 @@
+[package]
+name = "ws-spec"
+description = "Speculative decoding: exact verification, drafters, method portfolio selection, adaptive draft length"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+ws-telemetry.workspace = true

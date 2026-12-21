@@ -1779,6 +1779,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-spec"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "ws-telemetry",
+]
+
+[[package]]
 name = "ws-store"
 version = "0.1.0"
 dependencies = [
