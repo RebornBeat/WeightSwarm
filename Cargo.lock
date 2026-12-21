@@ -1711,6 +1711,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ws-kv"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "ws-core",
+]
+
+[[package]]
 name = "ws-moe"
 version = "0.1.0"
 dependencies = [

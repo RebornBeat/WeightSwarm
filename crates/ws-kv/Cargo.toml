@@ -1,0 +1,11 @@
+[package]
+name = "ws-kv"
+description = "Local prefix/KV cache bridge: scoped block hashing, tiered prefix cache with prefix-aware eviction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+ws-core.workspace = true
