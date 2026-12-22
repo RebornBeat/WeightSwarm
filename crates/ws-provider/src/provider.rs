@@ -37,6 +37,9 @@ pub struct ProviderConfig {
     pub lane_weights: [u32; 4],
     /// Chunks requested concurrently by a single read.
     pub read_parallelism: usize,
+    /// Serve tensors of linked model files in place from a read-only file mapping (see
+    /// [`WeightProvider::map_tensor`]). Off, every tensor is read into memory.
+    pub mmap: bool,
 }
 
 impl Default for ProviderConfig {
@@ -46,6 +49,8 @@ impl Default for ProviderConfig {
             ram_budget: 512 * 1024 * 1024,
             lane_weights: DEFAULT_WEIGHTS,
             read_parallelism: 8,
+            // on unless WEIGHTSWARM_NO_MMAP is set (to anything), as WEIGHTSWARM_NO_SIMD turns SIMD off
+            mmap: std::env::var_os("WEIGHTSWARM_NO_MMAP").is_none(),
         }
     }
 }
@@ -59,13 +64,19 @@ pub struct ReadOptions {
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        ReadOptions { lane: Lane::Inference, deadline: None }
+        ReadOptions {
+            lane: Lane::Inference,
+            deadline: None,
+        }
     }
 }
 
 impl ReadOptions {
     pub fn lane(lane: Lane) -> Self {
-        ReadOptions { lane, deadline: None }
+        ReadOptions {
+            lane,
+            deadline: None,
+        }
     }
     pub fn with_deadline(mut self, d: Duration) -> Self {
         self.deadline = Some(d);
@@ -113,7 +124,11 @@ impl Segments {
     /// equal `self.len()`.
     pub fn copy_into(&self, dst: &mut [u8]) -> Result<()> {
         if dst.len() != self.len {
-            return Err(Error::OutOfRange(format!("destination is {} bytes, data is {}", dst.len(), self.len)));
+            return Err(Error::OutOfRange(format!(
+                "destination is {} bytes, data is {}",
+                dst.len(),
+                self.len
+            )));
         }
         let mut off = 0;
         for p in &self.parts {
@@ -121,6 +136,21 @@ impl Segments {
             off += p.len();
         }
         Ok(())
+    }
+}
+
+/// A verified tensor lying in place inside a shared file mapping.
+#[derive(Clone)]
+pub struct MappedTensor {
+    pub info: TensorEntry,
+    pub map: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl MappedTensor {
+    pub fn bytes(&self) -> &[u8] {
+        &(*self.map).as_ref()[self.offset..self.offset + self.len]
     }
 }
 
@@ -169,6 +199,8 @@ pub struct ProviderStats {
     pub fetched_bytes: u64,
     pub corrupt_chunks: u64,
     pub source_errors: u64,
+    /// Chunks served but not cached because the disk cache could not take them (for example it was full).
+    pub l3_write_failures: u64,
     pub per_source: std::collections::BTreeMap<String, SourceStats>,
 }
 
@@ -202,9 +234,49 @@ struct Counters {
     fetched_bytes: AtomicU64,
     corrupt: AtomicU64,
     source_errors: AtomicU64,
+    /// Chunks that could not be written through to the disk cache (the read itself still succeeded).
+    l3_write_failures: AtomicU64,
+    /// Until this many milliseconds after start, a full disk is not retried on every chunk.
+    l3_full_until_ms: AtomicU64,
 }
 
 type SharedResult = std::result::Result<Bytes, Arc<Error>>;
+
+/// How long a full disk is left alone after making room did not help.
+const FULL_DISK_COOLDOWN_MS: u64 = 30_000;
+
+fn now_ms(inner: &Inner) -> u64 {
+    inner.started.elapsed().as_millis() as u64
+}
+
+/// Caches a verified chunk on disk. A failure never fails the read that fetched it: a full disk first
+/// evicts what the store is allowed to evict (unreferenced and unpinned objects) and retries once,
+/// and if that does not help the disk is left alone for a while instead of failing every chunk.
+fn write_through(inner: &Inner, l3: &ws_store::ObjectStore, id: &ObjectId, data: &[u8]) {
+    let c = &inner.counters;
+    if now_ms(inner) < c.l3_full_until_ms.load(Ordering::Relaxed) {
+        c.l3_write_failures.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let mut result = l3.put_trusted(id, data);
+    if let Err(e) = &result
+        && e.is_storage_full()
+    {
+        let freed = l3.make_room(data.len() as u64 * 4).unwrap_or(0);
+        tracing::warn!(object = %id, freed, "the disk cache is full; evicted what could be and retrying");
+        result = l3.put_trusted(id, data);
+    }
+    if let Err(e) = result {
+        c.l3_write_failures.fetch_add(1, Ordering::Relaxed);
+        if e.is_storage_full() {
+            c.l3_full_until_ms
+                .store(now_ms(inner) + FULL_DISK_COOLDOWN_MS, Ordering::Relaxed);
+            tracing::warn!(error = %e, "the disk cache is still full; serving without caching for {}s", FULL_DISK_COOLDOWN_MS / 1000);
+        } else {
+            tracing::warn!(object = %id, error = %e, "could not write through to L3");
+        }
+    }
+}
 
 struct Flight {
     cell: OnceCell<SharedResult>,
@@ -221,6 +293,7 @@ struct Inner {
     counters: Counters,
     per_source: Mutex<std::collections::BTreeMap<String, SourceStats>>,
     cfg: ProviderConfig,
+    started: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -241,7 +314,10 @@ fn tier_rank(t: Tier) -> u8 {
 fn own(e: &Arc<Error>) -> Error {
     match &**e {
         Error::Unavailable(id) => Error::Unavailable(*id),
-        Error::Integrity { id, reason } => Error::Integrity { id: *id, reason: reason.clone() },
+        Error::Integrity { id, reason } => Error::Integrity {
+            id: *id,
+            reason: reason.clone(),
+        },
         Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
         Error::Cancelled => Error::Cancelled,
         other => Error::Store(other.to_string()),
@@ -257,7 +333,9 @@ async fn verify_bytes(data: &Bytes, id: &ObjectId, expected_len: u32) -> bool {
     }
     let d = data.clone();
     let id = *id;
-    tokio::task::spawn_blocking(move || ObjectId::of(&d) == id).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || ObjectId::of(&d) == id)
+        .await
+        .unwrap_or(false)
 }
 
 impl WeightProvider {
@@ -282,6 +360,7 @@ impl WeightProvider {
                 counters: Counters::default(),
                 per_source: Mutex::new(Default::default()),
                 cfg,
+                started: std::time::Instant::now(),
             }),
         })
     }
@@ -300,14 +379,26 @@ impl WeightProvider {
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&TensorEntry> {
-        self.inner.manifest.tensor(name).ok_or_else(|| Error::TensorNotFound(name.to_string()))
+        self.inner
+            .manifest
+            .tensor(name)
+            .ok_or_else(|| Error::TensorNotFound(name.to_string()))
     }
 
     // ─────────────────────────── chunk layer ───────────────────────────
 
-    async fn fetch_chunk(&self, id: ObjectId, len: u32, lane: Lane, admit_ram: bool) -> Result<Bytes> {
+    async fn fetch_chunk(
+        &self,
+        id: ObjectId,
+        len: u32,
+        lane: Lane,
+        admit_ram: bool,
+    ) -> Result<Bytes> {
         let inner = &self.inner;
-        inner.counters.chunk_requests.fetch_add(1, Ordering::Relaxed);
+        inner
+            .counters
+            .chunk_requests
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(b) = inner.ram.get(&id) {
             inner.counters.ram_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(b);
@@ -320,24 +411,42 @@ impl WeightProvider {
                     f
                 }
                 None => {
-                    let f = Arc::new(Flight { cell: OnceCell::new() });
+                    let f = Arc::new(Flight {
+                        cell: OnceCell::new(),
+                    });
                     map.insert(id, Arc::downgrade(&f));
                     f
                 }
             }
         };
         let this = self.clone();
-        let res = flight.cell.get_or_init(|| async move { this.load_chunk(id, len, lane, admit_ram).await.map_err(Arc::new) }).await;
+        let res = flight
+            .cell
+            .get_or_init(|| async move {
+                this.load_chunk(id, len, lane, admit_ram)
+                    .await
+                    .map_err(Arc::new)
+            })
+            .await;
         {
             let mut map = inner.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            if map.get(&id).is_some_and(|w| w.upgrade().is_none_or(|f| Arc::ptr_eq(&f, &flight))) {
+            if map
+                .get(&id)
+                .is_some_and(|w| w.upgrade().is_none_or(|f| Arc::ptr_eq(&f, &flight)))
+            {
                 map.remove(&id);
             }
         }
         res.clone().map_err(|e| own(&e))
     }
 
-    async fn load_chunk(&self, id: ObjectId, len: u32, lane: Lane, admit_ram: bool) -> Result<Bytes> {
+    async fn load_chunk(
+        &self,
+        id: ObjectId,
+        len: u32,
+        lane: Lane,
+        admit_ram: bool,
+    ) -> Result<Bytes> {
         let inner = &self.inner;
         let _permit = inner.sched.acquire(lane).await;
         if let Some(b) = inner.ram.get(&id) {
@@ -359,8 +468,14 @@ impl WeightProvider {
                 src.report_corrupt(&id).await;
                 continue;
             }
-            inner.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
-            inner.counters.fetched_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            inner
+                .counters
+                .fetched_chunks
+                .fetch_add(1, Ordering::Relaxed);
+            inner
+                .counters
+                .fetched_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
             {
                 let mut ps = inner.per_source.lock().unwrap_or_else(|p| p.into_inner());
                 let e = ps.entry(src.name().to_string()).or_default();
@@ -371,11 +486,8 @@ impl WeightProvider {
                 && let Some(l3) = inner.l3.clone()
             {
                 let d = data.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = l3.put_trusted(&id, &d) {
-                        tracing::warn!(object = %id, error = %e, "could not write through to L3");
-                    }
-                });
+                let inner2 = inner.clone();
+                tokio::task::spawn_blocking(move || write_through(&inner2, &l3, &id, &d));
             }
             if admit_ram {
                 inner.ram.insert(id, data.clone());
@@ -385,14 +497,21 @@ impl WeightProvider {
         Err(Error::Unavailable(id))
     }
 
-    async fn read_spans(&self, spans: Vec<ChunkSpan>, opts: ReadOptions, admit_ram: bool) -> Result<Segments> {
+    async fn read_spans(
+        &self,
+        spans: Vec<ChunkSpan>,
+        opts: ReadOptions,
+        admit_ram: bool,
+    ) -> Result<Segments> {
         let this = self.clone();
         let fut = async move {
             let parts: Vec<Bytes> = stream::iter(spans)
                 .map(|s| {
                     let this = this.clone();
                     async move {
-                        let chunk = this.fetch_chunk(s.id, s.chunk_len, opts.lane, admit_ram).await?;
+                        let chunk = this
+                            .fetch_chunk(s.id, s.chunk_len, opts.lane, admit_ram)
+                            .await?;
                         Ok::<Bytes, Error>(chunk.slice(s.skip as usize..(s.skip + s.take) as usize))
                     }
                 })
@@ -402,7 +521,9 @@ impl WeightProvider {
             Ok(Segments::from_parts(parts))
         };
         match opts.deadline {
-            Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| Error::DeadlineExceeded)?,
+            Some(d) => tokio::time::timeout(d, fut)
+                .await
+                .map_err(|_| Error::DeadlineExceeded)?,
             None => fut.await,
         }
     }
@@ -411,15 +532,105 @@ impl WeightProvider {
 
     pub async fn read_tensor(&self, name: &str, opts: ReadOptions) -> Result<TensorView> {
         let info = self.tensor_info(name)?.clone();
-        let spans = self.inner.index.spans(&self.inner.manifest, info.file as usize, info.offset, info.len)?;
+        let spans = self.inner.index.spans(
+            &self.inner.manifest,
+            info.file as usize,
+            info.offset,
+            info.len,
+        )?;
         let data = self.read_spans(spans, opts, true).await?;
         Ok(TensorView { info, data })
     }
 
+    /// A tensor's bytes in place inside a read-only mapping of the user's original model file,
+    /// with no copy of the weights in this process: the operating system pages them in on use and
+    /// can drop them again under memory pressure.
+    ///
+    /// Every chunk the tensor covers is hashed against its content id before the window is
+    /// returned, so mapped weights are verified exactly like read ones. `Ok(None)` means mapping is
+    /// not possible and the caller should use [`WeightProvider::read_tensor`]: mapping is switched
+    /// off, a chunk is not served by a linked local file, the chunks are not one contiguous run of a
+    /// single file, the file changed since import, or a chunk failed verification (the ordinary read
+    /// path then reports and routes around it). The usual `mmap` caveat applies: truncating or
+    /// rewriting the model file while it is mapped can fault the process.
+    pub async fn map_tensor(&self, name: &str) -> Result<Option<MappedTensor>> {
+        if !self.inner.cfg.mmap {
+            return Ok(None);
+        }
+        let info = self.tensor_info(name)?.clone();
+        let spans = self.inner.index.spans(
+            &self.inner.manifest,
+            info.file as usize,
+            info.offset,
+            info.len,
+        )?;
+        let Some(first) = spans.first() else {
+            return Ok(None);
+        };
+        let mut chunks: Vec<(ChunkSpan, ws_store::MappedChunk)> = Vec::with_capacity(spans.len());
+        for s in &spans {
+            let hit = self
+                .inner
+                .sources
+                .iter()
+                .filter(|x| x.tier() == Tier::LocalDisk)
+                .find_map(|x| x.map_chunk(&s.id));
+            match hit {
+                Some(m) if m.len == s.chunk_len as usize => chunks.push((*s, m)),
+                _ => return Ok(None),
+            }
+        }
+        // one file, one unbroken run
+        let map = chunks[0].1.map.clone();
+        let start = chunks[0].1.offset + first.skip as usize;
+        for w in chunks.windows(2) {
+            let (a, b) = (&w[0].1, &w[1].1);
+            if !std::ptr::addr_eq(Arc::as_ptr(&a.map), Arc::as_ptr(&b.map))
+                || b.offset != a.offset + a.len
+                || w[1].0.skip != 0
+            {
+                return Ok(None);
+            }
+        }
+        let checked = tokio::task::spawn_blocking(move || {
+            chunks.iter().all(|(s, m)| ObjectId::of(m.bytes()) == s.id)
+        })
+        .await
+        .map_err(|e| Error::Store(format!("blocking task failed: {e}")))?;
+        if !checked {
+            self.inner.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                tensor = name,
+                "mapped model file does not match its manifest; falling back to a checked read"
+            );
+            return Ok(None);
+        }
+        let len = info.len as usize;
+        Ok(Some(MappedTensor {
+            info,
+            map,
+            offset: start,
+            len,
+        }))
+    }
+
     /// Reads an arbitrary byte range of a manifest file.
-    pub async fn read_range(&self, file: &str, offset: u64, len: u64, opts: ReadOptions) -> Result<Segments> {
-        let idx = self.inner.manifest.file_index(file).ok_or_else(|| Error::NotFound(format!("file '{file}' in manifest")))?;
-        let spans = self.inner.index.spans(&self.inner.manifest, idx, offset, len)?;
+    pub async fn read_range(
+        &self,
+        file: &str,
+        offset: u64,
+        len: u64,
+        opts: ReadOptions,
+    ) -> Result<Segments> {
+        let idx = self
+            .inner
+            .manifest
+            .file_index(file)
+            .ok_or_else(|| Error::NotFound(format!("file '{file}' in manifest")))?;
+        let spans = self
+            .inner
+            .index
+            .spans(&self.inner.manifest, idx, offset, len)?;
         self.read_spans(spans, opts, true).await
     }
 
@@ -427,7 +638,12 @@ impl WeightProvider {
 
     pub fn residency(&self, tensor: &str) -> Result<Residency> {
         let info = self.tensor_info(tensor)?;
-        let spans = self.inner.index.spans(&self.inner.manifest, info.file as usize, info.offset, info.len)?;
+        let spans = self.inner.index.spans(
+            &self.inner.manifest,
+            info.file as usize,
+            info.offset,
+            info.len,
+        )?;
         let mut ids: Vec<ObjectId> = spans.iter().map(|s| s.id).collect();
         ids.sort();
         ids.dedup();
@@ -437,7 +653,11 @@ impl WeightProvider {
         for id in &ids {
             if inner.ram.contains(id) {
                 in_ram += 1;
-            } else if inner.sources.iter().any(|s| s.tier() == Tier::LocalDisk && s.contains(id)) {
+            } else if inner
+                .sources
+                .iter()
+                .any(|s| s.tier() == Tier::LocalDisk && s.contains(id))
+            {
                 disk += 1;
             } else if flight.get(id).and_then(Weak::upgrade).is_some() {
                 fly += 1;
@@ -453,7 +673,13 @@ impl WeightProvider {
         } else {
             ResidencyState::Missing
         };
-        Ok(Residency { state, total_chunks: total, in_ram, on_local_disk: disk, in_flight: fly })
+        Ok(Residency {
+            state,
+            total_chunks: total,
+            in_ram,
+            on_local_disk: disk,
+            in_flight: fly,
+        })
     }
 
     // ───────────────────────────── prefetch ─────────────────────────────
@@ -465,7 +691,12 @@ impl WeightProvider {
         let mut spans = Vec::new();
         for name in tensors {
             let info = self.tensor_info(name)?;
-            for s in self.inner.index.spans(&self.inner.manifest, info.file as usize, info.offset, info.len)? {
+            for s in self.inner.index.spans(
+                &self.inner.manifest,
+                info.file as usize,
+                info.offset,
+                info.len,
+            )? {
                 if seen.insert(s.id) {
                     spans.push(s);
                 }
@@ -521,17 +752,32 @@ impl WeightProvider {
     pub async fn verify(&self, lane: Lane) -> Result<VerifyReport> {
         let corrupt_before = self.inner.counters.corrupt.load(Ordering::Relaxed);
         let mut seen = std::collections::HashSet::new();
-        let chunks: Vec<_> = self.inner.manifest.chunk_ids().filter(|c| seen.insert(c.id)).copied().collect();
+        let chunks: Vec<_> = self
+            .inner
+            .manifest
+            .chunk_ids()
+            .filter(|c| seen.insert(c.id))
+            .copied()
+            .collect();
         let par = self.inner.cfg.read_parallelism.max(1) * 2;
         let results: Vec<(ObjectId, u32, bool)> = stream::iter(chunks)
             .map(|c| {
                 let this = self.clone();
-                async move { (c.id, c.len, this.fetch_chunk(c.id, c.len, lane, false).await.is_ok()) }
+                async move {
+                    (
+                        c.id,
+                        c.len,
+                        this.fetch_chunk(c.id, c.len, lane, false).await.is_ok(),
+                    )
+                }
             })
             .buffer_unordered(par)
             .collect()
             .await;
-        let mut rep = VerifyReport { chunks_checked: results.len(), ..Default::default() };
+        let mut rep = VerifyReport {
+            chunks_checked: results.len(),
+            ..Default::default()
+        };
         for (id, len, ok) in results {
             if ok {
                 rep.bytes_checked += len as u64;
@@ -553,7 +799,13 @@ impl WeightProvider {
             if let Some(parent) = target.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let tmp = target.with_file_name(format!(".{}.partial", target.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
+            let tmp = target.with_file_name(format!(
+                ".{}.partial",
+                target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+            ));
             let result: Result<()> = async {
                 let mut out = tokio::fs::File::create(&tmp).await?;
                 let mut hasher = blake3::Hasher::new();
@@ -575,7 +827,13 @@ impl WeightProvider {
                 out.sync_all().await?;
                 let got: ObjectId = hasher.finalize().into();
                 if written != f.size || got != f.blake3 {
-                    return Err(Error::Integrity { id: f.blake3, reason: format!("reconstructed '{}' does not match its manifest hash", f.path) });
+                    return Err(Error::Integrity {
+                        id: f.blake3,
+                        reason: format!(
+                            "reconstructed '{}' does not match its manifest hash",
+                            f.path
+                        ),
+                    });
                 }
                 tokio::fs::rename(&tmp, &target).await?;
                 Ok(())
@@ -603,7 +861,13 @@ impl WeightProvider {
             fetched_bytes: c.fetched_bytes.load(Ordering::Relaxed),
             corrupt_chunks: c.corrupt.load(Ordering::Relaxed),
             source_errors: c.source_errors.load(Ordering::Relaxed),
-            per_source: self.inner.per_source.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            l3_write_failures: c.l3_write_failures.load(Ordering::Relaxed),
+            per_source: self
+                .inner
+                .per_source
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         }
     }
 }

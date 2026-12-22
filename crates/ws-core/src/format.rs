@@ -73,15 +73,23 @@ pub fn parse_safetensors<R: Read>(mut r: R, size: u64, path: &str) -> Result<Par
     }
     let mut header = vec![0u8; hlen as usize];
     r.read_exact(&mut header)?;
-    let value: serde_json::Value = serde_json::from_slice(&header).map_err(|e| bad(format!("header is not JSON: {e}")))?;
-    let obj = value.as_object().ok_or_else(|| bad("header is not a JSON object".into()))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&header).map_err(|e| bad(format!("header is not JSON: {e}")))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| bad("header is not a JSON object".into()))?;
 
     let data_start = 8 + hlen;
     let data_len = size - data_start;
-    let mut parsed = ParsedFile { boundaries: vec![data_start], ..Default::default() };
+    let mut parsed = ParsedFile {
+        boundaries: vec![data_start],
+        ..Default::default()
+    };
     for (k, v) in obj {
         if k == "__metadata__" {
-            let m = v.as_object().ok_or_else(|| bad("__metadata__ is not an object".into()))?;
+            let m = v
+                .as_object()
+                .ok_or_else(|| bad("__metadata__ is not an object".into()))?;
             for (mk, mv) in m {
                 let s = match mv {
                     serde_json::Value::String(s) => s.clone(),
@@ -101,7 +109,10 @@ pub fn parse_safetensors<R: Read>(mut r: R, size: u64, path: &str) -> Result<Par
             .and_then(|s| s.as_array())
             .ok_or_else(|| bad(format!("tensor '{k}' lacks shape")))?
             .iter()
-            .map(|d| d.as_u64().ok_or_else(|| bad(format!("tensor '{k}' has a non-integer dimension"))))
+            .map(|d| {
+                d.as_u64()
+                    .ok_or_else(|| bad(format!("tensor '{k}' has a non-integer dimension")))
+            })
             .collect::<Result<_>>()?;
         let offs = v
             .get("data_offsets")
@@ -116,22 +127,40 @@ pub fn parse_safetensors<R: Read>(mut r: R, size: u64, path: &str) -> Result<Par
             let elems = shape.iter().try_fold(1u64, |a, d| a.checked_mul(*d));
             match elems.and_then(|n| n.checked_mul(sz)) {
                 Some(expect) if expect == e - b => {}
-                _ => return Err(bad(format!("tensor '{k}': shape/dtype imply a different byte length than data_offsets"))),
+                _ => {
+                    return Err(bad(format!(
+                        "tensor '{k}': shape/dtype imply a different byte length than data_offsets"
+                    )));
+                }
             }
         }
-        parsed.tensors.push(ParsedTensor { name: k.clone(), offset: data_start + b, len: e - b, dtype, shape, quant: None });
+        parsed.tensors.push(ParsedTensor {
+            name: k.clone(),
+            offset: data_start + b,
+            len: e - b,
+            dtype,
+            shape,
+            quant: None,
+        });
     }
-    parsed.tensors.sort_by(|a, b| (a.offset, &a.name).cmp(&(b.offset, &b.name)));
+    parsed
+        .tensors
+        .sort_by(|a, b| (a.offset, &a.name).cmp(&(b.offset, &b.name)));
     // The spec requires a gapless, non-overlapping cover of the data region.
     let mut expect = data_start;
     for t in &parsed.tensors {
         if t.offset != expect {
-            return Err(bad(format!("tensor '{}' leaves a gap or overlaps (offset {}, expected {expect})", t.name, t.offset)));
+            return Err(bad(format!(
+                "tensor '{}' leaves a gap or overlaps (offset {}, expected {expect})",
+                t.name, t.offset
+            )));
         }
         expect = t.offset + t.len;
     }
     if expect != size {
-        return Err(bad(format!("tensor data ends at {expect} but file is {size} bytes")));
+        return Err(bad(format!(
+            "tensor data ends at {expect} but file is {size} bytes"
+        )));
     }
     parsed.family = None;
     Ok(parsed)
@@ -179,7 +208,12 @@ fn ggml_type(id: u32) -> Option<GgmlType> {
         30 => ("BF16", 1, 2, false),
         _ => return None,
     };
-    Some(GgmlType { name, block, bytes, quantised })
+    Some(GgmlType {
+        name,
+        block,
+        bytes,
+        quantised,
+    })
 }
 
 struct Reader<R> {
@@ -280,7 +314,9 @@ fn read_value<R: Read>(r: &mut Reader<R>, t: u32, depth: u32) -> Result<Option<S
             let et = r.u32()?;
             let n = r.u64()?;
             if let Some(sz) = scalar_size(et) {
-                let total = n.checked_mul(sz).ok_or_else(|| r.bad("array length overflow"))?;
+                let total = n
+                    .checked_mul(sz)
+                    .ok_or_else(|| r.bad("array length overflow"))?;
                 r.skip(total)?;
             } else {
                 // each element needs at least 8 bytes (string length / array header)
@@ -321,7 +357,12 @@ fn read_value<R: Read>(r: &mut Reader<R>, t: u32, depth: u32) -> Result<Option<S
 }
 
 pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
-    let mut r = Reader { r, pos: 0, size, path: path.to_string() };
+    let mut r = Reader {
+        r,
+        pos: 0,
+        size,
+        path: path.to_string(),
+    };
     let mut magic = [0u8; 4];
     r.exact(&mut magic)?;
     if &magic != b"GGUF" {
@@ -346,7 +387,11 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
         let val = read_value(&mut r, t, 0)?;
         if let Some(v) = val {
             if key == "general.alignment" {
-                alignment = v.parse::<u64>().ok().filter(|a| *a > 0 && a.is_power_of_two()).ok_or_else(|| r.bad("invalid general.alignment"))?;
+                alignment = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|a| *a > 0 && a.is_power_of_two())
+                    .ok_or_else(|| r.bad("invalid general.alignment"))?;
             }
             if key == "general.architecture" {
                 parsed.family = Some(v.clone());
@@ -376,7 +421,12 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
         }
         let ty = r.u32()?;
         let off = r.u64()?;
-        infos.push(Info { name, dims, ty, off });
+        infos.push(Info {
+            name,
+            dims,
+            ty,
+            off,
+        });
     }
 
     let data_start = r.pos.div_ceil(alignment) * alignment;
@@ -393,7 +443,11 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
             .checked_add(info.off)
             .filter(|a| *a <= size)
             .ok_or_else(|| r.bad(format!("tensor '{}' offset past end of file", info.name)))?;
-        let limit = infos.get(i + 1).map_or(Some(size), |n| data_start.checked_add(n.off)).unwrap_or(u64::MAX).min(size);
+        let limit = infos
+            .get(i + 1)
+            .map_or(Some(size), |n| data_start.checked_add(n.off))
+            .unwrap_or(u64::MAX)
+            .min(size);
         let ty = ggml_type(info.ty);
         let (len, dtype, quant) = match &ty {
             Some(t) => {
@@ -401,21 +455,44 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
                     .dims
                     .iter()
                     .try_fold(1u64, |a, d| a.checked_mul(*d))
-                    .ok_or_else(|| r.bad(format!("tensor '{}' element count overflows", info.name)))?;
+                    .ok_or_else(|| {
+                        r.bad(format!("tensor '{}' element count overflows", info.name))
+                    })?;
                 if elems % t.block != 0 {
-                    return Err(r.bad(format!("tensor '{}' has {elems} elements, not a multiple of block size {}", info.name, t.block)));
+                    return Err(r.bad(format!(
+                        "tensor '{}' has {elems} elements, not a multiple of block size {}",
+                        info.name, t.block
+                    )));
                 }
                 let len = (elems / t.block)
                     .checked_mul(t.bytes)
                     .ok_or_else(|| r.bad(format!("tensor '{}' size overflows", info.name)))?;
-                (len, t.name.to_string(), t.quantised.then(|| t.name.to_string()))
+                (
+                    len,
+                    t.name.to_string(),
+                    t.quantised.then(|| t.name.to_string()),
+                )
             }
-            None => (limit.saturating_sub(abs), format!("ggml_type_{}", info.ty), None),
+            None => (
+                limit.saturating_sub(abs),
+                format!("ggml_type_{}", info.ty),
+                None,
+            ),
         };
         if abs.checked_add(len).is_none_or(|e| e > limit) {
-            return Err(r.bad(format!("tensor '{}' overlaps its neighbour or the end of file", info.name)));
+            return Err(r.bad(format!(
+                "tensor '{}' overlaps its neighbour or the end of file",
+                info.name
+            )));
         }
-        parsed.tensors.push(ParsedTensor { name: info.name.clone(), offset: abs, len, dtype, shape: info.dims.clone(), quant });
+        parsed.tensors.push(ParsedTensor {
+            name: info.name.clone(),
+            offset: abs,
+            len,
+            dtype,
+            shape: info.dims.clone(),
+            quant,
+        });
     }
     Ok(parsed)
 }
@@ -449,8 +526,10 @@ pub mod testing {
     pub fn safetensors(tensors: &[StTensor<'_>], metadata: &[(&str, &str)]) -> Vec<u8> {
         let mut header = serde_json::Map::new();
         if !metadata.is_empty() {
-            let m: serde_json::Map<String, serde_json::Value> =
-                metadata.iter().map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string()))).collect();
+            let m: serde_json::Map<String, serde_json::Value> = metadata
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+                .collect();
             header.insert("__metadata__".into(), m.into());
         }
         let mut off = 0u64;
@@ -483,12 +562,19 @@ pub mod testing {
     }
 
     /// `kv`: (key, value) with value either a string or u32.
-    pub fn gguf(tensors: &[GgufTensor<'_>], strings: &[(&str, &str)], u32s: &[(&str, u32)], alignment: u64) -> Vec<u8> {
+    pub fn gguf(
+        tensors: &[GgufTensor<'_>],
+        strings: &[(&str, &str)],
+        u32s: &[(&str, u32)],
+        alignment: u64,
+    ) -> Vec<u8> {
         let mut out = b"GGUF".to_vec();
         out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         let extra_array = 1u64; // one string-array entry to exercise array skipping
-        out.extend_from_slice(&((strings.len() + u32s.len()) as u64 + 1 + extra_array).to_le_bytes());
+        out.extend_from_slice(
+            &((strings.len() + u32s.len()) as u64 + 1 + extra_array).to_le_bytes(),
+        );
         for (k, v) in strings {
             gstr(&mut out, k);
             out.extend_from_slice(&8u32.to_le_bytes());
@@ -542,8 +628,18 @@ mod tests {
 
     #[test]
     fn safetensors_roundtrip() {
-        let a = StTensor { name: "a", dtype: "F16", shape: vec![4, 4], data: random_bytes(32, 1) };
-        let b = StTensor { name: "b", dtype: "F32", shape: vec![8], data: random_bytes(32, 2) };
+        let a = StTensor {
+            name: "a",
+            dtype: "F16",
+            shape: vec![4, 4],
+            data: random_bytes(32, 1),
+        };
+        let b = StTensor {
+            name: "b",
+            dtype: "F32",
+            shape: vec![8],
+            data: random_bytes(32, 2),
+        };
         let file = safetensors(&[a, b], &[("format", "pt")]);
         let p = parse_safetensors(&file[..], file.len() as u64, "t").unwrap();
         assert_eq!(p.tensors.len(), 2);
@@ -558,7 +654,12 @@ mod tests {
 
     #[test]
     fn safetensors_rejects_corruption() {
-        let t = StTensor { name: "a", dtype: "F32", shape: vec![2], data: random_bytes(8, 1) };
+        let t = StTensor {
+            name: "a",
+            dtype: "F32",
+            shape: vec![2],
+            data: random_bytes(8, 1),
+        };
         let file = safetensors(&[t], &[]);
         // truncated file
         assert!(parse_safetensors(&file[..file.len() - 1], file.len() as u64 - 1, "t").is_err());
@@ -567,11 +668,21 @@ mod tests {
         bad[..8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(parse_safetensors(&bad[..], bad.len() as u64, "t").is_err());
         // shape inconsistent with byte length
-        let t = StTensor { name: "a", dtype: "F32", shape: vec![3], data: random_bytes(8, 1) };
+        let t = StTensor {
+            name: "a",
+            dtype: "F32",
+            shape: vec![3],
+            data: random_bytes(8, 1),
+        };
         let file = safetensors(&[t], &[]);
         assert!(parse_safetensors(&file[..], file.len() as u64, "t").is_err());
         // trailing garbage
-        let t = StTensor { name: "a", dtype: "F32", shape: vec![2], data: random_bytes(8, 1) };
+        let t = StTensor {
+            name: "a",
+            dtype: "F32",
+            shape: vec![2],
+            data: random_bytes(8, 1),
+        };
         let mut file = safetensors(&[t], &[]);
         file.push(0);
         assert!(parse_safetensors(&file[..], file.len() as u64, "t").is_err());
@@ -580,15 +691,33 @@ mod tests {
     #[test]
     fn gguf_roundtrip() {
         // Q8_0: 32 elems per 34-byte block -> 64 elems = 68 bytes
-        let q = GgufTensor { name: "blk.0.attn", ggml_type: 8, dims: vec![64], data: random_bytes(68, 3) };
-        let f = GgufTensor { name: "norm", ggml_type: 0, dims: vec![4], data: random_bytes(16, 4) };
-        let file = gguf(&[q, f], &[("general.architecture", "llama")], &[("llama.block_count", 2)], 32);
+        let q = GgufTensor {
+            name: "blk.0.attn",
+            ggml_type: 8,
+            dims: vec![64],
+            data: random_bytes(68, 3),
+        };
+        let f = GgufTensor {
+            name: "norm",
+            ggml_type: 0,
+            dims: vec![4],
+            data: random_bytes(16, 4),
+        };
+        let file = gguf(
+            &[q, f],
+            &[("general.architecture", "llama")],
+            &[("llama.block_count", 2)],
+            32,
+        );
         let p = parse_gguf(&file[..], file.len() as u64, "t").unwrap();
         assert_eq!(p.family.as_deref(), Some("llama"));
         assert_eq!(p.metadata["llama.block_count"], "2");
         assert_eq!(p.tensors.len(), 2);
         let q = p.tensors.iter().find(|t| t.name == "blk.0.attn").unwrap();
-        assert_eq!((q.len, q.dtype.as_str(), q.quant.as_deref()), (68, "Q8_0", Some("Q8_0")));
+        assert_eq!(
+            (q.len, q.dtype.as_str(), q.quant.as_deref()),
+            (68, "Q8_0", Some("Q8_0"))
+        );
         let n = p.tensors.iter().find(|t| t.name == "norm").unwrap();
         assert_eq!((n.len, n.quant.clone()), (16, None));
         assert_eq!(q.offset % 32, 0);
@@ -597,14 +726,24 @@ mod tests {
 
     #[test]
     fn gguf_rejects_corruption() {
-        let t = GgufTensor { name: "x", ggml_type: 0, dims: vec![4], data: random_bytes(16, 1) };
+        let t = GgufTensor {
+            name: "x",
+            ggml_type: 0,
+            dims: vec![4],
+            data: random_bytes(16, 1),
+        };
         let file = gguf(&[t], &[("general.architecture", "llama")], &[], 32);
         let mut bad = file.clone();
         bad[0] = b'X';
         assert!(parse_gguf(&bad[..], bad.len() as u64, "t").is_err());
         assert!(parse_gguf(&file[..40], 40, "t").is_err());
         // tensor claims more data than the file has
-        let t = GgufTensor { name: "x", ggml_type: 0, dims: vec![1 << 20], data: random_bytes(16, 1) };
+        let t = GgufTensor {
+            name: "x",
+            ggml_type: 0,
+            dims: vec![1 << 20],
+            data: random_bytes(16, 1),
+        };
         let file = gguf(&[t], &[], &[], 32);
         assert!(parse_gguf(&file[..], file.len() as u64, "t").is_err());
         // absurd counts must not allocate
@@ -645,17 +784,52 @@ mod fuzz_tests {
 
     #[test]
     fn corrupted_model_files_are_rejected_without_panics_or_runaway_allocation() {
-        let st = safetensors(&[StTensor { name: "a", dtype: "F32", shape: vec![4, 4], data: random_bytes(64, 1) }, StTensor { name: "b", dtype: "F16", shape: vec![8], data: random_bytes(16, 2) }], &[("format", "pt")]);
-        let gg = gguf(&[GgufTensor { name: "t", ggml_type: 0, dims: vec![4, 2], data: random_bytes(32, 3) }], &[("general.architecture", "llama")], &[("llama.block_count", 2)], 32);
+        let st = safetensors(
+            &[
+                StTensor {
+                    name: "a",
+                    dtype: "F32",
+                    shape: vec![4, 4],
+                    data: random_bytes(64, 1),
+                },
+                StTensor {
+                    name: "b",
+                    dtype: "F16",
+                    shape: vec![8],
+                    data: random_bytes(16, 2),
+                },
+            ],
+            &[("format", "pt")],
+        );
+        let gg = gguf(
+            &[GgufTensor {
+                name: "t",
+                ggml_type: 0,
+                dims: vec![4, 2],
+                data: random_bytes(32, 3),
+            }],
+            &[("general.architecture", "llama")],
+            &[("llama.block_count", 2)],
+            32,
+        );
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let (mut st_ok, mut gg_ok) = (0, 0);
         for _ in 0..3000 {
             let (a, b) = (mutate(&st, &mut seed), mutate(&gg, &mut seed));
-            let r = catch_unwind(AssertUnwindSafe(|| parse_safetensors(a.as_slice(), a.len() as u64, "fuzz.safetensors"))).expect("parse_safetensors panicked");
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                parse_safetensors(a.as_slice(), a.len() as u64, "fuzz.safetensors")
+            }))
+            .expect("parse_safetensors panicked");
             st_ok += r.is_ok() as usize;
-            let r = catch_unwind(AssertUnwindSafe(|| parse_gguf(b.as_slice(), b.len() as u64, "fuzz.gguf"))).expect("parse_gguf panicked");
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                parse_gguf(b.as_slice(), b.len() as u64, "fuzz.gguf")
+            }))
+            .expect("parse_gguf panicked");
             gg_ok += r.is_ok() as usize;
         }
-        assert!(st_ok > 20 && gg_ok > 20, "harmless mutations exist, so the test is not vacuous: {st_ok} {gg_ok}");
+        assert!(
+            st_ok > 20 && gg_ok > 20,
+            "harmless mutations exist, so the test is not vacuous: {st_ok} {gg_ok}"
+        );
     }
 }

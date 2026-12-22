@@ -1,18 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime", "crates/ws-gpu"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 repository = "https://github.com/rebornbeat/WeightSwarm"
 
 [workspace.dependencies]
 async-trait = "0.1"
 blake3 = "1.8"
 bytes = "1"
+memmap2 = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures = "0.3"
@@ -24,7 +25,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal", "net"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 ws-core = { path = "crates/ws-core" }
 ws-store = { path = "crates/ws-store" }
@@ -42,6 +43,7 @@ ws-infer = { path = "crates/ws-infer" }
 ws-foundry = { path = "crates/ws-foundry" }
 ws-compress = { path = "crates/ws-compress" }
 ws-runtime = { path = "crates/ws-runtime" }
+ws-gpu = { path = "crates/ws-gpu" }
 
 [profile.dev]
 # Full debug info made the build tree balloon past 13 GB; line tables keep backtraces.

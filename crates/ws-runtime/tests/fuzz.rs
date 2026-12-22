@@ -56,9 +56,18 @@ fn valid_gguf_header() -> Vec<u8> {
             ("llama.attention.head_count_kv", Value::U64(2)),
             ("llama.feed_forward_length", Value::U64(128)),
             ("tokenizer.ggml.model", s("llama")),
-            ("tokenizer.ggml.tokens", Value::Array(vec![s("<unk>"), s("▁a"), s("b")])),
-            ("tokenizer.ggml.scores", Value::Array(vec![Value::F64(0.0), Value::F64(-1.0), Value::F64(-2.0)])),
-            ("tokenizer.ggml.token_type", Value::Array(vec![Value::I64(2), Value::I64(1), Value::I64(1)])),
+            (
+                "tokenizer.ggml.tokens",
+                Value::Array(vec![s("<unk>"), s("▁a"), s("b")]),
+            ),
+            (
+                "tokenizer.ggml.scores",
+                Value::Array(vec![Value::F64(0.0), Value::F64(-1.0), Value::F64(-2.0)]),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                Value::Array(vec![Value::I64(2), Value::I64(1), Value::I64(1)]),
+            ),
         ],
         &[],
     )
@@ -78,7 +87,10 @@ fn gguf_headers_survive_random_corruption() {
             let _ = never_panics("header → tokenizer", || Tokenizer::from_gguf(&h));
         }
     }
-    assert!(accepted > 100, "some mutations are harmless, which keeps the test honest ({accepted})");
+    assert!(
+        accepted > 100,
+        "some mutations are harmless, which keeps the test honest ({accepted})"
+    );
     // absurd declared sizes must be refused, not allocated
     let mut huge = good.clone();
     huge[8..16].copy_from_slice(&u64::MAX.to_le_bytes()); // tensor count
@@ -89,34 +101,65 @@ fn gguf_headers_survive_random_corruption() {
 #[test]
 fn config_and_tokenizer_json_survive_random_corruption() {
     let config = br#"{"model_type":"qwen2_moe","vocab_size":1000,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"intermediate_size":128,"moe_intermediate_size":32,"num_experts":8,"num_experts_per_tok":2,"shared_expert_intermediate_size":64,"rope_scaling":{"rope_type":"linear","factor":2.0},"hidden_act":"silu"}"#;
-    let tok = Tokenizer::train(&"the quick brown fox ".repeat(30), 300, &["<|e|>"]).unwrap().to_hf_json().into_bytes();
+    let tok = Tokenizer::train(&"the quick brown fox ".repeat(30), 300, &["<|e|>"])
+        .unwrap()
+        .to_hf_json()
+        .into_bytes();
     let mut r = Rng(0xFACE);
     let (mut ok_cfg, mut ok_tok) = (0, 0);
     for _ in 0..3000 {
         let c = mutate(config, &mut r);
-        if never_panics("Config::from_hf_json", || Config::from_hf_json(&String::from_utf8_lossy(&c))).is_ok() {
+        if never_panics("Config::from_hf_json", || {
+            Config::from_hf_json(&String::from_utf8_lossy(&c))
+        })
+        .is_ok()
+        {
             ok_cfg += 1;
         }
         let t = mutate(&tok, &mut r);
-        if let Ok(t) = never_panics("Tokenizer::from_hf_json", || Tokenizer::from_hf_json(&String::from_utf8_lossy(&t))) {
+        if let Ok(t) = never_panics("Tokenizer::from_hf_json", || {
+            Tokenizer::from_hf_json(&String::from_utf8_lossy(&t))
+        }) {
             ok_tok += 1;
-            never_panics("encode/decode", || t.decode(&t.encode("the quick brown fox \u{1F600} 123")));
+            never_panics("encode/decode", || {
+                t.decode(&t.encode("the quick brown fox \u{1F600} 123"))
+            });
         }
     }
     assert!(ok_cfg > 50 && ok_tok > 10, "{ok_cfg} {ok_tok}");
     // a config that declares nonsense is refused with an error
-    for bad in [r#"{"vocab_size":0,"hidden_size":0,"num_hidden_layers":0,"num_attention_heads":0,"intermediate_size":0}"#, r#"{"vocab_size":1,"hidden_size":3,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":1}"#, r#"{"model_type":"qwen2_moe","vocab_size":9,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":8,"moe_intermediate_size":8,"num_experts":2,"num_experts_per_tok":9}"#] {
-        assert!(never_panics("bad config", || Config::from_hf_json(bad)).is_err(), "{bad}");
+    for bad in [
+        r#"{"vocab_size":0,"hidden_size":0,"num_hidden_layers":0,"num_attention_heads":0,"intermediate_size":0}"#,
+        r#"{"vocab_size":1,"hidden_size":3,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":1}"#,
+        r#"{"model_type":"qwen2_moe","vocab_size":9,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":8,"moe_intermediate_size":8,"num_experts":2,"num_experts_per_tok":9}"#,
+    ] {
+        assert!(
+            never_panics("bad config", || Config::from_hf_json(bad)).is_err(),
+            "{bad}"
+        );
     }
 }
 
 #[test]
 fn text_of_any_shape_round_trips_through_every_tokenizer_kind() {
-    let bpe = Tokenizer::train(&"the quick brown fox jumps over the lazy dog ".repeat(40), 320, &["<|e|>"]).unwrap();
+    let bpe = Tokenizer::train(
+        &"the quick brown fox jumps over the lazy dog ".repeat(40),
+        320,
+        &["<|e|>"],
+    )
+    .unwrap();
     let mut r = Rng(7);
     for _ in 0..500 {
         let n = r.below(60);
-        let text: String = (0..n).map(|_| char::from_u32([0x20, 0x41, 0x61, 0xE9, 0x4E2D, 0x1F600, 0x0A, 0x09, 0x30][r.below(9)] + r.below(5) as u32).unwrap_or('?')).collect();
+        let text: String = (0..n)
+            .map(|_| {
+                char::from_u32(
+                    [0x20, 0x41, 0x61, 0xE9, 0x4E2D, 0x1F600, 0x0A, 0x09, 0x30][r.below(9)]
+                        + r.below(5) as u32,
+                )
+                .unwrap_or('?')
+            })
+            .collect();
         assert_eq!(bpe.decode(&bpe.encode(&text)), text, "{text:?}");
     }
 }
@@ -125,7 +168,11 @@ fn text_of_any_shape_round_trips_through_every_tokenizer_kind() {
 fn http_requests_of_every_malformed_kind_leave_the_server_healthy() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
     rt.block_on(async {
         use std::sync::Arc;
         use ws_runtime::loader::Scheme;

@@ -59,7 +59,13 @@ fn orthonormalise(q: &mut [f64], m: usize, r: usize) {
 }
 
 /// Rank-`rank` approximation of `delta` (`rows × cols`).
-pub fn factorise(delta: &[f32], rows: usize, cols: usize, rank: usize, iters: usize) -> Option<LowRank> {
+pub fn factorise(
+    delta: &[f32],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    iters: usize,
+) -> Option<LowRank> {
     if delta.len() != rows * cols || rank == 0 || rank > rows.min(cols) {
         return None;
     }
@@ -69,7 +75,9 @@ pub fn factorise(delta: &[f32], rows: usize, cols: usize, rank: usize, iters: us
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     let mut q: Vec<f64> = (0..cols * rank)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 40) as f64 / (1u64 << 24) as f64) - 0.5
         })
         .collect();
@@ -83,7 +91,13 @@ pub fn factorise(delta: &[f32], rows: usize, cols: usize, rank: usize, iters: us
     // project: delta ≈ (A·Q)·Qᵀ
     let u = matmul(&a, rows, cols, &q, rank); // rows × rank
     let v = transpose(&q, cols, rank); // rank × cols
-    Some(LowRank { rows, cols, rank, u: u.iter().map(|x| *x as f32).collect(), v: v.iter().map(|x| *x as f32).collect() })
+    Some(LowRank {
+        rows,
+        cols,
+        rank,
+        u: u.iter().map(|x| *x as f32).collect(),
+        v: v.iter().map(|x| *x as f32).collect(),
+    })
 }
 
 impl LowRank {
@@ -104,10 +118,18 @@ impl LowRank {
     pub fn apply(&self, x: &[f32], y: &mut [f32]) {
         let mut t = vec![0.0f32; self.rank];
         for (p, tp) in t.iter_mut().enumerate() {
-            *tp = self.v[p * self.cols..(p + 1) * self.cols].iter().zip(x).map(|(a, b)| a * b).sum();
+            *tp = self.v[p * self.cols..(p + 1) * self.cols]
+                .iter()
+                .zip(x)
+                .map(|(a, b)| a * b)
+                .sum();
         }
         for (i, yi) in y.iter_mut().enumerate() {
-            *yi = self.u[i * self.rank..(i + 1) * self.rank].iter().zip(&t).map(|(a, b)| a * b).sum();
+            *yi = self.u[i * self.rank..(i + 1) * self.rank]
+                .iter()
+                .zip(&t)
+                .map(|(a, b)| a * b)
+                .sum();
         }
     }
 
@@ -118,7 +140,11 @@ impl LowRank {
     /// Relative Frobenius residual against the original.
     pub fn residual(&self, original: &[f32]) -> f64 {
         let r = self.reconstruct();
-        let num: f64 = original.iter().zip(&r).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let num: f64 = original
+            .iter()
+            .zip(&r)
+            .map(|(a, b)| ((a - b) as f64).powi(2))
+            .sum();
         let den: f64 = original.iter().map(|a| (*a as f64).powi(2)).sum();
         if den == 0.0 { 0.0 } else { (num / den).sqrt() }
     }
@@ -126,7 +152,13 @@ impl LowRank {
 
 /// The smallest rank (up to `max_rank`) whose residual is below `tolerance`
 /// *and* that actually saves space; `None` means store the delta densely.
-pub fn choose_rank(delta: &[f32], rows: usize, cols: usize, max_rank: usize, tolerance: f64) -> Option<LowRank> {
+pub fn choose_rank(
+    delta: &[f32],
+    rows: usize,
+    cols: usize,
+    max_rank: usize,
+    tolerance: f64,
+) -> Option<LowRank> {
     let dense = rows * cols;
     for r in 1..=max_rank.min(rows).min(cols) {
         if r * (rows + cols) >= dense {
@@ -145,9 +177,13 @@ mod tests {
     use super::*;
 
     fn lcg(seed: u64) -> impl FnMut() -> f32 {
-        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         }
     }
@@ -181,7 +217,10 @@ mod tests {
         f.apply(&x, &mut y);
         for (i, yi) in y.iter().enumerate() {
             let want: f32 = (0..64).map(|j| m[i * 64 + j] * x[j]).sum();
-            assert!((yi - want).abs() < 1e-2 * want.abs().max(1.0), "{yi} vs {want}");
+            assert!(
+                (yi - want).abs() < 1e-2 * want.abs().max(1.0),
+                "{yi} vs {want}"
+            );
         }
     }
 
@@ -199,9 +238,24 @@ mod tests {
     fn full_rank_deltas_are_left_dense_and_bad_input_is_rejected() {
         let mut g = lcg(4);
         let noise: Vec<f32> = (0..30 * 30).map(|_| g()).collect();
-        assert!(choose_rank(&noise, 30, 30, 10, 0.05).is_none(), "random noise has no low-rank structure");
-        assert!(choose_rank(&rank_r(10, 10, 9, 5), 10, 10, 9, 0.001).is_none(), "rank 9 of 10×10 saves nothing");
-        assert!(factorise(&[0.0; 10], 3, 3, 1, 5).is_none() && factorise(&[0.0; 9], 3, 3, 0, 5).is_none() && factorise(&[0.0; 9], 3, 3, 4, 5).is_none());
-        assert_eq!(factorise(&[0.0; 16], 4, 4, 2, 3).unwrap().residual(&[0.0; 16]), 0.0);
+        assert!(
+            choose_rank(&noise, 30, 30, 10, 0.05).is_none(),
+            "random noise has no low-rank structure"
+        );
+        assert!(
+            choose_rank(&rank_r(10, 10, 9, 5), 10, 10, 9, 0.001).is_none(),
+            "rank 9 of 10×10 saves nothing"
+        );
+        assert!(
+            factorise(&[0.0; 10], 3, 3, 1, 5).is_none()
+                && factorise(&[0.0; 9], 3, 3, 0, 5).is_none()
+                && factorise(&[0.0; 9], 3, 3, 4, 5).is_none()
+        );
+        assert_eq!(
+            factorise(&[0.0; 16], 4, 4, 2, 3)
+                .unwrap()
+                .residual(&[0.0; 16]),
+            0.0
+        );
     }
 }

@@ -27,11 +27,28 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
 
 impl HiddenStatePredictor {
     pub fn new(dim: usize, experts: usize, lr: f32) -> Self {
-        HiddenStatePredictor { dim, experts, w: vec![0.0; dim * experts], b: vec![0.0; experts], lr, l2: 1e-5, updates: 0 }
+        HiddenStatePredictor {
+            dim,
+            experts,
+            w: vec![0.0; dim * experts],
+            b: vec![0.0; experts],
+            lr,
+            l2: 1e-5,
+            updates: 0,
+        }
     }
 
     fn logits(&self, h: &[f32]) -> Vec<f32> {
-        (0..self.experts).map(|e| self.b[e] + self.w[e * self.dim..(e + 1) * self.dim].iter().zip(h).map(|(a, b)| a * b).sum::<f32>()).collect()
+        (0..self.experts)
+            .map(|e| {
+                self.b[e]
+                    + self.w[e * self.dim..(e + 1) * self.dim]
+                        .iter()
+                        .zip(h)
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+            })
+            .collect()
     }
 
     pub fn probs(&self, h: &[f32]) -> Vec<f32> {
@@ -87,10 +104,22 @@ mod tests {
     impl Truth {
         fn new(dim: usize, experts: usize, seed: u64) -> Self {
             let mut r = Rng::new(seed);
-            Truth { w: (0..dim * experts).map(|_| gauss(&mut r)).collect(), dim, experts }
+            Truth {
+                w: (0..dim * experts).map(|_| gauss(&mut r)).collect(),
+                dim,
+                experts,
+            }
         }
         fn route(&self, h: &[f32], k: usize) -> Vec<usize> {
-            let l: Vec<f32> = (0..self.experts).map(|e| self.w[e * self.dim..(e + 1) * self.dim].iter().zip(h).map(|(a, b)| a * b).sum()).collect();
+            let l: Vec<f32> = (0..self.experts)
+                .map(|e| {
+                    self.w[e * self.dim..(e + 1) * self.dim]
+                        .iter()
+                        .zip(h)
+                        .map(|(a, b)| a * b)
+                        .sum()
+                })
+                .collect();
             let mut idx: Vec<usize> = (0..self.experts).collect();
             idx.sort_by(|a, b| l[*b].total_cmp(&l[*a]));
             idx.truncate(k);
@@ -98,7 +127,14 @@ mod tests {
         }
     }
 
-    fn recall(p: &HiddenStatePredictor, t: &Truth, k: usize, predict: usize, n: usize, seed: u64) -> f64 {
+    fn recall(
+        p: &HiddenStatePredictor,
+        t: &Truth,
+        k: usize,
+        predict: usize,
+        n: usize,
+        seed: u64,
+    ) -> f64 {
         let mut r = Rng::new(seed);
         let mut hit = 0.0;
         for _ in 0..n {
@@ -122,8 +158,14 @@ mod tests {
             p.update(&h, &truth.route(&h, k));
         }
         let after = recall(&p, &truth, k, 4, 500, 9);
-        assert!(before < 0.4, "an untrained predictor is near chance: {before:.2}");
-        assert!(after > 0.9, "recall@4 for top-2 routing should be high after training: {after:.2}");
+        assert!(
+            before < 0.4,
+            "an untrained predictor is near chance: {before:.2}"
+        );
+        assert!(
+            after > 0.9,
+            "recall@4 for top-2 routing should be high after training: {after:.2}"
+        );
         assert_eq!(p.updates, 30_000);
     }
 
@@ -150,6 +192,9 @@ mod tests {
                 p.update(&h, &t.route(&h, k));
             }
         }
-        assert!(recall(&p, &t2, k, 2, 400, 4) > 0.85, "adapts to the new router");
+        assert!(
+            recall(&p, &t2, k, 2, 400, 4) > 0.85,
+            "adapts to the new router"
+        );
     }
 }

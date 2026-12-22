@@ -48,7 +48,9 @@ pub enum Strategy {
 impl Strategy {
     pub fn pause_s(&self) -> f64 {
         match self {
-            Strategy::DualResident { pause_s } | Strategy::StagedViaHost { pause_s } | Strategy::HardSwap { pause_s } => *pause_s,
+            Strategy::DualResident { pause_s }
+            | Strategy::StagedViaHost { pause_s }
+            | Strategy::HardSwap { pause_s } => *pause_s,
         }
     }
 }
@@ -61,10 +63,16 @@ pub fn plan_strategy(r: &Resources) -> Strategy {
         return Strategy::DualResident { pause_s: COMMIT_S };
     }
     if r.free_ram >= r.new_model_bytes {
-        return Strategy::StagedViaHost { pause_s: COMMIT_S + r.new_model_bytes as f64 / r.h2d_bps.max(1.0) };
+        return Strategy::StagedViaHost {
+            pause_s: COMMIT_S + r.new_model_bytes as f64 / r.h2d_bps.max(1.0),
+        };
     }
     // Could the new model fit if the old one were released?
-    Strategy::HardSwap { pause_s: COMMIT_S + r.new_model_bytes as f64 / r.disk_bps.max(1.0) + r.new_model_bytes as f64 / r.h2d_bps.max(1.0) }
+    Strategy::HardSwap {
+        pause_s: COMMIT_S
+            + r.new_model_bytes as f64 / r.disk_bps.max(1.0)
+            + r.new_model_bytes as f64 / r.h2d_bps.max(1.0),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -90,7 +98,15 @@ pub struct Handover {
 
 impl Handover {
     pub fn new(old: Option<&str>) -> Self {
-        Handover { state: State::Idle, old: old.map(str::to_string), new: None, strategy: None, acquired: 0, total: 0, in_flight_on_old: 0 }
+        Handover {
+            state: State::Idle,
+            old: old.map(str::to_string),
+            new: None,
+            strategy: None,
+            acquired: 0,
+            total: 0,
+            in_flight_on_old: 0,
+        }
     }
 
     pub fn state(&self) -> State {
@@ -98,17 +114,28 @@ impl Handover {
     }
     pub fn active(&self) -> Option<&str> {
         // the old model serves until the commit
-        if matches!(self.state, State::Committed | State::Retiring | State::Done) { self.new.as_deref() } else { self.old.as_deref() }
+        if matches!(self.state, State::Committed | State::Retiring | State::Done) {
+            self.new.as_deref()
+        } else {
+            self.old.as_deref()
+        }
     }
     pub fn strategy(&self) -> Option<Strategy> {
         self.strategy
     }
     pub fn progress(&self) -> f64 {
-        if self.total == 0 { 0.0 } else { self.acquired as f64 / self.total as f64 }
+        if self.total == 0 {
+            0.0
+        } else {
+            self.acquired as f64 / self.total as f64
+        }
     }
 
     fn illegal<T>(&self, event: &'static str) -> Result<T, HandoverError> {
-        Err(HandoverError::Illegal { state: self.state, event })
+        Err(HandoverError::Illegal {
+            state: self.state,
+            event,
+        })
     }
 
     pub fn select(&mut self, new: &str) -> Result<(), HandoverError> {
@@ -178,7 +205,9 @@ impl Handover {
                 self.state = State::Committed;
                 Ok(())
             }
-            State::Selected | State::Planned | State::Acquiring | State::Prepared => Err(HandoverError::NotReady),
+            State::Selected | State::Planned | State::Acquiring | State::Prepared => {
+                Err(HandoverError::NotReady)
+            }
             _ => self.illegal("commit"),
         }
     }
@@ -202,7 +231,11 @@ impl Handover {
     /// keeps serving throughout.
     pub fn abort(&mut self) -> Result<(), HandoverError> {
         match self.state {
-            State::Selected | State::Planned | State::Acquiring | State::Prepared | State::Ready => {
+            State::Selected
+            | State::Planned
+            | State::Acquiring
+            | State::Prepared
+            | State::Ready => {
                 self.state = State::Aborted;
                 self.new = None;
                 Ok(())
@@ -217,18 +250,40 @@ mod tests {
     use super::*;
 
     fn res(free_vram_gb: u64, free_ram_gb: u64, spare: bool) -> Resources {
-        Resources { free_vram: free_vram_gb << 30, old_model_bytes: 8 << 30, new_model_bytes: 8 << 30, free_ram: free_ram_gb << 30, h2d_bps: 24e9, disk_bps: 3e9, spare_device: spare }
+        Resources {
+            free_vram: free_vram_gb << 30,
+            old_model_bytes: 8 << 30,
+            new_model_bytes: 8 << 30,
+            free_ram: free_ram_gb << 30,
+            h2d_bps: 24e9,
+            disk_bps: 3e9,
+            spare_device: spare,
+        }
     }
 
     #[test]
     fn strategy_follows_what_physically_fits() {
-        assert!(matches!(plan_strategy(&res(12, 0, false)), Strategy::DualResident { .. }));
-        assert!(matches!(plan_strategy(&res(2, 0, true)), Strategy::DualResident { .. }), "a second device allows no-pause staging");
+        assert!(matches!(
+            plan_strategy(&res(12, 0, false)),
+            Strategy::DualResident { .. }
+        ));
+        assert!(
+            matches!(
+                plan_strategy(&res(2, 0, true)),
+                Strategy::DualResident { .. }
+            ),
+            "a second device allows no-pause staging"
+        );
         let staged = plan_strategy(&res(2, 16, false));
         assert!(matches!(staged, Strategy::StagedViaHost { .. }));
         let hard = plan_strategy(&res(2, 2, false));
         assert!(matches!(hard, Strategy::HardSwap { .. }));
-        assert!(hard.pause_s() > staged.pause_s() * 4.0, "{} vs {}", hard.pause_s(), staged.pause_s());
+        assert!(
+            hard.pause_s() > staged.pause_s() * 4.0,
+            "{} vs {}",
+            hard.pause_s(),
+            staged.pause_s()
+        );
         assert!(staged.pause_s() > plan_strategy(&res(12, 0, false)).pause_s());
         assert!((plan_strategy(&res(12, 0, false)).pause_s() - 0.010).abs() < 1e-9);
     }
@@ -245,7 +300,11 @@ mod tests {
         assert!((h.progress() - 0.5).abs() < 1e-9);
         assert_eq!(h.state(), State::Acquiring);
         h.acquired(100 << 30).unwrap();
-        assert_eq!(h.state(), State::Prepared, "all bytes arrived; runtime state still to prepare");
+        assert_eq!(
+            h.state(),
+            State::Prepared,
+            "all bytes arrived; runtime state still to prepare"
+        );
         assert_eq!(h.commit(), Err(HandoverError::NotReady));
         h.prepared().unwrap();
         assert_eq!(h.state(), State::Ready);
@@ -280,12 +339,18 @@ mod tests {
     #[test]
     fn illegal_transitions_are_rejected_and_abort_is_safe_before_commit_only() {
         let mut h = Handover::new(None);
-        assert!(matches!(h.plan(&res(1, 1, false)), Err(HandoverError::Illegal { .. })));
+        assert!(matches!(
+            h.plan(&res(1, 1, false)),
+            Err(HandoverError::Illegal { .. })
+        ));
         assert!(h.commit().is_err());
         assert!(h.retire().is_err());
         h.select("b").unwrap();
         assert!(h.select("c").is_err());
-        assert!(matches!(h.start_acquiring(), Err(HandoverError::Illegal { .. })));
+        assert!(matches!(
+            h.start_acquiring(),
+            Err(HandoverError::Illegal { .. })
+        ));
         h.plan(&res(12, 0, false)).unwrap();
         assert!(h.plan(&res(12, 0, false)).is_err());
         h.start_acquiring().unwrap();
@@ -301,6 +366,9 @@ mod tests {
         h.acquired(u64::MAX).unwrap();
         h.prepared().unwrap();
         h.commit().unwrap();
-        assert!(h.abort().is_err(), "once committed, the old model may already be gone");
+        assert!(
+            h.abort().is_err(),
+            "once committed, the old model may already be gone"
+        );
     }
 }

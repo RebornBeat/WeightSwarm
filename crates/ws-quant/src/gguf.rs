@@ -29,18 +29,32 @@ fn put_str(w: &mut Vec<u8>, s: &str) {
 
 /// Writes a GGUF file. ggml stores dimensions innermost-first, so row-major
 /// shapes are reversed. Tensor data sizes are validated against the format.
-pub fn write<W: Write>(mut out: W, metadata: &[(String, Meta)], tensors: &[OutTensor]) -> io::Result<()> {
+pub fn write<W: Write>(
+    mut out: W,
+    metadata: &[(String, Meta)],
+    tensors: &[OutTensor],
+) -> io::Result<()> {
     for t in tensors {
         let elems: u64 = t.shape.iter().product();
         let expect = elems / t.format.block_elems() as u64 * t.format.block_bytes() as u64;
-        if !elems.is_multiple_of(t.format.block_elems() as u64) || t.data.len() as u64 != expect || t.shape.is_empty() || t.shape.len() > 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("tensor '{}' does not match its format", t.name)));
+        if !elems.is_multiple_of(t.format.block_elems() as u64)
+            || t.data.len() as u64 != expect
+            || t.shape.is_empty()
+            || t.shape.len() > 8
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tensor '{}' does not match its format", t.name),
+            ));
         }
     }
     let mut head = b"GGUF".to_vec();
     head.extend_from_slice(&3u32.to_le_bytes());
     head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    let mut kvs = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>();
+    let mut kvs = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect::<Vec<_>>();
     let has_alignment = kvs.iter().any(|(k, _)| *k == "general.alignment");
     let align_meta = Meta::U32(ALIGNMENT as u32);
     if !has_alignment {
@@ -108,10 +122,23 @@ mod tests {
         let mut buf = Vec::new();
         write(
             &mut buf,
-            &[("general.architecture".into(), Meta::Str("llama".into())), ("general.file_type".into(), Meta::U32(2))],
             &[
-                OutTensor { name: "blk.0.w".into(), shape: vec![rows as u64, cols as u64], format: Format::Q4_0, data: q.data.clone() },
-                OutTensor { name: "norm".into(), shape: vec![4], format: Format::F32, data: norm.data.clone() },
+                ("general.architecture".into(), Meta::Str("llama".into())),
+                ("general.file_type".into(), Meta::U32(2)),
+            ],
+            &[
+                OutTensor {
+                    name: "blk.0.w".into(),
+                    shape: vec![rows as u64, cols as u64],
+                    format: Format::Q4_0,
+                    data: q.data.to_vec(),
+                },
+                OutTensor {
+                    name: "norm".into(),
+                    shape: vec![4],
+                    format: Format::F32,
+                    data: norm.data.to_vec(),
+                },
             ],
         )
         .unwrap();
@@ -119,20 +146,35 @@ mod tests {
         assert_eq!(p.family.as_deref(), Some("llama"));
         assert_eq!(p.metadata["general.file_type"], "2");
         let t = p.tensors.iter().find(|t| t.name == "blk.0.w").unwrap();
-        assert_eq!((t.dtype.as_str(), t.len, t.shape.clone()), ("Q4_0", q.data.len() as u64, vec![cols as u64, rows as u64]));
+        assert_eq!(
+            (t.dtype.as_str(), t.len, t.shape.clone()),
+            ("Q4_0", q.data.len() as u64, vec![cols as u64, rows as u64])
+        );
         assert_eq!(t.offset % ALIGNMENT, 0);
         let raw = &buf[t.offset as usize..(t.offset + t.len) as usize];
         assert_eq!(raw, &q.data[..], "tensor bytes must be stored verbatim");
-        let back = QuantMatrix::from_bytes(Format::Q4_0, rows, cols, raw.to_vec()).unwrap().dequantize();
+        let back = QuantMatrix::from_bytes(Format::Q4_0, rows, cols, raw.to_vec())
+            .unwrap()
+            .dequantize();
         assert_eq!(back, q.dequantize());
     }
 
     #[test]
     fn mismatched_tensors_are_refused() {
         let mut buf = Vec::new();
-        let bad = OutTensor { name: "x".into(), shape: vec![64], format: Format::Q4_0, data: vec![0; 17] };
+        let bad = OutTensor {
+            name: "x".into(),
+            shape: vec![64],
+            format: Format::Q4_0,
+            data: vec![0; 17],
+        };
         assert!(write(&mut buf, &[], &[bad]).is_err());
-        let ragged = OutTensor { name: "x".into(), shape: vec![30], format: Format::Q4_0, data: vec![0; 18] };
+        let ragged = OutTensor {
+            name: "x".into(),
+            shape: vec![30],
+            format: Format::Q4_0,
+            data: vec![0; 18],
+        };
         assert!(write(&mut buf, &[], &[ragged]).is_err());
     }
 }

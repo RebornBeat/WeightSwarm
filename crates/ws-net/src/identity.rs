@@ -5,8 +5,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
+use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rand_core::OsRng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -67,7 +67,9 @@ impl Identity {
 
     pub fn from_secret_hex(s: &str) -> Result<Self> {
         let raw = hex::decode(s.trim()).map_err(|e| Error::Identity(format!("bad secret: {e}")))?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| Error::Identity("secret must be 32 bytes".into()))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| Error::Identity("secret must be 32 bytes".into()))?;
         Self::from_signing_key(SigningKey::from_bytes(&arr))
     }
 
@@ -86,15 +88,26 @@ impl Identity {
     }
 
     fn from_signing_key(signing: SigningKey) -> Result<Self> {
-        let pkcs8 = signing.to_pkcs8_der().map_err(|e| Error::Identity(e.to_string()))?;
+        let pkcs8 = signing
+            .to_pkcs8_der()
+            .map_err(|e| Error::Identity(e.to_string()))?;
         let key_der = pkcs8.as_bytes().to_vec();
-        let kp = rcgen::KeyPair::try_from(key_der.as_slice()).map_err(|e| Error::Identity(e.to_string()))?;
-        let mut params = rcgen::CertificateParams::new(vec!["weightswarm.node".to_string()]).map_err(|e| Error::Identity(e.to_string()))?;
+        let kp = rcgen::KeyPair::try_from(key_der.as_slice())
+            .map_err(|e| Error::Identity(e.to_string()))?;
+        let mut params = rcgen::CertificateParams::new(vec!["weightswarm.node".to_string()])
+            .map_err(|e| Error::Identity(e.to_string()))?;
         params.not_before = rcgen::date_time_ymd(2020, 1, 1);
         params.not_after = rcgen::date_time_ymd(2100, 1, 1);
-        let cert = params.self_signed(&kp).map_err(|e| Error::Identity(e.to_string()))?;
+        let cert = params
+            .self_signed(&kp)
+            .map_err(|e| Error::Identity(e.to_string()))?;
         let id = NodeId::from_public_key(&signing.verifying_key().to_bytes());
-        Ok(Identity { signing, id, cert: cert.der().clone(), key_der })
+        Ok(Identity {
+            signing,
+            id,
+            cert: cert.der().clone(),
+            key_der,
+        })
     }
 
     pub(crate) fn cert_chain(&self) -> Vec<CertificateDer<'static>> {
@@ -107,10 +120,13 @@ impl Identity {
 
 /// Extracts the NodeId authenticated by a peer's certificate.
 pub fn node_id_of_cert(cert: &CertificateDer<'_>) -> Result<NodeId> {
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| Error::Identity(format!("bad certificate: {e}")))?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|e| Error::Identity(format!("bad certificate: {e}")))?;
     let spki = &parsed.tbs_certificate.subject_pki;
     let raw = spki.subject_public_key.data.as_ref();
-    let pk: [u8; 32] = raw.try_into().map_err(|_| Error::Identity("peer key is not Ed25519".into()))?;
+    let pk: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| Error::Identity("peer key is not Ed25519".into()))?;
     Ok(NodeId::from_public_key(&pk))
 }
 
@@ -134,17 +150,36 @@ pub(crate) struct PeerVerifier {
 }
 
 impl ServerCertVerifier for PeerVerifier {
-    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> std::result::Result<ServerCertVerified, rustls::Error> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         let id = node_id_of_cert(end_entity).map_err(|e| rustls::Error::General(e.to_string()))?;
         match self.expected {
-            Some(exp) if exp != id => Err(rustls::Error::General(format!("peer identity {id:?} is not the expected {exp:?}"))),
+            Some(exp) if exp != id => Err(rustls::Error::General(format!(
+                "peer identity {id:?} is not the expected {exp:?}"
+            ))),
             _ => Ok(ServerCertVerified::assertion()),
         }
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls12_signature(m, c, d, &algs())
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(m, c, d, &algs())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -159,14 +194,29 @@ impl ClientCertVerifier for AnyClient {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
-    fn verify_client_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> std::result::Result<ClientCertVerified, rustls::Error> {
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         node_id_of_cert(end_entity).map_err(|e| rustls::Error::General(e.to_string()))?;
         Ok(ClientCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls12_signature(m, c, d, &algs())
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(m, c, d, &algs())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

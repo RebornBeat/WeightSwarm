@@ -143,19 +143,31 @@ impl Scheduler {
             st.dispatch();
             id
         };
-        let mut guard = WaitGuard { state: self.state.clone(), lane: l, id, armed: true };
+        let mut guard = WaitGuard {
+            state: self.state.clone(),
+            lane: l,
+            id,
+            armed: true,
+        };
         // The sender lives in the queue until granted, so this cannot fail
         // while the guard is armed.
         let _ = rx.await;
         guard.armed = false;
-        Permit { state: self.state.clone() }
+        Permit {
+            state: self.state.clone(),
+        }
     }
 
     pub fn stats(&self) -> SchedulerStats {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         SchedulerStats {
             granted: st.granted,
-            queued: [st.queues[0].len(), st.queues[1].len(), st.queues[2].len(), st.queues[3].len()],
+            queued: [
+                st.queues[0].len(),
+                st.queues[1].len(),
+                st.queues[2].len(),
+                st.queues[3].len(),
+            ],
             available: st.available,
         }
     }
@@ -188,7 +200,12 @@ mod tests {
         let hold = s.acquire(Lane::Inference).await;
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
-        for lane in [Lane::Seeding, Lane::Background, Lane::Prefetch, Lane::Inference] {
+        for lane in [
+            Lane::Seeding,
+            Lane::Background,
+            Lane::Prefetch,
+            Lane::Inference,
+        ] {
             for _ in 0..30 {
                 let s = s.clone();
                 let order = order.clone();
@@ -237,7 +254,9 @@ mod tests {
         drop(hold);
         assert_eq!(s.stats().available, 1);
         // and the lane still works
-        let p = tokio::time::timeout(Duration::from_secs(1), s.acquire(Lane::Prefetch)).await.unwrap();
+        let p = tokio::time::timeout(Duration::from_secs(1), s.acquire(Lane::Prefetch))
+            .await
+            .unwrap();
         drop(p);
     }
 

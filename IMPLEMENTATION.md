@@ -19,16 +19,17 @@ Companion docs: `CHECKLIST.md` (ledger of findings, verified results and remaini
 | `ws-ffi` | C ABI (`include/weightswarm.h`) for llama.cpp-style runtimes; tested with real C compiled against the header |
 | `ws-erasure` | Reed-Solomon over GF(2^16) with Merkle-committed, self-verifying fragments (so a bad fragment is rejected *before* it can poison a decode) |
 | `ws-net` | QUIC transport with Ed25519 node identity (mutual TLS, `NodeId = H(pubkey)`), postcard wire protocol, peer scoring, Kademlia DHT with authenticated provider records and disjoint-path lookups |
-| `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair, demand-driven hot-chunk replication, population telemetry over the swarm, curation governance (value score, tiers with hysteresis, signed lists) |
+| `ws-swarm` | Signed erasure plans, fragment store, capped weighted rendezvous placement, reciprocity ledger + invite-tree credentials + upload shaping, serving, hedged multi-peer fetch, fragment reconstruction, LAN beacons, NAT-punch relay, storage-proof challenges, repair, demand-driven hot-chunk replication, population telemetry over the swarm, routing-table persistence across restarts, curation governance (value score, tiers with hysteresis, signed lists) |
 | `ws-telemetry` | Bootstrap statistics and paired comparisons with a practical-significance margin, profile registry, k-anonymous poisoning-resistant population aggregation, expert histograms |
-| `ws-quant` | ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, K-quant (Q2_K–Q8_K) readers, bounded fetch→quantize pipeline, Q4x4 prepacked layout, 2:4 sparsity, low-rank deltas, ternary kernels, GGUF writer, quantization tournament |
+| `ws-quant` | opt-in CPU W8A8/W4A8 int8 activation path (`int8`, `--int8-act`; AVX2 bit-identical to the portable definition), ggml-layout block quantizers (Q8_0/Q5_1/Q5_0/Q4_1/Q4_0), importance-weighted scale search, fused dequant-matvec kernels, exact DP mixed-precision allocation, fetch-vs-derive planner, K-quant (Q2_K–Q8_K) and IQ1/IQ2/IQ3/IQ4 readers, bounded fetch→quantize pipeline, Q4x4 prepacked layout, 2:4 sparsity, low-rank deltas, ternary kernels, GGUF writer, quantization tournament |
 | `ws-moe` | ExpertPack (aligned blocks, `O_DIRECT` with fallback, per-block digests), GDSF expert cache, online route predictors with calibration, confidence-aware prefetch controller, route census, nested-precision experts, hidden-state route learner, domain-conditioned tables, refinement-cache admission, expert merge/prune analysis, policy simulator |
 | `ws-spec` | Exact speculative-sampling verification (distribution-preservation tested), n-gram and model drafters, method portfolio selection, adaptive draft length |
 | `ws-kv` | Local prefix/KV cache bridge: scoped chained block hashes, tiered cache with leaf-safe eviction and demotion; per-layer KV quantization planned against attention-score error |
 | `ws-workflow` | Exact resident-set solver, staged model-handover state machine, workflow prediction and pre-warm economics, adapter management, serving scheduler (chunked prefill, SLO-aware admission) with a simulator |
 | `ws-infer` | The Execution Planner: hardware probing, roofline model, objective profiles, explainable plans, measured-profile override; NUMA/PCIe topology, RAPL energy metering, exact multi-GPU partitioning, model cascades |
 | `ws-foundry` | Model Execution Blueprints, the 120-lever registry and interaction graph, autotuning tournament with correctness gates, signed Execution Capsules and registry |
-| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, KV cache (f32 or Q8_0) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, continuous-batching engine (one weight pass serves every active request; bounded prefill slices; prefix-cache reuse), Gemma 1/2/3 and Llama/Mistral architectures, GGUF self-describing configs and tokenizers, Qwen 2/3, Phi-3 (fused projections, LongRoPE, partial rotary) and Muse Glimmer decoders, **mixture-of-experts** (Qwen2/3-MoE, Mixtral, Granite-MoE, ggml stacked experts; experts streamed through a GDSF cache with learned read-ahead), IQ4_NL/IQ4_XS and K-quant readers, layer streaming for models larger than memory (budgeted LRU with read-ahead; batching shares each layer fetch across requests), JSON-constrained decoding (`response_format: json_object`), self-speculative early-exit drafting (`ModelLm::early_exit`), hidden-state access (`Model::forward_hidden`), a persistent matmul thread pool, OpenAI-compatible HTTP server with streaming. Verified against an independent naive reference implementation |
+| `ws-runtime` | CPU inference engine for Llama-family decoders: provider-backed loader (HF and ggml naming, quantize-on-load), forward pass with GQA/RoPE, weights served in place from the user's own model files through a verified read-only mapping (`WEIGHTSWARM_NO_MMAP=1` disables), KV cache (f32, Q8_0 or Q4_0; paged in 64-position blocks shared copy-on-write between forks and prefix reuses) with rollback, sampler, byte-level BPE tokenizer, exact speculative decoding, lookahead decoding over token trees (`--lookahead W,N,G`, default `0,4,2`: pooled n-gram continuations; W > 0 adds a Jacobi chain; output identical to plain decoding at any temperature; 1.12× on repetitive text on the 2-core test CPU, see CHECKLIST A8), continuous-batching engine (one weight pass serves every active request; bounded prefill slices; prefix-cache reuse), Gemma 1/2/3 and Llama/Mistral architectures, GGUF self-describing configs and tokenizers, Qwen 2/3, Phi-3 (fused projections, LongRoPE, partial rotary) and Muse Glimmer decoders, **mixture-of-experts** (Qwen2/3-MoE, Mixtral, Granite-MoE, ggml stacked experts; experts streamed through a GDSF cache with learned read-ahead), IQ4_NL/IQ4_XS and K-quant readers, layer streaming for models larger than memory (budgeted LRU with read-ahead; batching shares each layer fetch across requests), JSON-constrained decoding (`response_format: json_object`), self-speculative early-exit drafting (`ModelLm::early_exit`), hidden-state access (`Model::forward_hidden`), a persistent matmul thread pool, OpenAI-compatible HTTP server with streaming. Verified against an independent naive reference implementation |
+| `ws-gpu` | wgpu (Vulkan/Metal/DX12) matrix products: resident weights, WGSL kernels for F32, F16/BF16, Q8_0 and Q4_0, row-part splitting for large matrices. Verified on a software Vulkan device only |
 | `ws-cli` | The `weightswarm` binary |
 
 ## Using it
@@ -57,7 +58,7 @@ weightswarm import-url weights=https://host/model.gguf config.json=https://host/
 weightswarm doctor
 
 # run models (CPU)  — add --merge-adapter with --adapter to fold a LoRA into the weights at load
-weightswarm run <ref> [--ctx 4096] [--stream-budget 4GiB --expert-budget 2GiB] --prompt "..." [--quantize q8_0] [--kv q8_0] [--speculative 4]
+weightswarm run <ref> [--ctx 4096] [--stream-budget 4GiB --expert-budget 2GiB] --prompt "..." [--quantize q8_0] [--kv f32|q8_0|q4_0] [--speculative 4]
 weightswarm run/chat/serve/check <ref> --adapter <lora-ref>                # apply a stored LoRA adapter
 weightswarm chat <ref> [--system "..."]                            # interactive, keeps its cache between turns
 weightswarm serve <ref> --addr 127.0.0.1:8080 [--api-key K]   # OpenAI-compatible API
@@ -99,8 +100,7 @@ CPU has it, a portable equivalent otherwise; set `WEIGHTSWARM_NO_SIMD=1` to
 force the portable path) fed by row decoders. On the development machine
 (i5-7200U, one thread) a 4096×4096 matvec went from 20 ms to about 6.5 ms for
 Q8_0 and from 31 ms to about 5 ms for Q4_0 (`cargo test --release -p ws-quant
---lib bench_matvec -- --ignored --nocapture`). Other formats (K-quants,
-Q5_x) use the portable decoder and are slower; there is no GPU path.
+--lib bench_matvec -- --ignored --nocapture`). Every K-quant (Q2_K–Q6_K) and IQ4_NL / IQ4_XS, plus Q4_1 and Q5_x, have AVX2 row decoders (bit-identical to the scalar ones, tested on random blocks); `weightswarm --gpu` offloads matrix products to a wgpu device (see CHECKLIST B for what is and is not verified: only a software Vulkan device has been available).
 
 **Verified against Hugging Face transformers on real checkpoints** (float32
 reference, `scripts/verify_model.py`; next-token logits, a 12-token greedy
@@ -127,11 +127,10 @@ minutes per token on this machine's CPU (see "What it takes to run Glimmer").
 
 **Verified with tiny random checkpoints** (`scripts/verify_tiny.py`, a few MB each, compared with
 transformers): Mistral, Gemma 2, Gemma 3, Phi-3 (fused projections + LongRoPE), Qwen3-MoE, Qwen2-MoE
-(shared expert), Granite-MoE (fused experts). See `CHECKLIST.md` §1.
+(shared expert), Granite-MoE (fused experts), GPT-NeoX (grouped fused QKV, two-norm parallel residual, partial rotary; also real `EleutherAI/pythia-70m`). GGUF Q4_0/Q4_1/Q8_0/F16/Q2_K–Q6_K/IQ4_NL/IQ4_XS were each checked on a real Gemma-3-270m file. See `CHECKLIST.md` §1.
 
-**Still unverified against reference outputs:** Mistral, Gemma 2, the K-quant
-and GGUF readers on a real GGUF file (they are checked against hand-packed
-blocks only), and tokenizers other than those in the table.
+**Still unverified against reference outputs:** real checkpoints of Mistral and Gemma 2, GGUF files of
+architectures other than Gemma 3, IQ1_S/IQ1_M on a real model file (their decoders match an independent reference on random blocks), and tokenizers other than those in the table.
 
 **Closing the verification gap on a real checkpoint** (needs the model files and
 Python with `transformers`; run once per architecture family):
@@ -175,3 +174,51 @@ the tolerance (use a looser one for bf16/quantized files).
   depends on the invite-tree credentials and is untested at scale.
 
 `weightswarm levers --filter planned` is the authoritative list.
+
+
+## Observability and int8 notes (latest)
+
+- `ws-core::metrics`: lock-free `Histogram` (Prometheus text and JSON summary) and `process_stats()` (page faults, RSS from /proc).
+- `ws-runtime` serving: queue/TTFT/TPOT/end-to-end histograms and an in-flight gauge on `/metrics` and `/metrics/prometheus`.
+- `ws-swarm`: `FetchStats` (lookups, fetches, failures, hedged/wasted requests, integrity failures, reconstruction time) shared by `SwarmSource` and rendered with the swarm metrics.
+- CLI logging: `--log-format text|json`, `--log-file PATH` (append, mode 0600).
+- `--int8-act`: activations quantised per 32-block; verified within a bounded error of the float path, not bit-equal to it. Measured on one model only; see CHECKLIST B2.
+- FP8 KV cache (`--kv fp8` = E4M3, `--kv fp8_e5m2`): `ws-quant::fp8`, one byte per value plus an f32 scale per row, encoder byte-identical to PyTorch float8 on 100k values (`scripts/fp8_reference.py` + `crates/ws-quant/tests/fp8_ref.rs`). On the tiny random model E4M3 logit error is 0.10 of the spread vs 0.017 for Q8_0 and 0.22 for Q4_0, so on CPU Q8_0 is the more accurate choice at the same size; FP8 needs no `head_dim % 32` and is what FP8 hardware reads natively.
+- Connection pool (`NodeConfig::connections_per_peer`), mid-session precision swap (`ws-runtime::precision`), Medusa-style heads (`ws-runtime::medusa`, `train-heads`, `--medusa`), tiled keys (`--kv tiled`, `ws-quant::simd::tile_scores8`; bench: `cargo test --release -p ws-runtime --test tiled_bench -- --ignored --nocapture`, `cargo run --release -p ws-quant --example tilekv_bench`).
+- Phi `qk_layernorm` (one LayerNorm weight+bias shared by all heads, before RoPE) verified against transformers on tiny Phi checkpoints (with/without it, partial rotary, GQA).
+
+## GPU backends (ws-gpu)
+
+`Gpu::new_with(BackendChoice, allow_software)` opens one of three backends behind the same `GpuMatrix` API: `native` CUDA, `native` ROCm/HIP, or wgpu. The native pair share `src/native/kernels.cu` and one driver-API implementation (`src/native/mod.rs`) whose symbol table differs by vendor; libraries load with `libloading` at open time, kernels compile with NVRTC/hipRTC for the installed device, and an on-device self-test gates acceptance. `tests/host_kernels.cpp` compiles the kernel source for the CPU with a CUDA-emulation shim and checks all five kernels; `tests/host_kernels.rs` drives it (skips only if g++ is missing, fails under `WEIGHTSWARM_REQUIRE_GPU`). CLI: `--gpu --gpu-backend auto|cuda|rocm|wgpu`.
+
+Native-GPU extras: `src/native/cache.rs` (compiled image cache), `src/native/ring.rs` (pinned upload ring, driver-independent scheduler), launch graphs in `native/mod.rs` (`WEIGHTSWARM_GPU_GRAPHS=1`).
+
+`ws-core::memtier` (NUMA/CXL detection and `--mem-policy`), `ws-gpu::native::gds` (cuFile direct reads, `GpuMatrix::upload_file`).
+
+## Mamba / Mamba-2
+
+`ws-runtime::mamba` (`MambaConfig`, `MambaModel`, `MambaState`, `generate`), loader `load_mamba`/`is_mamba`; `weightswarm run|check` detect `backbone.layers.0.mixer.in_proj.weight` and take this path. `scripts/verify_mamba.py` reproduces the transformers comparison.
+
+## MTP drafting (lever 91)
+
+`ws-runtime::mtp` (`MtpHead`, `MtpState`), `Model::{embed_token, forward_from_embeddings}`, `loader::{has_mtp, load_mtp, load_layer_at}`, `Engine::generate_mtp[_streaming]`, CLI `--mtp` / `--mtp-gamma`. The head (MiMo layout `model.mtp_layers.0.*`: token/hidden/final norms, `input_proj` `[dim, 2·dim]`, one decoder layer) maps `(h_{p-1}, x_p)` to a hidden state the main output head turns into logits for the next token; drafts chain on the head's own output and are verified by the main model, so greedy output equals plain generation. `mimo` is accepted as a `model_type` (Qwen2-like with qkv biases). The head's pairs are fed through the main model's final-normed hiddens, so prompt prefix reuse is disabled for MTP requests.
+
+## dot_batch
+
+`ws_quant::simd::dot_batch` computes one weight row against several activation columns (3/2/1-column blocking), bit-identical to per-column `dot`; used by Q-format, K-quant and float matmul rows. Measured micro-benchmark (2000×4096, release): batch 1 1.00×, 2 1.07×, 3 1.12×, 4 1.03×, 8 1.03×, 16 0.99× — a small gain, not the llama.cpp gap.
+
+## EAGLE-1 heads (lever 2)
+
+`MtpHead::eagle`, `loader::{has_eagle, load_eagle}`, `--eagle REF`, `scripts/convert_eagle.py`. Layout confirmed against the real `yuhuili/EAGLE-Vicuna-7B-v1.3` pickle (weights_only load): `fc.weight [dim,2·dim]`, `fc.bias`, `layers.0.{self_attn.*,mlp.*,post_attention_layernorm}` (no input norm), `embed_tokens` (dropped; the main model's own embedding and output head are used). Input is `[embed(x_p) ; h_{p-1}]`, the layer output goes to the main output head without a final norm (`Model::{skip_first_attn_norm, raw_output}`). Reuses the MTP draft/verify path, so greedy output equals plain generation.
+
+## DFlash drafting (lever 92)
+
+`ws-runtime::dflash` (`DFlashDraft`, `DFlashConfig`, `DFlashState`), `Model::forward_features` (residual stream after chosen layers), `loader::{has_dflash, load_dflash}`, `Engine::generate_dflash[_streaming]`, `--dflash REF`, `scripts/verify_dflash.py` + `tests/dflash_reference.rs`. Algorithm taken from reading the published `z-lab/Qwen3-4B-DFlash-b16` source (`modeling_dflash.py`, `spec_generate`) and its tensor header: features of `target_layer_ids` → `fc` → `hidden_norm` form the context; the noise block is `[pending, mask × (block−1)]` embedded with the target's embedding; keys/values of context (via each layer's own `k_proj`/`v_proj`) and block attend without a causal mask; q/k norms and rotary at true positions; context K/V persist between rounds, block K/V are dropped; output norm then the target's head; verification as in speculative decoding. The published file was read as text only and never executed (auto mode refused to run downloaded code); correctness is checked against a re-implementation in `scripts/verify_dflash.py` (4 rounds, forced acceptance so multi-row context is exercised) and two injected bugs (wrong activation, shifted positions) were caught.
+
+## Benchmarks and hardware testing
+
+`docs/BENCHMARKS.md` (measured numbers and their limits), `docs/HARDWARE_TESTING.md` + `scripts/hardware_report.sh` (one-file log-return report), `.github/workflows/{ci,release}.yml` (never run here).
+
+## Int8 matmul kernels (2026-12-22)
+
+`ws-quant::int8`: `quantize_acts` (per-32 block symmetric int8 with f32 scale) then `dot_portable` (definition) ≡ `avx2::{dot_n,dot_2xn}` ≡ `vnni::{dot_n,dot_2xn}` bit for bit (macro `int8_kernels!` generates both from one body; only the integer block sum differs: maddubs+madd vs dpbusd). Per block `d = weight_scale × act_scale` (f32), per lane `acc = fma(p as f32, d, acc)`, reduced `((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7))`. `matmul_impl` walks inputs in 64-wide tiles, weight rows in pairs, inputs in fours. `ws-cli` enables it by default for run/chat/serve (`--float-act` to opt out). Tests: `the_avx2_kernel_gives_the_portable_kernels_bits_for_every_batch_remainder`, `the_vnni_kernel_gives_the_avx2_kernels_bits` (skips on CPUs without VNNI), `batched_single_and_chunked_calls_agree_bit_for_bit`, extremes, zero blocks.

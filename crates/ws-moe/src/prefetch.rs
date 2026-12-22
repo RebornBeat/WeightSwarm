@@ -52,7 +52,12 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Self {
-        Params { stall_weight: 1.0, waste_weight: 0.5, displacement_per_byte: 0.0, link_budget_s: f64::INFINITY }
+        Params {
+            stall_weight: 1.0,
+            waste_weight: 0.5,
+            displacement_per_byte: 0.0,
+            link_budget_s: f64::INFINITY,
+        }
     }
 }
 
@@ -87,7 +92,11 @@ pub fn plan(cands: &[Candidate], p: &Params) -> Vec<Decision> {
             continue;
         }
         spent += t;
-        out.push(Decision { key: c.key, net_value_s: v, arrives_in_time: t <= c.deadline_s });
+        out.push(Decision {
+            key: c.key,
+            net_value_s: v,
+            arrives_in_time: t <= c.deadline_s,
+        });
     }
     out
 }
@@ -96,19 +105,41 @@ pub fn plan(cands: &[Candidate], p: &Params) -> Vec<Decision> {
 mod tests {
     use super::*;
 
-    const NVME: Tier = Tier { bytes_per_s: 3.0e9, latency_s: 100e-6 };
-    const WAN: Tier = Tier { bytes_per_s: 20e6, latency_s: 40e-3 };
+    const NVME: Tier = Tier {
+        bytes_per_s: 3.0e9,
+        latency_s: 100e-6,
+    };
+    const WAN: Tier = Tier {
+        bytes_per_s: 20e6,
+        latency_s: 40e-3,
+    };
 
     fn cand(e: usize, prob: f64, bytes: u64, deadline: f64, tier: Tier) -> Candidate {
-        Candidate { key: ExpertKey::new(0, e), prob, bytes, deadline_s: deadline, tier }
+        Candidate {
+            key: ExpertKey::new(0, e),
+            prob,
+            bytes,
+            deadline_s: deadline,
+            tier,
+        }
     }
 
     #[test]
     fn likely_cheap_experts_are_fetched_and_unlikely_expensive_ones_are_not() {
         let p = Params::default();
-        let picks = plan(&[cand(0, 0.9, 50 << 20, 0.01, NVME), cand(1, 0.02, 500 << 20, 0.01, WAN), cand(2, 0.5, 50 << 20, 0.01, NVME)], &p);
+        let picks = plan(
+            &[
+                cand(0, 0.9, 50 << 20, 0.01, NVME),
+                cand(1, 0.02, 500 << 20, 0.01, WAN),
+                cand(2, 0.5, 50 << 20, 0.01, NVME),
+            ],
+            &p,
+        );
         let keys: Vec<_> = picks.iter().map(|d| d.key.expert).collect();
-        assert!(keys.contains(&0) && keys.contains(&2) && !keys.contains(&1), "{keys:?}");
+        assert!(
+            keys.contains(&0) && keys.contains(&2) && !keys.contains(&1),
+            "{keys:?}"
+        );
         assert_eq!(keys[0], 0, "higher-value first");
     }
 
@@ -125,19 +156,43 @@ mod tests {
     fn wasted_bandwidth_makes_marginal_bets_unprofitable() {
         let c = cand(0, 0.15, 200 << 20, 1.0, WAN); // 10 s of link time at 15% odds
         assert!(plan(&[c], &Params::default()).is_empty());
-        let cheap = Params { waste_weight: 0.0, ..Default::default() };
-        assert!(!plan(&[c], &cheap).is_empty(), "free bandwidth makes any positive-probability fetch worthwhile");
+        let cheap = Params {
+            waste_weight: 0.0,
+            ..Default::default()
+        };
+        assert!(
+            !plan(&[c], &cheap).is_empty(),
+            "free bandwidth makes any positive-probability fetch worthwhile"
+        );
     }
 
     #[test]
     fn link_budget_caps_the_plan_and_prefers_value_density() {
-        let cands: Vec<_> = (0..10).map(|e| cand(e, 0.6, 30 << 20, 1.0, NVME)).chain([cand(10, 0.99, 1 << 20, 1.0, NVME)]).collect();
+        let cands: Vec<_> = (0..10)
+            .map(|e| cand(e, 0.6, 30 << 20, 1.0, NVME))
+            .chain([cand(10, 0.99, 1 << 20, 1.0, NVME)])
+            .collect();
         let one = NVME.transfer_s(30 << 20);
-        let p = Params { link_budget_s: one * 2.5 + NVME.transfer_s(1 << 20), ..Default::default() };
+        let p = Params {
+            link_budget_s: one * 2.5 + NVME.transfer_s(1 << 20),
+            ..Default::default()
+        };
         let d = plan(&cands, &p);
         assert!(d.len() <= 3 + 1, "{d:?}");
-        assert_eq!(d[0].key.expert, 10, "the near-certain tiny expert has the best value density");
-        let total: f64 = d.iter().map(|x| cands.iter().find(|c| c.key == x.key).map(|c| c.tier.transfer_s(c.bytes)).unwrap()).sum();
+        assert_eq!(
+            d[0].key.expert, 10,
+            "the near-certain tiny expert has the best value density"
+        );
+        let total: f64 = d
+            .iter()
+            .map(|x| {
+                cands
+                    .iter()
+                    .find(|c| c.key == x.key)
+                    .map(|c| c.tier.transfer_s(c.bytes))
+                    .unwrap()
+            })
+            .sum();
         assert!(total <= p.link_budget_s + 1e-9);
     }
 
@@ -145,9 +200,21 @@ mod tests {
     fn displacement_cost_can_veto() {
         let c = cand(0, 0.6, 100 << 20, 1.0, NVME);
         assert!(!plan(&[c], &Params::default()).is_empty());
-        assert!(plan(&[cand(0, 0.3, 100 << 20, 1.0, NVME)], &Params::default()).is_empty(), "30% odds do not repay the wasted link time");
-        let tight = Params { displacement_per_byte: 1e-6, ..Default::default() };
+        assert!(
+            plan(&[cand(0, 0.3, 100 << 20, 1.0, NVME)], &Params::default()).is_empty(),
+            "30% odds do not repay the wasted link time"
+        );
+        let tight = Params {
+            displacement_per_byte: 1e-6,
+            ..Default::default()
+        };
         assert!(plan(&[c], &tight).is_empty());
-        assert!(plan(&[cand(0, 0.0, 100, 1.0, NVME), cand(1, 0.9, 0, 1.0, NVME)], &Params::default()).is_empty());
+        assert!(
+            plan(
+                &[cand(0, 0.0, 100, 1.0, NVME), cand(1, 0.9, 0, 1.0, NVME)],
+                &Params::default()
+            )
+            .is_empty()
+        );
     }
 }

@@ -66,11 +66,19 @@ pub struct ServiceConfig {
     pub fragment_budget: u64,
     /// Total bytes of replicated whole chunks this node accepts from peers.
     pub replica_budget: u64,
+    /// Per-peer request rate limit applied to every handler.
+    pub rate: crate::ratelimit::RateConfig,
 }
 
 impl Default for ServiceConfig {
     fn default() -> Self {
-        ServiceConfig { fragment_budget: 50 << 30, replica_budget: 20 << 30, telemetry_min_reporters: 5, telemetry_rate_per_min: 120 }
+        ServiceConfig {
+            fragment_budget: 50 << 30,
+            replica_budget: 20 << 30,
+            telemetry_min_reporters: 5,
+            telemetry_rate_per_min: 120,
+            rate: Default::default(),
+        }
     }
 }
 
@@ -83,12 +91,24 @@ pub struct DemandTracker {
 
 impl DemandTracker {
     pub fn record(&self, id: &ObjectId) {
-        *self.counts.lock().unwrap_or_else(|p| p.into_inner()).entry(*id).or_default() += 1;
+        *self
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(*id)
+            .or_default() += 1;
     }
 
     /// The `n` most-requested chunks with at least `min` requests.
     pub fn hottest(&self, n: usize, min: u64) -> Vec<(ObjectId, u64)> {
-        let mut v: Vec<(ObjectId, u64)> = self.counts.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(_, c)| **c >= min).map(|(k, c)| (*k, *c)).collect();
+        let mut v: Vec<(ObjectId, u64)> = self
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, c)| **c >= min)
+            .map(|(k, c)| (*k, *c))
+            .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         v.truncate(n);
         v
@@ -115,6 +135,10 @@ pub struct Service {
     pub ledger: Arc<Ledger>,
     pub shaper: Arc<Shaper>,
     pub cfg: ServiceConfig,
+    limiter: crate::ratelimit::RateLimiter,
+    /// Requests answered, and requests refused by the rate limiter (for metrics).
+    pub requests_handled: std::sync::atomic::AtomicU64,
+    pub requests_limited: std::sync::atomic::AtomicU64,
     node: OnceLock<Weak<Node>>,
     announce_pending: Arc<std::sync::Mutex<std::collections::HashSet<ObjectId>>>,
     pub provider_ttl: u32,
@@ -142,7 +166,30 @@ impl Service {
         cfg: ServiceConfig,
     ) -> Self {
         let cfg_min = cfg.telemetry_min_reporters;
-        Service { dht, store, local, frags, plans, commitments, trust, ledger, shaper, cfg, node: OnceLock::new(), announce_pending: Default::default(), provider_ttl: 3600, demand: DemandTracker::default(), replica_bytes: Default::default(), summary_cache: Mutex::new(None), telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)), telemetry_rate: Default::default(), telemetry_salt: rand_salt() }
+        Service {
+            limiter: crate::ratelimit::RateLimiter::new(cfg.rate),
+            requests_handled: Default::default(),
+            requests_limited: Default::default(),
+            dht,
+            store,
+            local,
+            frags,
+            plans,
+            commitments,
+            trust,
+            ledger,
+            shaper,
+            cfg,
+            node: OnceLock::new(),
+            announce_pending: Default::default(),
+            provider_ttl: 3600,
+            demand: DemandTracker::default(),
+            replica_bytes: Default::default(),
+            summary_cache: Mutex::new(None),
+            telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)),
+            telemetry_rate: Default::default(),
+            telemetry_salt: rand_salt(),
+        }
     }
 
     pub fn attach(&self, node: &Arc<Node>) {
@@ -175,40 +222,60 @@ impl Service {
     /// Advertises this node as a source of the signed plan for `manifest`,
     /// so the plan survives the publisher going offline.
     fn announce_plan_holder(&self, manifest: ObjectId) {
-        let Some(node) = self.node.get().and_then(Weak::upgrade) else { return };
+        let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+            return;
+        };
         let (dht, ttl) = (self.dht.clone(), self.provider_ttl);
         tokio::spawn(async move {
-            dht.announce(&node, &manifest, ws_net::ProviderKind::Whole, ttl).await;
+            dht.announce(&node, &manifest, ws_net::ProviderKind::Whole, ttl)
+                .await;
         });
     }
 
     /// Announces the fragments we hold for `chunk`, coalescing bursts of
     /// puts into one announcement.
     fn schedule_fragment_announce(&self, chunk: ObjectId) {
-        if !self.announce_pending.lock().unwrap_or_else(|p| p.into_inner()).insert(chunk) {
+        if !self
+            .announce_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(chunk)
+        {
             return;
         }
-        let Some(node) = self.node.get().and_then(Weak::upgrade) else { return };
+        let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+            return;
+        };
         let (dht, frags, ttl) = (self.dht.clone(), self.frags.clone(), self.provider_ttl);
         let pending = self.announce_pending.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&chunk);
+            pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&chunk);
             let idx = tokio::task::spawn_blocking(move || frags.indexes(&chunk)).await;
             if let Ok(Ok(idx)) = idx
                 && !idx.is_empty()
             {
-                dht.announce(&node, &chunk, ws_net::ProviderKind::Fragments(idx), ttl).await;
+                dht.announce(&node, &chunk, ws_net::ProviderKind::Fragments(idx), ttl)
+                    .await;
             }
         });
     }
 
     /// Admission for a transfer of about `estimate` bytes. The hold keeps
     /// concurrent requests from jointly overdrawing the peer's allowance.
-    fn admit(&self, peer: &Peer, estimate: u64) -> std::result::Result<(Class, crate::ledger::Reservation<'_>), Response> {
+    fn admit(
+        &self,
+        peer: &Peer,
+        estimate: u64,
+    ) -> std::result::Result<(Class, crate::ledger::Reservation<'_>), Response> {
         let hold = self.ledger.reserve(peer.id, estimate);
         match self.ledger.class_of(&peer.id, now_unix()) {
-            Class::Denied => Err(Response::Denied("share ratio exhausted; contribute storage/bandwidth to continue".into())),
+            Class::Denied => Err(Response::Denied(
+                "share ratio exhausted; contribute storage/bandwidth to continue".into(),
+            )),
             c => Ok((c, hold)),
         }
     }
@@ -218,9 +285,12 @@ impl Service {
             Ok(c) => c,
             Err(r) => return r,
         };
-        let Some(data) = self.read_local_chunk(&id, 0).await else { return Response::NotFound };
+        let Some(data) = self.read_local_chunk(&id, 0).await else {
+            return Response::NotFound;
+        };
         self.shaper.wait(class, data.len() as u64).await;
-        self.ledger.record_served(peer.id, data.len() as u64, now_unix());
+        self.ledger
+            .record_served(peer.id, data.len() as u64, now_unix());
         self.demand.record(&id);
         Response::Chunk(data.to_vec())
     }
@@ -232,30 +302,43 @@ impl Service {
         };
         let frags = self.frags.clone();
         let got = tokio::task::spawn_blocking(move || frags.get(&chunk, index)).await;
-        let Ok(Ok(Some(f))) = got else { return Response::NotFound };
+        let Ok(Ok(Some(f))) = got else {
+            return Response::NotFound;
+        };
         self.shaper.wait(class, f.data.len() as u64).await;
-        self.ledger.record_served(peer.id, f.data.len() as u64, now_unix());
+        self.ledger
+            .record_served(peer.id, f.data.len() as u64, now_unix());
         Response::Fragment(Box::new(f))
     }
 
     /// Our availability summary, rebuilt at most every 30 seconds.
     async fn summary(&self) -> Response {
         const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-        if let Some((at, bytes)) = self.summary_cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+        if let Some((at, bytes)) = self
+            .summary_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
             && at.elapsed() < TTL
         {
             return Response::Summary(bytes.clone());
         }
         let store = self.store.clone();
         let built = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-            let ids: Vec<ObjectId> = store.list_objects().ok()?.into_iter().map(|(i, _, _)| i).collect();
+            let ids: Vec<ObjectId> = store
+                .list_objects()
+                .ok()?
+                .into_iter()
+                .map(|(i, _, _)| i)
+                .collect();
             let s = crate::bloom::Summary::from_ids(ids.iter(), 0.01);
             postcard::to_allocvec(&s).ok()
         })
         .await;
         match built {
             Ok(Some(bytes)) => {
-                *self.summary_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), bytes.clone()));
+                *self.summary_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((std::time::Instant::now(), bytes.clone()));
                 Response::Summary(bytes)
             }
             _ => Response::Error("could not build summary".into()),
@@ -268,8 +351,13 @@ impl Service {
             return Response::Error(format!("at most {MAX_BATCH} reports per request"));
         }
         {
-            let mut rate = self.telemetry_rate.lock().unwrap_or_else(|p| p.into_inner());
-            let e = rate.entry(peer.id).or_insert((std::time::Instant::now(), 0));
+            let mut rate = self
+                .telemetry_rate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let e = rate
+                .entry(peer.id)
+                .or_insert((std::time::Instant::now(), 0));
             if e.0.elapsed() > std::time::Duration::from_secs(60) {
                 *e = (std::time::Instant::now(), 0);
             }
@@ -286,21 +374,77 @@ impl Service {
         let mut agg = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
         let mut accepted = 0;
         for r in reports {
-            if !ws_telemetry::Measurement::METRICS.contains(&r.metric.as_str()) || !r.value.is_finite() || !(0.0..=1e12).contains(&r.value) || r.key.iter().any(|f| f.len() > 128) {
+            if !ws_telemetry::Measurement::METRICS.contains(&r.metric.as_str())
+                || !r.value.is_finite()
+                || !(0.0..=1e12).contains(&r.value)
+                || r.key.iter().any(|f| f.len() > 128)
+            {
                 continue;
             }
-            let [family, model_core, target, capsule, hardware, runtime, workload] = r.key;
-            agg.submit(ws_telemetry::Report { reporter: reporter.clone(), key: ws_telemetry::ProfileKey { family, model_core, target, capsule, hardware, runtime, workload }, metric: r.metric, value: r.value });
+            let [
+                family,
+                model_core,
+                target,
+                capsule,
+                hardware,
+                runtime,
+                workload,
+            ] = r.key;
+            agg.submit(ws_telemetry::Report {
+                reporter: reporter.clone(),
+                key: ws_telemetry::ProfileKey {
+                    family,
+                    model_core,
+                    target,
+                    capsule,
+                    hardware,
+                    runtime,
+                    workload,
+                },
+                metric: r.metric,
+                value: r.value,
+            });
             accepted += 1;
         }
-        if accepted == 0 { Response::Error("no valid reports".into()) } else { Response::Ok }
+        if accepted == 0 {
+            Response::Error("no valid reports".into())
+        } else {
+            Response::Ok
+        }
     }
 
     fn prior(&self, key: [String; 7], metric: String) -> Response {
-        let [family, model_core, target, capsule, hardware, runtime, workload] = key;
-        let k = ws_telemetry::ProfileKey { family, model_core, target, capsule, hardware, runtime, workload };
-        let p = self.telemetry.lock().unwrap_or_else(|p| p.into_inner()).publish(&k, &metric);
-        Response::Prior(p.map(|p| PriorReply { level: p.level as u8, reporters: p.reporters as u32, median: p.median, p25: p.p25, p75: p.p75, rejected_outliers: p.rejected_outliers as u32 }))
+        let [
+            family,
+            model_core,
+            target,
+            capsule,
+            hardware,
+            runtime,
+            workload,
+        ] = key;
+        let k = ws_telemetry::ProfileKey {
+            family,
+            model_core,
+            target,
+            capsule,
+            hardware,
+            runtime,
+            workload,
+        };
+        let p = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .publish(&k, &metric);
+        Response::Prior(p.map(|p| PriorReply {
+            level: p.level as u8,
+            reporters: p.reporters as u32,
+            median: p.median,
+            p25: p.p25,
+            p75: p.p75,
+            rejected_outliers: p.rejected_outliers as u32,
+        }))
     }
 
     async fn put_chunk(&self, peer: Peer, id: ObjectId, data: Vec<u8>) -> Response {
@@ -312,7 +456,9 @@ impl Service {
             return Response::Denied("data does not hash to the claimed id".into());
         }
         let len = data.len() as u64;
-        let used = self.replica_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let used = self
+            .replica_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
         if used + len > self.cfg.replica_budget {
             return Response::Busy { retry_ms: 60_000 };
         }
@@ -320,12 +466,14 @@ impl Service {
         match tokio::task::spawn_blocking(move || store.put_trusted(&id, &data)).await {
             Ok(Ok(new)) => {
                 if new {
-                    self.replica_bytes.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    self.replica_bytes
+                        .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Some(node) = self.node.get().and_then(Weak::upgrade) {
                     let (dht, ttl) = (self.dht.clone(), self.provider_ttl);
                     tokio::spawn(async move {
-                        dht.announce(&node, &id, ws_net::ProviderKind::Whole, ttl).await;
+                        dht.announce(&node, &id, ws_net::ProviderKind::Whole, ttl)
+                            .await;
                     });
                 }
                 Response::Ok
@@ -339,7 +487,9 @@ impl Service {
         // Only fragments covered by a trusted plan are stored: the plan is
         // the commitment that makes junk detectable.
         let chunk_of = f.chunk;
-        let Some(c) = self.commitments.get(&f.chunk) else { return Response::Denied("no trusted plan covers this chunk".into()) };
+        let Some(c) = self.commitments.get(&f.chunk) else {
+            return Response::Denied("no trusted plan covers this chunk".into());
+        };
         if !f.verify(&c) {
             self.ledger.record_corrupt(peer.id, now_unix());
             return Response::Denied("fragment fails its commitment".into());
@@ -368,6 +518,14 @@ impl Service {
 #[async_trait]
 impl Handler for Service {
     async fn handle(&self, peer: Peer, req: Request) -> Response {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Err(wait) = self.limiter.check(&peer.id, request_cost(&req)) {
+            self.requests_limited.fetch_add(1, Relaxed);
+            return Response::Busy {
+                retry_ms: wait.as_millis().clamp(1, 60_000) as u32,
+            };
+        }
+        self.requests_handled.fetch_add(1, Relaxed);
         if let Some(r) = self.dht.handle(peer, &req) {
             return r;
         }
@@ -380,14 +538,21 @@ impl Handler for Service {
                 if ids.len() > 4096 {
                     return Response::Error("too many ids".into());
                 }
-                Response::Have(ids.iter().map(|id| self.local.iter().any(|s| s.contains(id))).collect())
+                Response::Have(
+                    ids.iter()
+                        .map(|id| self.local.iter().any(|s| s.contains(id)))
+                        .collect(),
+                )
             }
-            Request::GetManifest { root } => match self.store.load_envelope(&root).and_then(|e| e.to_json()) {
-                Ok(b) => Response::Manifest(b),
-                Err(_) => Response::NotFound,
-            },
+            Request::GetManifest { root } => {
+                match self.store.load_envelope(&root).and_then(|e| e.to_json()) {
+                    Ok(b) => Response::Manifest(b),
+                    Err(_) => Response::NotFound,
+                }
+            }
             Request::GetPlan { manifest } => match self.plans.load(&manifest) {
-                Ok(Some(p)) => serde_json::to_vec(&p).map_or_else(|e| Response::Error(e.to_string()), Response::Plan),
+                Ok(Some(p)) => serde_json::to_vec(&p)
+                    .map_or_else(|e| Response::Error(e.to_string()), Response::Plan),
                 _ => Response::NotFound,
             },
             Request::PutPlan { plan } => match serde_json::from_slice::<SignedPlan>(&plan) {
@@ -413,15 +578,24 @@ impl Handler for Service {
                 },
                 Err(e) => Response::Error(e.to_string()),
             },
-            Request::Challenge { chunk, index, nonce } => {
+            Request::Challenge {
+                chunk,
+                index,
+                nonce,
+            } => {
                 let frags = self.frags.clone();
                 match tokio::task::spawn_blocking(move || frags.get(&chunk, index)).await {
-                    Ok(Ok(Some(f))) => Response::Proof { fragment: Box::new(f), nonce },
+                    Ok(Ok(Some(f))) => Response::Proof {
+                        fragment: Box::new(f),
+                        nonce,
+                    },
                     _ => Response::NotFound,
                 }
             }
             Request::Punch { target, requester } => {
-                let Some(node) = self.node.get().and_then(Weak::upgrade) else { return Response::Error("not ready".into()) };
+                let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+                    return Response::Error("not ready".into());
+                };
                 // Only forward to nodes we hold a live connection to.
                 match node.known_contact(&target) {
                     Some(t) => match node.request(&t, &Request::PunchNotify { requester }).await {
@@ -432,7 +606,9 @@ impl Handler for Service {
                 }
             }
             Request::PunchNotify { requester } => {
-                let Some(node) = self.node.get().and_then(Weak::upgrade) else { return Response::Error("not ready".into()) };
+                let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+                    return Response::Error("not ready".into());
+                };
                 // Dial the requester immediately: simultaneous outbound
                 // packets open the NAT pinhole in both directions.
                 tokio::spawn(async move {
@@ -450,4 +626,28 @@ fn rand_salt() -> [u8; 16] {
     let mut s = [0u8; 16];
     OsRng.fill_bytes(&mut s);
     s
+}
+
+/// Tokens a request spends from its sender's bucket: what it costs this node to answer it.
+fn request_cost(req: &Request) -> f64 {
+    match req {
+        Request::Ping { .. } | Request::WhoAmI => 1.0,
+        // bulk transfers are also shaped by the upload shaper; this stops request floods
+        // (kept cheap so a fast LAN peer can pull a model; the shaper and budgets bound the bytes)
+        Request::GetChunk { .. } | Request::GetFragment { .. } => 1.0,
+        Request::PutChunk { .. } | Request::PutFragment { .. } => 2.0,
+        // each of these reads or writes a document, signs, hashes or fans out
+        Request::GetManifest { .. }
+        | Request::GetPlan { .. }
+        | Request::PutPlan { .. }
+        | Request::GetSummary
+        | Request::Challenge { .. }
+        | Request::Present { .. }
+        | Request::SubmitReports { .. }
+        | Request::GetPrior { .. }
+        | Request::Punch { .. } => 5.0,
+        Request::Have { ids } => 1.0 + ids.len() as f64 / 256.0,
+        // DHT traffic and anything else
+        _ => 2.0,
+    }
 }

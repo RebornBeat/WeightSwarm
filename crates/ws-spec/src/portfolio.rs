@@ -64,13 +64,25 @@ pub struct Choice {
 
 /// The best (method, γ) under a memory budget, or plain decoding when no
 /// method clears `min_speedup` (accounting for risk the estimate is off).
-pub fn select(methods: &[Method], t: &Target, memory_budget: u64, max_gamma: usize, min_speedup: f64, require_exact: bool) -> Choice {
+pub fn select(
+    methods: &[Method],
+    t: &Target,
+    memory_budget: u64,
+    max_gamma: usize,
+    min_speedup: f64,
+    require_exact: bool,
+) -> Choice {
     let base = baseline_tokens_per_s(t);
     let mut best: Option<(f64, &Method, usize)> = None;
     let mut rejected = Vec::new();
     for m in methods {
         if m.memory_bytes > memory_budget {
-            rejected.push(format!("{}: needs {} MiB, only {} MiB free", m.name, m.memory_bytes >> 20, memory_budget >> 20));
+            rejected.push(format!(
+                "{}: needs {} MiB, only {} MiB free",
+                m.name,
+                m.memory_bytes >> 20,
+                memory_budget >> 20
+            ));
             continue;
         }
         if require_exact && !m.exact {
@@ -85,9 +97,40 @@ pub fn select(methods: &[Method], t: &Target, memory_budget: u64, max_gamma: usi
         }
     }
     match best {
-        Some((tps, m, g)) if tps / base >= min_speedup => Choice { method: Some(m.name.clone()), gamma: g, tokens_per_s: tps, speedup: tps / base, reason: format!("{} at γ={g}: {:.2}× over plain decoding (α={:.2})", m.name, tps / base, m.alpha) },
-        Some((tps, m, _)) => Choice { method: None, gamma: 0, tokens_per_s: base, speedup: 1.0, reason: format!("best candidate {} reaches only {:.2}× (< {min_speedup:.2}× required); plain decoding is better value", m.name, tps / base) },
-        None => Choice { method: None, gamma: 0, tokens_per_s: base, speedup: 1.0, reason: if rejected.is_empty() { "no speculative methods available".into() } else { rejected.join("; ") } },
+        Some((tps, m, g)) if tps / base >= min_speedup => Choice {
+            method: Some(m.name.clone()),
+            gamma: g,
+            tokens_per_s: tps,
+            speedup: tps / base,
+            reason: format!(
+                "{} at γ={g}: {:.2}× over plain decoding (α={:.2})",
+                m.name,
+                tps / base,
+                m.alpha
+            ),
+        },
+        Some((tps, m, _)) => Choice {
+            method: None,
+            gamma: 0,
+            tokens_per_s: base,
+            speedup: 1.0,
+            reason: format!(
+                "best candidate {} reaches only {:.2}× (< {min_speedup:.2}× required); plain decoding is better value",
+                m.name,
+                tps / base
+            ),
+        },
+        None => Choice {
+            method: None,
+            gamma: 0,
+            tokens_per_s: base,
+            speedup: 1.0,
+            reason: if rejected.is_empty() {
+                "no speculative methods available".into()
+            } else {
+                rejected.join("; ")
+            },
+        },
     }
 }
 
@@ -96,16 +139,28 @@ mod tests {
     use super::*;
 
     fn target() -> Target {
-        Target { step_s: 0.025, verify_slope: 0.05 } // 40 tok/s, nearly free to verify extra positions
+        Target {
+            step_s: 0.025,
+            verify_slope: 0.05,
+        } // 40 tok/s, nearly free to verify extra positions
     }
 
     fn method(name: &str, alpha: f64, draft_s: f64) -> Method {
-        Method { name: name.into(), draft_s, memory_bytes: 1 << 30, alpha, exact: true }
+        Method {
+            name: name.into(),
+            draft_s,
+            memory_bytes: 1 << 30,
+            alpha,
+            exact: true,
+        }
     }
 
     #[test]
     fn expected_tokens_matches_the_closed_form_and_limits() {
-        assert!((expected_tokens(0.0, 4) - 1.0).abs() < 1e-12, "never-accepted drafts still yield the corrected token");
+        assert!(
+            (expected_tokens(0.0, 4) - 1.0).abs() < 1e-12,
+            "never-accepted drafts still yield the corrected token"
+        );
         assert!((expected_tokens(1.0, 4) - 5.0).abs() < 1e-3);
         assert!((expected_tokens(0.5, 2) - 1.75).abs() < 1e-12);
         // Monte-Carlo cross-check of the formula
@@ -139,8 +194,14 @@ mod tests {
     #[test]
     fn optimal_draft_length_grows_with_acceptance() {
         let t = target();
-        let best_gamma = |alpha: f64| select(&[method("m", alpha, 0.002)], &t, 8 << 30, 16, 1.0, true).gamma;
-        assert!(best_gamma(0.9) > best_gamma(0.5), "{} vs {}", best_gamma(0.9), best_gamma(0.5));
+        let best_gamma =
+            |alpha: f64| select(&[method("m", alpha, 0.002)], &t, 8 << 30, 16, 1.0, true).gamma;
+        assert!(
+            best_gamma(0.9) > best_gamma(0.5),
+            "{} vs {}",
+            best_gamma(0.9),
+            best_gamma(0.5)
+        );
         assert!(best_gamma(0.5) >= 1);
     }
 
@@ -153,17 +214,40 @@ mod tests {
         approx.exact = false;
         let c = select(&[big.clone(), approx.clone()], &t, 2 << 30, 8, 1.1, true);
         assert_eq!(c.method, None);
-        assert!(c.reason.contains("big") && c.reason.contains("approx"), "{}", c.reason);
+        assert!(
+            c.reason.contains("big") && c.reason.contains("approx"),
+            "{}",
+            c.reason
+        );
         let c = select(&[big, approx.clone()], &t, 8 << 30, 8, 1.1, false);
         assert!(c.method.is_some());
-        assert_eq!(select(&[], &t, 0, 8, 1.1, true).reason, "no speculative methods available");
-        assert_eq!(select(&[approx], &t, 8 << 30, 8, 1.1, false).method.as_deref(), Some("approx"));
+        assert_eq!(
+            select(&[], &t, 0, 8, 1.1, true).reason,
+            "no speculative methods available"
+        );
+        assert_eq!(
+            select(&[approx], &t, 8 << 30, 8, 1.1, false)
+                .method
+                .as_deref(),
+            Some("approx")
+        );
     }
 
     #[test]
     fn the_best_of_several_methods_is_chosen() {
         let t = target();
-        let c = select(&[method("ngram", 0.3, 0.0), method("eagle", 0.8, 0.003), method("medusa", 0.6, 0.001)], &t, 8 << 30, 8, 1.1, true);
+        let c = select(
+            &[
+                method("ngram", 0.3, 0.0),
+                method("eagle", 0.8, 0.003),
+                method("medusa", 0.6, 0.001),
+            ],
+            &t,
+            8 << 30,
+            8,
+            1.1,
+            true,
+        );
         assert_eq!(c.method.as_deref(), Some("eagle"), "{c:?}");
     }
 

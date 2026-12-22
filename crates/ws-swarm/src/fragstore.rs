@@ -39,7 +39,10 @@ impl FragmentStore {
         if let Some(c) = commitment
             && !f.verify(c)
         {
-            return Err(Error::Integrity { id: f.chunk, reason: format!("fragment {} fails its commitment", f.index) });
+            return Err(Error::Integrity {
+                id: f.chunk,
+                reason: format!("fragment {} fails its commitment", f.index),
+            });
         }
         let path = self.path(&f.chunk, f.index);
         if path.is_file() {
@@ -111,7 +114,11 @@ impl FragmentStore {
                 continue;
             }
             for e in std::fs::read_dir(shard.path())? {
-                if let Some(id) = e?.file_name().to_str().and_then(|n| ObjectId::from_hex(n).ok()) {
+                if let Some(id) = e?
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| ObjectId::from_hex(n).ok())
+                {
                     out.push(id);
                 }
             }
@@ -166,7 +173,10 @@ mod tests {
         let id = ObjectId::of(&data);
         let (mut frags, c) = encode(&id, &data, Params::new(2, 4).unwrap()).unwrap();
         frags[0].data[0] ^= 1;
-        assert!(matches!(s.put(&frags[0], Some(&c)), Err(Error::Integrity { .. })));
+        assert!(matches!(
+            s.put(&frags[0], Some(&c)),
+            Err(Error::Integrity { .. })
+        ));
         assert!(s.indexes(&id).unwrap().is_empty());
         s.put(&frags[1], Some(&c)).unwrap();
         std::fs::write(s.path(&id, 1), b"garbage").unwrap();

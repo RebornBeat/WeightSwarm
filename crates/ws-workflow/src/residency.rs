@@ -76,7 +76,10 @@ fn topo(assets: &[Asset]) -> Result<Vec<Item<'_>>, SolveError> {
     for a in assets {
         let mut d = Vec::new();
         for r in &a.requires {
-            d.push(*idx.get(r.as_str()).ok_or_else(|| SolveError::UnknownDependency(a.id.clone(), r.clone()))?);
+            d.push(
+                *idx.get(r.as_str())
+                    .ok_or_else(|| SolveError::UnknownDependency(a.id.clone(), r.clone()))?,
+            );
         }
         deps.push(d);
     }
@@ -103,7 +106,13 @@ fn topo(assets: &[Asset]) -> Result<Vec<Item<'_>>, SolveError> {
         }
         p
     };
-    Ok(order.into_iter().map(|i| Item { a: &assets[i], deps: deps[i].iter().map(|d| pos[*d]).collect() }).collect())
+    Ok(order
+        .into_iter()
+        .map(|i| Item {
+            a: &assets[i],
+            deps: deps[i].iter().map(|d| pos[*d]).collect(),
+        })
+        .collect())
 }
 
 pub fn solve(assets: &[Asset], budget: Budget) -> Result<Plan, SolveError> {
@@ -120,7 +129,12 @@ pub fn solve(assets: &[Asset], budget: Budget) -> Result<Plan, SolveError> {
         let mut cands: Vec<(f64, f64)> = items[from..]
             .iter()
             .filter(|i| i.a.value_vram > 0.0)
-            .map(|i| (i.a.value_vram, i.a.vram_bytes.min(i.a.ram_bytes.max(1)).max(1) as f64))
+            .map(|i| {
+                (
+                    i.a.value_vram,
+                    i.a.vram_bytes.min(i.a.ram_bytes.max(1)).max(1) as f64,
+                )
+            })
             .collect();
         cands.sort_by(|a, b| (b.0 / b.1).total_cmp(&(a.0 / a.1)));
         let mut room = (vram_left + ram_left) as f64;
@@ -137,7 +151,16 @@ pub fn solve(assets: &[Asset], budget: Budget) -> Result<Plan, SolveError> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn go(items: &[Item<'_>], i: usize, vram: u64, ram: u64, value: f64, cur: &mut Vec<Placement>, best: &mut Vec<Placement>, best_value: &mut f64) {
+    fn go(
+        items: &[Item<'_>],
+        i: usize,
+        vram: u64,
+        ram: u64,
+        value: f64,
+        cur: &mut Vec<Placement>,
+        best: &mut Vec<Placement>,
+        best_value: &mut f64,
+    ) {
         if value > *best_value {
             *best_value = value;
             best.clone_from(cur);
@@ -149,20 +172,52 @@ pub fn solve(assets: &[Asset], budget: Budget) -> Result<Plan, SolveError> {
             return;
         }
         let it = &items[i];
-        let dep_floor = it.deps.iter().map(|d| cur[*d]).min().unwrap_or(Placement::Vram);
+        let dep_floor = it
+            .deps
+            .iter()
+            .map(|d| cur[*d])
+            .min()
+            .unwrap_or(Placement::Vram);
         // try the most valuable placement first for a strong incumbent
         if dep_floor >= Placement::Vram && it.a.vram_bytes <= vram {
             cur[i] = Placement::Vram;
-            go(items, i + 1, vram - it.a.vram_bytes, ram, value + it.a.value_vram, cur, best, best_value);
+            go(
+                items,
+                i + 1,
+                vram - it.a.vram_bytes,
+                ram,
+                value + it.a.value_vram,
+                cur,
+                best,
+                best_value,
+            );
         }
         if dep_floor >= Placement::Ram && it.a.ram_bytes <= ram && it.a.value_ram > 0.0 {
             cur[i] = Placement::Ram;
-            go(items, i + 1, vram, ram - it.a.ram_bytes, value + it.a.value_ram, cur, best, best_value);
+            go(
+                items,
+                i + 1,
+                vram,
+                ram - it.a.ram_bytes,
+                value + it.a.value_ram,
+                cur,
+                best,
+                best_value,
+            );
         }
         cur[i] = Placement::None;
         go(items, i + 1, vram, ram, value, cur, best, best_value);
     }
-    go(&items, 0, budget.vram, budget.ram, 0.0, &mut cur, &mut best, &mut best_value);
+    go(
+        &items,
+        0,
+        budget.vram,
+        budget.ram,
+        0.0,
+        &mut cur,
+        &mut best,
+        &mut best_value,
+    );
 
     let mut placements = BTreeMap::new();
     let (mut vu, mut ru, mut value) = (0, 0, 0.0);
@@ -180,7 +235,12 @@ pub fn solve(assets: &[Asset], budget: Budget) -> Result<Plan, SolveError> {
         }
         placements.insert(it.a.id.clone(), *p);
     }
-    Ok(Plan { placements, value, vram_used: vu, ram_used: ru })
+    Ok(Plan {
+        placements,
+        value,
+        vram_used: vu,
+        ram_used: ru,
+    })
 }
 
 #[cfg(test)]
@@ -188,16 +248,31 @@ mod tests {
     use super::*;
 
     fn asset(id: &str, gb: u64, v_vram: f64, v_ram: f64, requires: &[&str]) -> Asset {
-        Asset { id: id.into(), vram_bytes: gb << 30, ram_bytes: gb << 30, value_vram: v_vram, value_ram: v_ram, requires: requires.iter().map(|s| s.to_string()).collect() }
+        Asset {
+            id: id.into(),
+            vram_bytes: gb << 30,
+            ram_bytes: gb << 30,
+            value_vram: v_vram,
+            value_ram: v_ram,
+            requires: requires.iter().map(|s| s.to_string()).collect(),
+        }
     }
 
     fn budget(v: u64, r: u64) -> Budget {
-        Budget { vram: v << 30, ram: r << 30 }
+        Budget {
+            vram: v << 30,
+            ram: r << 30,
+        }
     }
 
     #[test]
     fn picks_the_combination_with_the_most_value() {
-        let assets = [asset("router", 2, 5.0, 3.0, &[]), asset("coder", 10, 30.0, 12.0, &[]), asset("verifier", 8, 22.0, 10.0, &[]), asset("embedder", 1, 4.0, 3.5, &[])];
+        let assets = [
+            asset("router", 2, 5.0, 3.0, &[]),
+            asset("coder", 10, 30.0, 12.0, &[]),
+            asset("verifier", 8, 22.0, 10.0, &[]),
+            asset("embedder", 1, 4.0, 3.5, &[]),
+        ];
         let p = solve(&assets, budget(12, 16)).unwrap();
         // 12 GB VRAM: coder(10)+router(2) = 35, or verifier(8)+router(2)+embed(1)=31 — coder wins;
         // the verifier then fits in RAM
@@ -209,16 +284,27 @@ mod tests {
 
     #[test]
     fn dependencies_travel_together_and_never_sit_in_a_slower_tier() {
-        let assets = [asset("target", 8, 20.0, 8.0, &[]), asset("draft", 1, 9.0, 2.0, &["target"]), asset("lora", 1, 3.0, 1.0, &["target"])];
+        let assets = [
+            asset("target", 8, 20.0, 8.0, &[]),
+            asset("draft", 1, 9.0, 2.0, &["target"]),
+            asset("lora", 1, 3.0, 1.0, &["target"]),
+        ];
         // not enough VRAM for the target: the draft must not be left in VRAM without it
         let p = solve(&assets, budget(4, 16)).unwrap();
         assert_eq!(p.placements["target"], Placement::Ram);
-        assert!(p.placements["draft"] <= p.placements["target"], "{:?}", p.placements);
+        assert!(
+            p.placements["draft"] <= p.placements["target"],
+            "{:?}",
+            p.placements
+        );
         // with room for all, everything is in VRAM
         let p = solve(&assets, budget(16, 0)).unwrap();
         assert!(p.placements.values().all(|x| *x == Placement::Vram));
         // a worthless target is not loaded just to host a draft that needs it
-        let low = [asset("target", 8, 0.1, 0.05, &[]), asset("draft", 1, 0.2, 0.1, &["target"])];
+        let low = [
+            asset("target", 8, 0.1, 0.05, &[]),
+            asset("draft", 1, 0.2, 0.1, &["target"]),
+        ];
         assert!(solve(&low, budget(16, 16)).unwrap().value > 0.0);
     }
 
@@ -231,13 +317,29 @@ mod tests {
                 .map(|i| {
                     let gb = 1 + rng() % 8;
                     let v = 1.0 + (rng() % 40) as f64;
-                    let dep = if i > 1 && rng().is_multiple_of(3) { vec![format!("a{}", rng() % i)] } else { vec![] };
-                    Asset { id: format!("a{i}"), vram_bytes: gb << 30, ram_bytes: gb << 30, value_vram: v, value_ram: v * 0.4, requires: dep }
+                    let dep = if i > 1 && rng().is_multiple_of(3) {
+                        vec![format!("a{}", rng() % i)]
+                    } else {
+                        vec![]
+                    };
+                    Asset {
+                        id: format!("a{i}"),
+                        vram_bytes: gb << 30,
+                        ram_bytes: gb << 30,
+                        value_vram: v,
+                        value_ram: v * 0.4,
+                        requires: dep,
+                    }
                 })
                 .collect();
             let b = budget(6 + rng() % 10, 4 + rng() % 12);
             let got = solve(&assets, b).unwrap();
-            assert!((got.value - brute(&assets, b)).abs() < 1e-9, "solver {} vs brute {}", got.value, brute(&assets, b));
+            assert!(
+                (got.value - brute(&assets, b)).abs() < 1e-9,
+                "solver {} vs brute {}",
+                got.value,
+                brute(&assets, b)
+            );
         }
     }
 
@@ -296,13 +398,28 @@ mod tests {
     #[test]
     fn input_errors_are_reported() {
         let a = [asset("x", 1, 1.0, 0.5, &["ghost"])];
-        assert_eq!(solve(&a, budget(8, 8)), Err(SolveError::UnknownDependency("x".into(), "ghost".into())));
-        let cyc = [asset("a", 1, 1.0, 0.5, &["b"]), asset("b", 1, 1.0, 0.5, &["a"])];
-        assert!(matches!(solve(&cyc, budget(8, 8)), Err(SolveError::Cycle(_))));
+        assert_eq!(
+            solve(&a, budget(8, 8)),
+            Err(SolveError::UnknownDependency("x".into(), "ghost".into()))
+        );
+        let cyc = [
+            asset("a", 1, 1.0, 0.5, &["b"]),
+            asset("b", 1, 1.0, 0.5, &["a"]),
+        ];
+        assert!(matches!(
+            solve(&cyc, budget(8, 8)),
+            Err(SolveError::Cycle(_))
+        ));
         let dup = [asset("a", 1, 1.0, 0.5, &[]), asset("a", 1, 1.0, 0.5, &[])];
-        assert_eq!(solve(&dup, budget(8, 8)), Err(SolveError::Duplicate("a".into())));
+        assert_eq!(
+            solve(&dup, budget(8, 8)),
+            Err(SolveError::Duplicate("a".into()))
+        );
         let inv = [asset("a", 1, 1.0, 2.0, &[])];
-        assert_eq!(solve(&inv, budget(8, 8)), Err(SolveError::Inverted("a".into())));
+        assert_eq!(
+            solve(&inv, budget(8, 8)),
+            Err(SolveError::Inverted("a".into()))
+        );
         assert_eq!(solve(&[], budget(1, 1)).unwrap().value, 0.0);
     }
 }

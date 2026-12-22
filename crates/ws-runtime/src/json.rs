@@ -56,7 +56,11 @@ enum Lex {
     /// Between tokens.
     None,
     /// Inside a string; `key` marks object keys; `esc` an unfinished escape; `hex` remaining \u digits.
-    Str { key: bool, esc: bool, hex: u8 },
+    Str {
+        key: bool,
+        esc: bool,
+        hex: u8,
+    },
     Num(Num),
     /// Remaining characters of `true`/`false`/`null`.
     Lit(&'static str),
@@ -75,12 +79,21 @@ pub struct JsonState {
 impl JsonState {
     /// A validator for a top-level object or array (what "JSON mode" asks for).
     pub fn object_or_array() -> JsonState {
-        JsonState { stack: Vec::new(), lex: Lex::None, started: false, done: false, container_only: true }
+        JsonState {
+            stack: Vec::new(),
+            lex: Lex::None,
+            started: false,
+            done: false,
+            container_only: true,
+        }
     }
 
     /// A validator for any top-level JSON value.
     pub fn any_value() -> JsonState {
-        JsonState { container_only: false, ..JsonState::object_or_array() }
+        JsonState {
+            container_only: false,
+            ..JsonState::object_or_array()
+        }
     }
 
     /// The top-level value is complete (only whitespace may follow).
@@ -120,7 +133,13 @@ impl JsonState {
         match c {
             '{' => self.stack.push(Frame::Obj(ObjExpect::KeyOrEnd)),
             '[' => self.stack.push(Frame::Arr(ArrExpect::ValueOrEnd)),
-            '"' => self.lex = Lex::Str { key: false, esc: false, hex: 0 },
+            '"' => {
+                self.lex = Lex::Str {
+                    key: false,
+                    esc: false,
+                    hex: 0,
+                }
+            }
             '-' => self.lex = Lex::Num(Num::Minus),
             '0' => self.lex = Lex::Num(Num::Zero),
             '1'..='9' => self.lex = Lex::Num(Num::Int),
@@ -140,11 +159,27 @@ impl JsonState {
                     if !c.is_ascii_hexdigit() {
                         return false;
                     }
-                    self.lex = Lex::Str { key, esc: false, hex: hex - 1 };
+                    self.lex = Lex::Str {
+                        key,
+                        esc: false,
+                        hex: hex - 1,
+                    };
                 } else if esc {
                     match c {
-                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => self.lex = Lex::Str { key, esc: false, hex: 0 },
-                        'u' => self.lex = Lex::Str { key, esc: false, hex: 4 },
+                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                            self.lex = Lex::Str {
+                                key,
+                                esc: false,
+                                hex: 0,
+                            }
+                        }
+                        'u' => {
+                            self.lex = Lex::Str {
+                                key,
+                                esc: false,
+                                hex: 4,
+                            }
+                        }
                         _ => return false,
                     }
                 } else {
@@ -159,7 +194,13 @@ impl JsonState {
                                 self.value_done();
                             }
                         }
-                        '\\' => self.lex = Lex::Str { key, esc: true, hex: 0 },
+                        '\\' => {
+                            self.lex = Lex::Str {
+                                key,
+                                esc: true,
+                                hex: 0,
+                            }
+                        }
                         c if (c as u32) < 0x20 => return false, // raw control characters are not allowed in strings
                         _ => {}
                     }
@@ -218,10 +259,15 @@ impl JsonState {
                 }
                 match (self.stack.last().cloned(), c) {
                     (Some(Frame::Obj(ObjExpect::KeyOrEnd | ObjExpect::Key)), '"') => {
-                        self.lex = Lex::Str { key: true, esc: false, hex: 0 };
+                        self.lex = Lex::Str {
+                            key: true,
+                            esc: false,
+                            hex: 0,
+                        };
                         true
                     }
-                    (Some(Frame::Obj(ObjExpect::KeyOrEnd)), '}') | (Some(Frame::Obj(ObjExpect::CommaOrEnd)), '}') => {
+                    (Some(Frame::Obj(ObjExpect::KeyOrEnd)), '}')
+                    | (Some(Frame::Obj(ObjExpect::CommaOrEnd)), '}') => {
                         self.stack.pop();
                         self.value_done();
                         true
@@ -236,7 +282,8 @@ impl JsonState {
                         self.stack.push(Frame::Obj(ObjExpect::Key));
                         true
                     }
-                    (Some(Frame::Arr(ArrExpect::ValueOrEnd)), ']') | (Some(Frame::Arr(ArrExpect::CommaOrEnd)), ']') => {
+                    (Some(Frame::Arr(ArrExpect::ValueOrEnd)), ']')
+                    | (Some(Frame::Arr(ArrExpect::CommaOrEnd)), ']') => {
                         self.stack.pop();
                         self.value_done();
                         true
@@ -281,7 +328,14 @@ pub struct JsonConstraint {
 
 impl JsonConstraint {
     pub fn new(texts: std::sync::Arc<Vec<Option<String>>>, container_only: bool) -> JsonConstraint {
-        JsonConstraint { state: if container_only { JsonState::object_or_array() } else { JsonState::any_value() }, texts }
+        JsonConstraint {
+            state: if container_only {
+                JsonState::object_or_array()
+            } else {
+                JsonState::any_value()
+            },
+            texts,
+        }
     }
 }
 
@@ -313,14 +367,42 @@ mod tests {
 
     #[test]
     fn valid_documents_are_accepted_and_complete() {
-        for s in [r#"{}"#, r#"[]"#, r#"{"a":1}"#, r#" { "a" : [1, 2.5, -3e+10, true, false, null, "x\n\u00e9\"y"] , "b" : {"c":{}} } "#, "[0,-0,0.5,1E5,12]", r#"[[],[[]],{}]"#] {
+        for s in [
+            r#"{}"#,
+            r#"[]"#,
+            r#"{"a":1}"#,
+            r#" { "a" : [1, 2.5, -3e+10, true, false, null, "x\n\u00e9\"y"] , "b" : {"c":{}} } "#,
+            "[0,-0,0.5,1E5,12]",
+            r#"[[],[[]],{}]"#,
+        ] {
             assert!(full(s), "{s}");
         }
     }
 
     #[test]
     fn invalid_documents_are_refused_as_early_as_possible() {
-        for s in [r#"{"a":}"#, r#"{a:1}"#, "[1,]", r#"{"a":1,}"#, "[01]", "[1.]", "[.5]", "[1e]", "[+1]", r#"["a\q"]"#, "[tru]", "[nul]", "{\"a\" 1}", "}", "]", "1", "\"x\"", "[1 2]", r#"{"a":1}{"#, "{\"a\":\"\u{1}\"}"] {
+        for s in [
+            r#"{"a":}"#,
+            r#"{a:1}"#,
+            "[1,]",
+            r#"{"a":1,}"#,
+            "[01]",
+            "[1.]",
+            "[.5]",
+            "[1e]",
+            "[+1]",
+            r#"["a\q"]"#,
+            "[tru]",
+            "[nul]",
+            "{\"a\" 1}",
+            "}",
+            "]",
+            "1",
+            "\"x\"",
+            "[1 2]",
+            r#"{"a":1}{"#,
+            "{\"a\":\"\u{1}\"}",
+        ] {
             assert!(!full(s), "{s:?} must not be a complete valid document");
         }
         // refused at the offending character, not at the end
@@ -335,7 +417,9 @@ mod tests {
         let alphabet: Vec<char> = "{}[]\",:0123456789.-+eE tfnrual\\\n".chars().collect();
         let mut s = 0x1234_5678u64;
         let mut next = move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as usize
         };
         let (mut valid_seen, mut total) = (0, 0);
@@ -343,9 +427,15 @@ mod tests {
         for i in 0..6000 {
             let text = if i % 2 == 0 {
                 let n = 1 + next() % 12;
-                (0..n).map(|_| alphabet[next() % alphabet.len()]).collect::<String>()
+                (0..n)
+                    .map(|_| alphabet[next() % alphabet.len()])
+                    .collect::<String>()
             } else {
-                let base = [r#"{"k":[1,2,{"z":null}],"s":"a\tb"}"#, r#"[true,false,-1.5e3,"x",{}]"#, r#"{"a":{"b":{"c":[]}}}"#][next() % 3];
+                let base = [
+                    r#"{"k":[1,2,{"z":null}],"s":"a\tb"}"#,
+                    r#"[true,false,-1.5e3,"x",{}]"#,
+                    r#"{"a":{"b":{"c":[]}}}"#,
+                ][next() % 3];
                 let mut cs: Vec<char> = base.chars().collect();
                 for _ in 0..(next() % 3) {
                     let at = next() % cs.len();
@@ -362,13 +452,17 @@ mod tests {
                 }
                 cs.into_iter().collect()
             };
-            let want = serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| v.is_object() || v.is_array());
+            let want = serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|v| v.is_object() || v.is_array());
             let got = full(&text);
             assert_eq!(got, want, "disagreement on {text:?}");
             total += 1;
             valid_seen += want as usize;
         }
-        assert!(valid_seen > 1000 && valid_seen < total, "the corpus must mix valid and invalid ({valid_seen}/{total})");
+        assert!(
+            valid_seen > 1000 && valid_seen < total,
+            "the corpus must mix valid and invalid ({valid_seen}/{total})"
+        );
     }
 
     #[test]
@@ -391,19 +485,39 @@ mod tests {
             s.advance("{\"a\":");
             s
         };
-        assert!(st.accepts("12,") && st.accepts("[1,2") && st.accepts("\"x\"") && st.accepts(" true"));
+        assert!(
+            st.accepts("12,") && st.accepts("[1,2") && st.accepts("\"x\"") && st.accepts(" true")
+        );
         assert!(!st.accepts("}") && !st.accepts(",") && !st.accepts("x"));
-        assert!(st.accepts("1}"), "a number can be followed directly by the closing brace");
+        assert!(
+            st.accepts("1}"),
+            "a number can be followed directly by the closing brace"
+        );
         assert!(!st.is_complete());
-        assert!(JsonState::any_value().accepts("42") && !JsonState::object_or_array().accepts("42"));
+        assert!(
+            JsonState::any_value().accepts("42") && !JsonState::object_or_array().accepts("42")
+        );
     }
 
     #[test]
     fn the_constraint_allows_only_tokens_that_keep_the_text_valid() {
-        let texts: Vec<Option<String>> = ["{", "}", "\"a\"", ":", "1", ",", "[", "]", "<0xE6>", ""].iter().map(|t| if t.starts_with("<0x") || t.is_empty() { None } else { Some(t.to_string()) }).collect();
+        let texts: Vec<Option<String>> = ["{", "}", "\"a\"", ":", "1", ",", "[", "]", "<0xE6>", ""]
+            .iter()
+            .map(|t| {
+                if t.starts_with("<0x") || t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+            .collect();
         let mut c = JsonConstraint::new(std::sync::Arc::new(texts), true);
         let allowed = |c: &JsonConstraint| (0..10u32).filter(|t| c.allows(*t)).collect::<Vec<_>>();
-        assert_eq!(allowed(&c), vec![0, 6], "only an opening brace or bracket can start the document");
+        assert_eq!(
+            allowed(&c),
+            vec![0, 6],
+            "only an opening brace or bracket can start the document"
+        );
         c.advance(0);
         assert_eq!(allowed(&c), vec![1, 2], "a key or the closing brace");
         c.advance(2);
@@ -411,10 +525,17 @@ mod tests {
         c.advance(3);
         c.advance(4);
         assert!(!c.finished());
-        assert_eq!(allowed(&c), vec![1, 4, 5], "the number may continue (another digit), or a comma or the closing brace may follow");
+        assert_eq!(
+            allowed(&c),
+            vec![1, 4, 5],
+            "the number may continue (another digit), or a comma or the closing brace may follow"
+        );
         c.advance(1);
         assert!(c.finished());
-        assert!(allowed(&c).is_empty(), "nothing may follow a finished document");
+        assert!(
+            allowed(&c).is_empty(),
+            "nothing may follow a finished document"
+        );
         assert!(!c.allows(99) && !c.allows(8));
     }
 }

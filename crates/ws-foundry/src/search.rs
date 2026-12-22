@@ -32,7 +32,12 @@ pub struct KernelVariant {
 
 impl KernelVariant {
     pub fn label(&self) -> String {
-        format!("{}/t{}/r{}", self.format.name(), self.threads, self.rows_per_task)
+        format!(
+            "{}/t{}/r{}",
+            self.format.name(),
+            self.threads,
+            self.rows_per_task
+        )
     }
 }
 
@@ -45,7 +50,8 @@ pub fn matvec_variant(q: &QuantMatrix, x: &[f32], y: &mut [f32], v: &KernelVaria
         return;
     }
     let rpt = v.rows_per_task.max(1);
-    let work: Mutex<std::iter::Enumerate<std::slice::ChunksMut<'_, f32>>> = Mutex::new(y.chunks_mut(rpt).enumerate());
+    let work: Mutex<std::iter::Enumerate<std::slice::ChunksMut<'_, f32>>> =
+        Mutex::new(y.chunks_mut(rpt).enumerate());
     std::thread::scope(|s| {
         for _ in 0..v.threads {
             s.spawn(|| {
@@ -122,19 +128,31 @@ pub type Timer<'a> = &'a mut dyn FnMut(&KernelVariant) -> f64;
 
 pub fn run_with(c: &Campaign, mut timer: Option<Timer<'_>>) -> Report {
     let mut rng = Rng::new(c.seed);
-    let w: Vec<f32> = (0..c.rows * c.cols).map(|_| gauss(&mut rng) * 0.02).collect();
+    let w: Vec<f32> = (0..c.rows * c.cols)
+        .map(|_| gauss(&mut rng) * 0.02)
+        .collect();
     let x: Vec<f32> = (0..c.cols).map(|_| gauss(&mut rng)).collect();
-    let samples: Vec<Vec<f32>> = (0..4).map(|_| (0..c.cols).map(|_| gauss(&mut rng)).collect()).collect();
+    let samples: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..c.cols).map(|_| gauss(&mut rng)).collect())
+        .collect();
 
     // quantize once per distinct format
     let mut mats: Vec<(Format, QuantMatrix)> = Vec::new();
-    let all: Vec<KernelVariant> = std::iter::once(c.baseline).chain(c.candidates.iter().copied().filter(|v| *v != c.baseline)).collect();
+    let all: Vec<KernelVariant> = std::iter::once(c.baseline)
+        .chain(c.candidates.iter().copied().filter(|v| *v != c.baseline))
+        .collect();
     for v in &all {
         if !mats.iter().any(|(f, _)| *f == v.format) {
             mats.push((v.format, QuantMatrix::quantize(v.format, &w, c.cols, None)));
         }
     }
-    let mat = |f: Format| &mats.iter().find(|(g, _)| *g == f).expect("quantized above").1;
+    let mat = |f: Format| {
+        &mats
+            .iter()
+            .find(|(g, _)| *g == f)
+            .expect("quantized above")
+            .1
+    };
 
     // correctness gate
     let mut reference = vec![0f32; c.rows];
@@ -151,7 +169,10 @@ pub fn run_with(c: &Campaign, mut timer: Option<Timer<'_>>) -> Report {
         } else if v.format == c.baseline.format && y != reference {
             Some("a re-scheduling of the same arithmetic changed the output bits".into())
         } else if v.format != c.baseline.format && err > c.max_output_error {
-            Some(format!("output error {err:.4} exceeds the {:.4} budget", c.max_output_error))
+            Some(format!(
+                "output error {err:.4} exceeds the {:.4} budget",
+                c.max_output_error
+            ))
         } else {
             None
         });
@@ -184,7 +205,14 @@ pub fn run_with(c: &Campaign, mut timer: Option<Timer<'_>>) -> Report {
         let v = all[i];
         let bytes = mat(v.format).data.len() as u64;
         if let Some(why) = &gate[i] {
-            return Trial { variant: v, verdict: Verdict::Rejected(why.clone()), speedup: None, output_error: errors[i], median_ns: f64::NAN, bytes };
+            return Trial {
+                variant: v,
+                verdict: Verdict::Rejected(why.clone()),
+                speedup: None,
+                output_error: errors[i],
+                median_ns: f64::NAN,
+                bytes,
+            };
         }
         let median_ns = summarize(&times[i]).p50;
         // `compare_paired(a, b)` reports b/a. With a = candidate time and
@@ -196,16 +224,36 @@ pub fn run_with(c: &Campaign, mut timer: Option<Timer<'_>>) -> Report {
             Some(s) if s.ci_high < 0.995 => Verdict::Slower,
             _ => Verdict::Parity,
         };
-        Trial { variant: v, verdict, speedup, output_error: errors[i], median_ns, bytes }
+        Trial {
+            variant: v,
+            verdict,
+            speedup,
+            output_error: errors[i],
+            median_ns,
+            bytes,
+        }
     };
     let baseline = mk(0);
     let trials: Vec<Trial> = (1..all.len()).map(mk).collect();
-    let winner = trials.iter().filter(|t| t.verdict == Verdict::Win).min_by(|a, b| a.median_ns.total_cmp(&b.median_ns)).map(|t| t.variant);
-    Report { baseline, trials, winner, hardware_threads: std::thread::available_parallelism().map_or(1, |n| n.get()) }
+    let winner = trials
+        .iter()
+        .filter(|t| t.verdict == Verdict::Win)
+        .min_by(|a, b| a.median_ns.total_cmp(&b.median_ns))
+        .map(|t| t.variant);
+    Report {
+        baseline,
+        trials,
+        winner,
+        hardware_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+    }
 }
 
 /// The standard search space for a CPU matvec on this machine.
-pub fn default_space(baseline_format: Format, extra_formats: &[Format], hw_threads: usize) -> Vec<KernelVariant> {
+pub fn default_space(
+    baseline_format: Format,
+    extra_formats: &[Format],
+    hw_threads: usize,
+) -> Vec<KernelVariant> {
     let mut threads = vec![1usize];
     let mut t = 2;
     while t <= hw_threads.max(1) {
@@ -219,7 +267,11 @@ pub fn default_space(baseline_format: Format, extra_formats: &[Format], hw_threa
     for f in std::iter::once(baseline_format).chain(extra_formats.iter().copied()) {
         for t in &threads {
             for r in [8usize, 32, 128] {
-                out.push(KernelVariant { format: f, threads: *t, rows_per_task: r });
+                out.push(KernelVariant {
+                    format: f,
+                    threads: *t,
+                    rows_per_task: r,
+                });
             }
         }
     }
@@ -231,7 +283,19 @@ mod tests {
     use super::*;
 
     fn campaign(candidates: Vec<KernelVariant>, rows: usize, cols: usize) -> Campaign {
-        Campaign { rows, cols, baseline: KernelVariant { format: Format::Q4_0, threads: 1, rows_per_task: 32 }, candidates, rounds: 12, max_output_error: 0.25, seed: 7 }
+        Campaign {
+            rows,
+            cols,
+            baseline: KernelVariant {
+                format: Format::Q4_0,
+                threads: 1,
+                rows_per_task: 32,
+            },
+            candidates,
+            rounds: 12,
+            max_output_error: 0.25,
+            seed: 7,
+        }
     }
 
     #[test]
@@ -246,7 +310,16 @@ mod tests {
             q.matvec(&x, &mut reference);
             for (threads, rpt) in [(2, 8), (3, 32), (8, 5), (16, 1), (4, 1000)] {
                 let mut y = vec![0f32; rows];
-                matvec_variant(&q, &x, &mut y, &KernelVariant { format: f, threads, rows_per_task: rpt });
+                matvec_variant(
+                    &q,
+                    &x,
+                    &mut y,
+                    &KernelVariant {
+                        format: f,
+                        threads,
+                        rows_per_task: rpt,
+                    },
+                );
                 assert_eq!(y, reference, "{f:?} t{threads} r{rpt}");
             }
         }
@@ -268,12 +341,42 @@ mod tests {
 
     #[test]
     fn lossy_candidates_beyond_the_error_budget_are_rejected_with_a_reason() {
-        let strict = Campaign { max_output_error: 0.001, ..campaign(vec![KernelVariant { format: Format::Q4_0, threads: 1, rows_per_task: 32 }, KernelVariant { format: Format::Q8_0, threads: 1, rows_per_task: 32 }, KernelVariant { format: Format::F32, threads: 1, rows_per_task: 32 }], 256, 256) };
+        let strict = Campaign {
+            max_output_error: 0.001,
+            ..campaign(
+                vec![
+                    KernelVariant {
+                        format: Format::Q4_0,
+                        threads: 1,
+                        rows_per_task: 32,
+                    },
+                    KernelVariant {
+                        format: Format::Q8_0,
+                        threads: 1,
+                        rows_per_task: 32,
+                    },
+                    KernelVariant {
+                        format: Format::F32,
+                        threads: 1,
+                        rows_per_task: 32,
+                    },
+                ],
+                256,
+                256,
+            )
+        };
         let r = run(&strict);
         // Q8_0 (~0.3% error) and F32 (exact) are formats other than the Q4_0 baseline
         let by = |f: Format| r.trials.iter().find(|t| t.variant.format == f).unwrap();
-        assert!(matches!(by(Format::Q8_0).verdict, Verdict::Rejected(ref why) if why.contains("budget")), "{:?}", by(Format::Q8_0));
-        assert!(!matches!(by(Format::F32).verdict, Verdict::Rejected(_)), "an exact format cannot exceed the error budget");
+        assert!(
+            matches!(by(Format::Q8_0).verdict, Verdict::Rejected(ref why) if why.contains("budget")),
+            "{:?}",
+            by(Format::Q8_0)
+        );
+        assert!(
+            !matches!(by(Format::F32).verdict, Verdict::Rejected(_)),
+            "an exact format cannot exceed the error budget"
+        );
         assert!(r.trials.iter().all(|t| t.variant != r.baseline.variant));
     }
 
@@ -286,32 +389,79 @@ mod tests {
 
     #[test]
     fn verdicts_follow_the_measured_ratio() {
-        let fast = KernelVariant { format: Format::Q4_0, threads: 4, rows_per_task: 32 };
-        let same = KernelVariant { format: Format::Q4_0, threads: 1, rows_per_task: 128 };
-        let slow = KernelVariant { format: Format::Q4_0, threads: 2, rows_per_task: 8 };
-        let marginal = KernelVariant { format: Format::Q4_0, threads: 3, rows_per_task: 8 }; // 0.2% faster: inside the margin
+        let fast = KernelVariant {
+            format: Format::Q4_0,
+            threads: 4,
+            rows_per_task: 32,
+        };
+        let same = KernelVariant {
+            format: Format::Q4_0,
+            threads: 1,
+            rows_per_task: 128,
+        };
+        let slow = KernelVariant {
+            format: Format::Q4_0,
+            threads: 2,
+            rows_per_task: 8,
+        };
+        let marginal = KernelVariant {
+            format: Format::Q4_0,
+            threads: 3,
+            rows_per_task: 8,
+        }; // 0.2% faster: inside the margin
         let mut t = clock(|v| match v {
             v if *v == fast => 0.40,
             v if *v == slow => 1.60,
             v if *v == marginal => 0.998,
             _ => 1.0,
         });
-        let r = run_with(&campaign(vec![fast, same, slow, marginal], 128, 128), Some(&mut t));
+        let r = run_with(
+            &campaign(vec![fast, same, slow, marginal], 128, 128),
+            Some(&mut t),
+        );
         let get = |v: KernelVariant| r.trials.iter().find(|x| x.variant == v).unwrap();
         assert_eq!(get(fast).verdict, Verdict::Win);
-        assert!((get(fast).speedup.unwrap().ratio - 2.5).abs() < 0.1, "{:?}", get(fast).speedup);
-        assert_eq!(get(same).verdict, Verdict::Parity, "identical cost is parity, not a win");
+        assert!(
+            (get(fast).speedup.unwrap().ratio - 2.5).abs() < 0.1,
+            "{:?}",
+            get(fast).speedup
+        );
+        assert_eq!(
+            get(same).verdict,
+            Verdict::Parity,
+            "identical cost is parity, not a win"
+        );
         assert_eq!(get(slow).verdict, Verdict::Slower);
-        assert_eq!(get(marginal).verdict, Verdict::Parity, "a 0.2% edge is below the practical margin");
+        assert_eq!(
+            get(marginal).verdict,
+            Verdict::Parity,
+            "a 0.2% edge is below the practical margin"
+        );
         assert_eq!(r.winner, Some(fast));
     }
 
     #[test]
     fn the_fastest_of_several_winners_is_chosen() {
         let baseline_fmt = Format::Q4_0;
-        let a = KernelVariant { format: baseline_fmt, threads: 2, rows_per_task: 32 };
-        let b = KernelVariant { format: baseline_fmt, threads: 4, rows_per_task: 32 };
-        let mut t = clock(|v| if *v == a { 0.6 } else if *v == b { 0.3 } else { 1.0 });
+        let a = KernelVariant {
+            format: baseline_fmt,
+            threads: 2,
+            rows_per_task: 32,
+        };
+        let b = KernelVariant {
+            format: baseline_fmt,
+            threads: 4,
+            rows_per_task: 32,
+        };
+        let mut t = clock(|v| {
+            if *v == a {
+                0.6
+            } else if *v == b {
+                0.3
+            } else {
+                1.0
+            }
+        });
         let r = run_with(&campaign(vec![a, b], 64, 64), Some(&mut t));
         assert_eq!(r.winner, Some(b));
         assert!(r.trials.iter().all(|x| x.verdict == Verdict::Win));
@@ -321,8 +471,15 @@ mod tests {
     fn the_real_timer_never_contradicts_its_own_confidence_interval() {
         // machine-dependent outcome, machine-independent consistency
         let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let cand = KernelVariant { format: Format::Q4_0, threads: hw.clamp(2, 4), rows_per_task: 32 };
-        let r = run(&Campaign { rounds: 6, ..campaign(vec![cand], 512, 512) });
+        let cand = KernelVariant {
+            format: Format::Q4_0,
+            threads: hw.clamp(2, 4),
+            rows_per_task: 32,
+        };
+        let r = run(&Campaign {
+            rounds: 6,
+            ..campaign(vec![cand], 512, 512)
+        });
         let t = &r.trials[0];
         let s = t.speedup.expect("a correct candidate has a measured ratio");
         match t.verdict {
@@ -337,8 +494,22 @@ mod tests {
 
     #[test]
     fn a_failing_baseline_comparison_cannot_produce_a_winner() {
-        let r = run(&Campaign { rounds: 3, ..campaign(vec![KernelVariant { format: Format::Q4_0, threads: 1, rows_per_task: 32 }], 64, 64) });
-        assert!(r.trials.is_empty(), "a candidate identical to the baseline is not a candidate");
+        let r = run(&Campaign {
+            rounds: 3,
+            ..campaign(
+                vec![KernelVariant {
+                    format: Format::Q4_0,
+                    threads: 1,
+                    rows_per_task: 32,
+                }],
+                64,
+                64,
+            )
+        });
+        assert!(
+            r.trials.is_empty(),
+            "a candidate identical to the baseline is not a candidate"
+        );
         assert!(r.winner.is_none());
     }
 
@@ -347,9 +518,17 @@ mod tests {
         let s = default_space(Format::Q4_0, &[Format::Q8_0], 8);
         assert!(s.iter().any(|v| v.format == Format::Q8_0 && v.threads == 8));
         assert!(s.iter().any(|v| v.threads == 1 && v.rows_per_task == 8));
-        assert_eq!(s.len(), 2 * 4 * 3, "2 formats × threads {{1,2,4,8}} × 3 granularities");
+        assert_eq!(
+            s.len(),
+            2 * 4 * 3,
+            "2 formats × threads {{1,2,4,8}} × 3 granularities"
+        );
         let uniq: std::collections::HashSet<_> = s.iter().collect();
         assert_eq!(uniq.len(), s.len());
-        assert!(default_space(Format::F16, &[], 1).iter().all(|v| v.threads == 1));
+        assert!(
+            default_space(Format::F16, &[], 1)
+                .iter()
+                .all(|v| v.threads == 1)
+        );
     }
 }

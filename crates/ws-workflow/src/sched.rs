@@ -81,7 +81,11 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(policy: Policy, cost: CostModel, limits: Limits) -> Self {
-        Scheduler { policy, cost, limits }
+        Scheduler {
+            policy,
+            cost,
+            limits,
+        }
     }
 
     /// Decides admissions and the per-sequence prompt budget for the next
@@ -96,11 +100,17 @@ impl Scheduler {
         if self.policy == Policy::SloAware {
             order.sort_by(|a, b| {
                 let (ra, rb) = (&waiting[*a], &waiting[*b]);
-                (ra.class as u8).cmp(&(rb.class as u8)).then(ra.arrival_s.total_cmp(&rb.arrival_s))
+                (ra.class as u8)
+                    .cmp(&(rb.class as u8))
+                    .then(ra.arrival_s.total_cmp(&rb.arrival_s))
             });
         }
         // The naive policy handles one prompt at a time, entirely.
-        let admit_cap = if self.policy == Policy::WholePrefill { free.min(1) } else { free };
+        let admit_cap = if self.policy == Policy::WholePrefill {
+            free.min(1)
+        } else {
+            free
+        };
         plan.admit = order.iter().copied().take(admit_cap).collect();
 
         // prompt budget for this iteration
@@ -108,14 +118,18 @@ impl Scheduler {
             Policy::WholePrefill => u32::MAX,
             Policy::Chunked { chunk } => chunk,
             Policy::SloAware => {
-                let headroom = self.limits.itl_target_s - self.cost.base_s - self.cost.per_decode_s * decoding as f64;
+                let headroom = self.limits.itl_target_s
+                    - self.cost.base_s
+                    - self.cost.per_decode_s * decoding as f64;
                 // always make *some* progress, or a saturated engine would never finish a prompt
                 ((headroom / self.cost.per_prefill_token_s).floor().max(16.0)) as u32
             }
         };
         let mut left = budget;
         // sequences already prefilling, interactive first under SLO-aware
-        let mut prefilling: Vec<usize> = (0..running.len()).filter(|i| running[*i].prompt_left > 0).collect();
+        let mut prefilling: Vec<usize> = (0..running.len())
+            .filter(|i| running[*i].prompt_left > 0)
+            .collect();
         if self.policy == Policy::SloAware {
             prefilling.sort_by_key(|i| running[*i].req.class as u8);
         }
@@ -188,12 +202,21 @@ pub fn simulate(sched: &Scheduler, requests: &[Request]) -> Metrics {
             by_plan.push(admitted[pos].clone());
         }
         for r in by_plan {
-            running.push(Seq { prompt_left: r.prompt_tokens, output_left: r.output_tokens, admitted_s: t, req: r });
+            running.push(Seq {
+                prompt_left: r.prompt_tokens,
+                output_left: r.output_tokens,
+                admitted_s: t,
+                req: r,
+            });
         }
 
-        let decoding: Vec<usize> = (0..running.len()).filter(|i| running[*i].prompt_left == 0).collect();
+        let decoding: Vec<usize> = (0..running.len())
+            .filter(|i| running[*i].prompt_left == 0)
+            .collect();
         let prefill_tokens: u32 = plan.prefill.iter().map(|(_, n)| *n).sum();
-        let dt = sched.cost.base_s + sched.cost.per_decode_s * decoding.len() as f64 + sched.cost.per_prefill_token_s * prefill_tokens as f64;
+        let dt = sched.cost.base_s
+            + sched.cost.per_decode_s * decoding.len() as f64
+            + sched.cost.per_prefill_token_s * prefill_tokens as f64;
         t += dt;
 
         let mut finished = Vec::new();
@@ -215,7 +238,11 @@ pub fn simulate(sched: &Scheduler, requests: &[Request]) -> Metrics {
             s.prompt_left -= n;
             if s.prompt_left == 0 && s.output_left > 0 {
                 let ttft = t - s.req.arrival_s;
-                if s.req.class == Class::Interactive { ttft_i.push(ttft) } else { ttft_b.push(ttft) }
+                if s.req.class == Class::Interactive {
+                    ttft_i.push(ttft)
+                } else {
+                    ttft_b.push(ttft)
+                }
                 last_token.insert(s.req.id, t);
                 s.output_left -= 1;
                 tokens += 1;
@@ -231,8 +258,24 @@ pub fn simulate(sched: &Scheduler, requests: &[Request]) -> Metrics {
             completed += 1;
         }
     }
-    let slo = if ttft_i.is_empty() { 1.0 } else { ttft_i.iter().filter(|x| **x <= sched.limits.ttft_slo_s).count() as f64 / ttft_i.len() as f64 };
-    Metrics { completed, makespan_s: t, tokens_per_s: tokens as f64 / t.max(1e-9), ttft_interactive: summarize(&ttft_i), ttft_batch: summarize(&ttft_b), itl: summarize(&itl), slo_attainment: slo }
+    let slo = if ttft_i.is_empty() {
+        1.0
+    } else {
+        ttft_i
+            .iter()
+            .filter(|x| **x <= sched.limits.ttft_slo_s)
+            .count() as f64
+            / ttft_i.len() as f64
+    };
+    Metrics {
+        completed,
+        makespan_s: t,
+        tokens_per_s: tokens as f64 / t.max(1e-9),
+        ttft_interactive: summarize(&ttft_i),
+        ttft_batch: summarize(&ttft_b),
+        itl: summarize(&itl),
+        slo_attainment: slo,
+    }
 }
 
 #[cfg(test)]
@@ -241,7 +284,19 @@ mod tests {
     use ws_telemetry::stats::Rng;
 
     fn sched(p: Policy) -> Scheduler {
-        Scheduler::new(p, CostModel { base_s: 0.020, per_decode_s: 0.0004, per_prefill_token_s: 0.0002 }, Limits { max_seqs: 32, itl_target_s: 0.050, ttft_slo_s: 1.0 })
+        Scheduler::new(
+            p,
+            CostModel {
+                base_s: 0.020,
+                per_decode_s: 0.0004,
+                per_prefill_token_s: 0.0002,
+            },
+            Limits {
+                max_seqs: 32,
+                itl_target_s: 0.050,
+                ttft_slo_s: 1.0,
+            },
+        )
     }
 
     /// Steady chat traffic with the occasional 16k-token document.
@@ -252,7 +307,21 @@ mod tests {
             let id = k;
             let arrival = k as f64 * 0.25;
             let long = k % 15 == 7;
-            v.push(Request { id, arrival_s: arrival, prompt_tokens: if long { 16_000 } else { 200 + rng.below(300) as u32 }, output_tokens: 60 + rng.below(80) as u32, class: if long { Class::Batch } else { Class::Interactive } });
+            v.push(Request {
+                id,
+                arrival_s: arrival,
+                prompt_tokens: if long {
+                    16_000
+                } else {
+                    200 + rng.below(300) as u32
+                },
+                output_tokens: 60 + rng.below(80) as u32,
+                class: if long {
+                    Class::Batch
+                } else {
+                    Class::Interactive
+                },
+            });
         }
         v
     }
@@ -261,10 +330,17 @@ mod tests {
     fn every_policy_completes_every_request_and_conserves_tokens() {
         let w = mixed_workload();
         let total: u64 = w.iter().map(|r| r.output_tokens as u64).sum();
-        for p in [Policy::WholePrefill, Policy::Chunked { chunk: 512 }, Policy::SloAware] {
+        for p in [
+            Policy::WholePrefill,
+            Policy::Chunked { chunk: 512 },
+            Policy::SloAware,
+        ] {
             let m = simulate(&sched(p), &w);
             assert_eq!(m.completed, w.len(), "{p:?}");
-            assert!((m.tokens_per_s * m.makespan_s - total as f64).abs() < 1.0, "{p:?}: tokens must be conserved");
+            assert!(
+                (m.tokens_per_s * m.makespan_s - total as f64).abs() < 1.0,
+                "{p:?}: tokens must be conserved"
+            );
             assert!(m.ttft_interactive.n > 0 && m.itl.n > 0);
         }
     }
@@ -276,12 +352,20 @@ mod tests {
         let chunked = simulate(&sched(Policy::Chunked { chunk: 512 }), &w);
         // a 16k-token prompt costs ~3.2 s of compute; whole-prefill freezes every other stream for it
         assert!(naive.itl.p99 > 3.0, "{:?}", naive.itl);
-        assert!(chunked.itl.p99 < naive.itl.p99 / 5.0, "chunked p99 {} vs naive {}", chunked.itl.p99, naive.itl.p99);
+        assert!(
+            chunked.itl.p99 < naive.itl.p99 / 5.0,
+            "chunked p99 {} vs naive {}",
+            chunked.itl.p99,
+            naive.itl.p99
+        );
         // Chunking smooths *running* streams. It does not fix time-to-first-token:
         // FCFS keeps the long prompt at the head of the queue, so new chat
         // requests still wait behind it. Only SLO-aware ordering does (see the
         // next test).
-        assert!(chunked.tokens_per_s >= naive.tokens_per_s * 0.9, "chunking must not cost meaningful throughput");
+        assert!(
+            chunked.tokens_per_s >= naive.tokens_per_s * 0.9,
+            "chunking must not cost meaningful throughput"
+        );
     }
 
     #[test]
@@ -289,13 +373,32 @@ mod tests {
         // a burst of large batch prompts arrives together with chat traffic
         let mut w = mixed_workload();
         for k in 0..20u32 {
-            w.push(Request { id: 1000 + k, arrival_s: 5.0 + k as f64 * 0.05, prompt_tokens: 8_000, output_tokens: 40, class: Class::Batch });
+            w.push(Request {
+                id: 1000 + k,
+                arrival_s: 5.0 + k as f64 * 0.05,
+                prompt_tokens: 8_000,
+                output_tokens: 40,
+                class: Class::Batch,
+            });
         }
         let chunked = simulate(&sched(Policy::Chunked { chunk: 2048 }), &w);
         let slo = simulate(&sched(Policy::SloAware), &w);
-        assert!(slo.ttft_interactive.p95 < chunked.ttft_interactive.p95 * 0.8, "slo-aware p95 TTFT {:.2}s vs chunked {:.2}s", slo.ttft_interactive.p95, chunked.ttft_interactive.p95);
-        assert!(slo.slo_attainment > chunked.slo_attainment, "{} vs {}", slo.slo_attainment, chunked.slo_attainment);
-        assert!(slo.itl.p95 <= chunked.itl.p95 * 1.05, "and no worse for streaming latency");
+        assert!(
+            slo.ttft_interactive.p95 < chunked.ttft_interactive.p95 * 0.8,
+            "slo-aware p95 TTFT {:.2}s vs chunked {:.2}s",
+            slo.ttft_interactive.p95,
+            chunked.ttft_interactive.p95
+        );
+        assert!(
+            slo.slo_attainment > chunked.slo_attainment,
+            "{} vs {}",
+            slo.slo_attainment,
+            chunked.slo_attainment
+        );
+        assert!(
+            slo.itl.p95 <= chunked.itl.p95 * 1.05,
+            "and no worse for streaming latency"
+        );
         assert_eq!(slo.completed, w.len(), "batch work still finishes");
     }
 
@@ -303,23 +406,76 @@ mod tests {
     fn memory_limits_cap_concurrency() {
         let mut s = sched(Policy::Chunked { chunk: 512 });
         s.limits.max_seqs = 4;
-        let reqs: Vec<Request> = (0..20).map(|i| Request { id: i, arrival_s: 0.0, prompt_tokens: 100, output_tokens: 30, class: Class::Interactive }).collect();
+        let reqs: Vec<Request> = (0..20)
+            .map(|i| Request {
+                id: i,
+                arrival_s: 0.0,
+                prompt_tokens: 100,
+                output_tokens: 30,
+                class: Class::Interactive,
+            })
+            .collect();
         let waiting = reqs.clone();
-        let running: Vec<Seq> = (0..3).map(|i| Seq { req: reqs[i].clone(), prompt_left: 0, output_left: 10, admitted_s: 0.0 }).collect();
+        let running: Vec<Seq> = (0..3)
+            .map(|i| Seq {
+                req: reqs[i].clone(),
+                prompt_left: 0,
+                output_left: 10,
+                admitted_s: 0.0,
+            })
+            .collect();
         let p = s.plan(&waiting[3..], &running);
         assert_eq!(p.admit.len(), 1, "only one slot is free");
-        let full: Vec<Seq> = (0..4).map(|i| Seq { req: reqs[i].clone(), prompt_left: 0, output_left: 10, admitted_s: 0.0 }).collect();
+        let full: Vec<Seq> = (0..4)
+            .map(|i| Seq {
+                req: reqs[i].clone(),
+                prompt_left: 0,
+                output_left: 10,
+                admitted_s: 0.0,
+            })
+            .collect();
         assert!(s.plan(&waiting[4..], &full).admit.is_empty());
-        assert_eq!(simulate(&s, &reqs).completed, 20, "queued requests are served as slots free up");
+        assert_eq!(
+            simulate(&s, &reqs).completed,
+            20,
+            "queued requests are served as slots free up"
+        );
     }
 
     #[test]
     fn slo_aware_budget_adapts_to_decode_load_but_always_progresses() {
         let s = sched(Policy::SloAware);
-        let req = |id| Request { id, arrival_s: 0.0, prompt_tokens: 5000, output_tokens: 10, class: Class::Batch };
-        let mk = |n_dec: usize| -> Vec<Seq> { (0..n_dec).map(|i| Seq { req: req(i as u32), prompt_left: 0, output_left: 5, admitted_s: 0.0 }).collect() };
-        let budget = |n_dec: usize| s.plan(&[req(99)], &mk(n_dec)).prefill.iter().map(|(_, n)| *n).sum::<u32>();
-        assert!(budget(0) > budget(16), "more decoders → less room for prompt work");
-        assert!(budget(31) >= 16, "even a saturated engine makes progress on prompts");
+        let req = |id| Request {
+            id,
+            arrival_s: 0.0,
+            prompt_tokens: 5000,
+            output_tokens: 10,
+            class: Class::Batch,
+        };
+        let mk = |n_dec: usize| -> Vec<Seq> {
+            (0..n_dec)
+                .map(|i| Seq {
+                    req: req(i as u32),
+                    prompt_left: 0,
+                    output_left: 5,
+                    admitted_s: 0.0,
+                })
+                .collect()
+        };
+        let budget = |n_dec: usize| {
+            s.plan(&[req(99)], &mk(n_dec))
+                .prefill
+                .iter()
+                .map(|(_, n)| *n)
+                .sum::<u32>()
+        };
+        assert!(
+            budget(0) > budget(16),
+            "more decoders → less room for prompt work"
+        );
+        assert!(
+            budget(31) >= 16,
+            "even a saturated engine makes progress on prompts"
+        );
     }
 }

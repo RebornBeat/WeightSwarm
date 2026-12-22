@@ -48,7 +48,9 @@ impl std::fmt::Display for PartitionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PartitionError::NoDevices => write!(f, "no GPUs available"),
-            PartitionError::DoesNotFit => write!(f, "the model does not fit in the combined GPU memory"),
+            PartitionError::DoesNotFit => {
+                write!(f, "the model does not fit in the combined GPU memory")
+            }
         }
     }
 }
@@ -58,7 +60,12 @@ impl std::error::Error for PartitionError {}
 /// by link adjacency first, see `topology::GpuTopology::best_group`).
 /// `boundary_s` is the activation-transfer time at each stage boundary.
 /// `reserve_bytes` is held back per device for activations and workspace.
-pub fn partition(layers: &[LayerCost], devices: &[GpuSlot], boundary_s: f64, reserve_bytes: u64) -> Result<Partition, PartitionError> {
+pub fn partition(
+    layers: &[LayerCost],
+    devices: &[GpuSlot],
+    boundary_s: f64,
+    reserve_bytes: u64,
+) -> Result<Partition, PartitionError> {
     if devices.is_empty() {
         return Err(PartitionError::NoDevices);
     }
@@ -118,13 +125,21 @@ pub fn partition(layers: &[LayerCost], devices: &[GpuSlot], boundary_s: f64, res
         let k = cut[j][i];
         if k < i {
             let t = stage(j - 1, k, i).expect("feasible by construction");
-            stages.push(Stage { device: j - 1, layers: k..i, bytes: pre_bytes[i] - pre_bytes[k], time_s: t });
+            stages.push(Stage {
+                device: j - 1,
+                layers: k..i,
+                bytes: pre_bytes[i] - pre_bytes[k],
+                time_s: t,
+            });
         }
         i = k;
         j -= 1;
     }
     stages.reverse();
-    Ok(Partition { stages, bottleneck_s: best[d][n] })
+    Ok(Partition {
+        stages,
+        bottleneck_s: best[d][n],
+    })
 }
 
 #[cfg(test)]
@@ -132,15 +147,32 @@ mod tests {
     use super::*;
 
     fn layers(n: usize, bytes: u64, t: f64) -> Vec<LayerCost> {
-        vec![LayerCost { weight_bytes: bytes, kv_bytes: 0, time_s: t }; n]
+        vec![
+            LayerCost {
+                weight_bytes: bytes,
+                kv_bytes: 0,
+                time_s: t
+            };
+            n
+        ]
     }
     fn gpu(mem: u64, speed: f64) -> GpuSlot {
-        GpuSlot { name: format!("gpu-{mem}-{speed}"), mem_bytes: mem, speed }
+        GpuSlot {
+            name: format!("gpu-{mem}-{speed}"),
+            mem_bytes: mem,
+            speed,
+        }
     }
 
     #[test]
     fn identical_gpus_split_evenly() {
-        let p = partition(&layers(32, 1 << 30, 0.001), &[gpu(40 << 30, 1.0), gpu(40 << 30, 1.0)], 0.0, 0).unwrap();
+        let p = partition(
+            &layers(32, 1 << 30, 0.001),
+            &[gpu(40 << 30, 1.0), gpu(40 << 30, 1.0)],
+            0.0,
+            0,
+        )
+        .unwrap();
         assert_eq!(p.stages.len(), 2);
         assert_eq!(p.stages[0].layers.len(), 16);
         assert!((p.bottleneck_s - 0.016).abs() < 1e-9);
@@ -148,18 +180,48 @@ mod tests {
 
     #[test]
     fn a_model_that_fits_one_gpu_stays_on_one_when_transfers_cost() {
-        let p = partition(&layers(10, 1 << 30, 0.001), &[gpu(40 << 30, 1.0), gpu(40 << 30, 1.0)], 0.02, 0).unwrap();
-        assert_eq!(p.stages.len(), 1, "splitting would add a 20 ms hop for a 5 ms gain");
+        let p = partition(
+            &layers(10, 1 << 30, 0.001),
+            &[gpu(40 << 30, 1.0), gpu(40 << 30, 1.0)],
+            0.02,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            p.stages.len(),
+            1,
+            "splitting would add a 20 ms hop for a 5 ms gain"
+        );
         assert_eq!(p.stages[0].layers, 0..10);
     }
 
     #[test]
     fn faster_devices_take_more_layers_and_memory_is_respected() {
-        let p = partition(&layers(30, 1 << 30, 0.001), &[gpu(40 << 30, 2.0), gpu(40 << 30, 1.0)], 0.0, 0).unwrap();
-        assert!(p.stages[0].layers.len() > p.stages[1].layers.len(), "{:?}", p.stages);
+        let p = partition(
+            &layers(30, 1 << 30, 0.001),
+            &[gpu(40 << 30, 2.0), gpu(40 << 30, 1.0)],
+            0.0,
+            0,
+        )
+        .unwrap();
+        assert!(
+            p.stages[0].layers.len() > p.stages[1].layers.len(),
+            "{:?}",
+            p.stages
+        );
         // a small-memory fast card cannot take its fair share
-        let p = partition(&layers(30, 1 << 30, 0.001), &[gpu(8 << 30, 4.0), gpu(40 << 30, 1.0)], 0.0, 0).unwrap();
-        assert!(p.stages.iter().all(|s| s.bytes <= devices_mem(&p, s.device)));
+        let p = partition(
+            &layers(30, 1 << 30, 0.001),
+            &[gpu(8 << 30, 4.0), gpu(40 << 30, 1.0)],
+            0.0,
+            0,
+        )
+        .unwrap();
+        assert!(
+            p.stages
+                .iter()
+                .all(|s| s.bytes <= devices_mem(&p, s.device))
+        );
         fn devices_mem(_: &Partition, d: usize) -> u64 {
             if d == 0 { 8 << 30 } else { 40 << 30 }
         }
@@ -168,7 +230,14 @@ mod tests {
 
     #[test]
     fn it_matches_brute_force_on_small_cases() {
-        let ls: Vec<LayerCost> = [3, 1, 4, 1, 5, 9, 2, 6].iter().map(|t| LayerCost { weight_bytes: 1, kv_bytes: 0, time_s: *t as f64 }).collect();
+        let ls: Vec<LayerCost> = [3, 1, 4, 1, 5, 9, 2, 6]
+            .iter()
+            .map(|t| LayerCost {
+                weight_bytes: 1,
+                kv_bytes: 0,
+                time_s: *t as f64,
+            })
+            .collect();
         let devs = [gpu(100, 1.0), gpu(100, 1.5), gpu(100, 0.8)];
         let got = partition(&ls, &devs, 0.5, 0).unwrap().bottleneck_s;
         // brute force over all cut pairs (stages may be empty)
@@ -181,7 +250,9 @@ mod tests {
                     if w[0] == w[1] {
                         continue;
                     }
-                    let t: f64 = ls[w[0]..w[1]].iter().map(|l| l.time_s).sum::<f64>() / devs[j].speed + if w[1] < 8 { 0.5 } else { 0.0 };
+                    let t: f64 = ls[w[0]..w[1]].iter().map(|l| l.time_s).sum::<f64>()
+                        / devs[j].speed
+                        + if w[1] < 8 { 0.5 } else { 0.0 };
                     worst = worst.max(t);
                 }
                 best = best.min(worst);
@@ -192,10 +263,29 @@ mod tests {
 
     #[test]
     fn errors_are_reported() {
-        assert_eq!(partition(&layers(4, 1, 1.0), &[], 0.0, 0), Err(PartitionError::NoDevices));
-        assert_eq!(partition(&layers(5, 10 << 30, 1.0), &[gpu(24 << 30, 1.0), gpu(24 << 30, 1.0)], 0.0, 0), Err(PartitionError::DoesNotFit));
+        assert_eq!(
+            partition(&layers(4, 1, 1.0), &[], 0.0, 0),
+            Err(PartitionError::NoDevices)
+        );
+        assert_eq!(
+            partition(
+                &layers(5, 10 << 30, 1.0),
+                &[gpu(24 << 30, 1.0), gpu(24 << 30, 1.0)],
+                0.0,
+                0
+            ),
+            Err(PartitionError::DoesNotFit)
+        );
         // the per-device reserve counts
         assert!(partition(&layers(2, 12 << 30, 1.0), &[gpu(24 << 30, 1.0)], 0.0, 0).is_ok());
-        assert!(partition(&layers(2, 12 << 30, 1.0), &[gpu(24 << 30, 1.0)], 0.0, 1 << 30).is_err());
+        assert!(
+            partition(
+                &layers(2, 12 << 30, 1.0),
+                &[gpu(24 << 30, 1.0)],
+                0.0,
+                1 << 30
+            )
+            .is_err()
+        );
     }
 }

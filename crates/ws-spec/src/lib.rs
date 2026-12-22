@@ -2,6 +2,7 @@
 
 pub mod adaptive;
 pub mod draft;
+pub mod lookahead;
 pub mod portfolio;
 pub mod verify;
 

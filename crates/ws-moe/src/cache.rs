@@ -53,7 +53,11 @@ pub struct CacheStats {
 impl CacheStats {
     pub fn hit_rate(&self) -> f64 {
         let t = self.hits + self.misses;
-        if t == 0 { 0.0 } else { self.hits as f64 / t as f64 }
+        if t == 0 {
+            0.0
+        } else {
+            self.hits as f64 / t as f64
+        }
     }
 }
 
@@ -79,7 +83,16 @@ pub struct ExpertCache<V> {
 
 impl<V> ExpertCache<V> {
     pub fn new(budget: u64) -> Self {
-        ExpertCache { budget, used: 0, inflation: 0.0, map: HashMap::new(), order: BTreeSet::new(), stats: CacheStats::default(), seq: 0, ops_since_aging: 0 }
+        ExpertCache {
+            budget,
+            used: 0,
+            inflation: 0.0,
+            map: HashMap::new(),
+            order: BTreeSet::new(),
+            stats: CacheStats::default(),
+            seq: 0,
+            ops_since_aging: 0,
+        }
     }
 
     pub fn contains(&self, k: &ExpertKey) -> bool {
@@ -98,12 +111,17 @@ impl<V> ExpertCache<V> {
         self.budget
     }
     pub fn stats(&self) -> CacheStats {
-        CacheStats { used_bytes: self.used, ..self.stats }
+        CacheStats {
+            used_bytes: self.used,
+            ..self.stats
+        }
     }
 
     fn reprioritise(&mut self, k: ExpertKey, freq: f64) {
         self.seq += 1;
-        let Some(e) = self.map.get_mut(&k) else { return };
+        let Some(e) = self.map.get_mut(&k) else {
+            return;
+        };
         self.order.remove(&(Prio(e.prio), e.seq, k));
         e.freq = freq;
         e.seq = self.seq;
@@ -148,7 +166,14 @@ impl<V> ExpertCache<V> {
 
     /// Inserts `value` of `bytes`, whose miss would cost `cost` seconds.
     /// `freq_hint` seeds the frequency (e.g. a predictor's confidence).
-    pub fn insert(&mut self, k: ExpertKey, value: V, bytes: u64, cost: f64, freq_hint: f64) -> Insert<V> {
+    pub fn insert(
+        &mut self,
+        k: ExpertKey,
+        value: V,
+        bytes: u64,
+        cost: f64,
+        freq_hint: f64,
+    ) -> Insert<V> {
         self.maybe_age();
         if self.map.contains_key(&k) {
             return Insert::AlreadyPresent;
@@ -195,7 +220,18 @@ impl<V> ExpertCache<V> {
         self.used += bytes;
         self.seq += 1;
         self.order.insert((Prio(prio), self.seq, k));
-        self.map.insert(k, Entry { value, bytes, freq, cost, prio, seq: self.seq, pins: 0 });
+        self.map.insert(
+            k,
+            Entry {
+                value,
+                bytes,
+                freq,
+                cost,
+                prio,
+                seq: self.seq,
+                pins: 0,
+            },
+        );
         self.stats.admitted += 1;
         Insert::Admitted(evicted)
     }
@@ -249,7 +285,9 @@ mod tests {
         }
         // a high-value newcomer displaces the lone cold entry (0,1)
         match c.insert(k(0, 3), 3, 100, 5.0, 3.0) {
-            Insert::Admitted(ev) => assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), vec![k(0, 1)]),
+            Insert::Admitted(ev) => {
+                assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), vec![k(0, 1)])
+            }
             other => panic!("{other:?}"),
         }
         assert!(c.used_bytes() <= 300);
@@ -262,11 +300,23 @@ mod tests {
         c.insert(k(0, 0), (), 100, 10.0, 5.0);
         c.insert(k(0, 1), (), 100, 10.0, 5.0);
         let before = c.stats();
-        assert!(matches!(c.insert(k(1, 0), (), 100, 0.01, 1.0), Insert::Rejected(())));
+        assert!(matches!(
+            c.insert(k(1, 0), (), 100, 0.01, 1.0),
+            Insert::Rejected(())
+        ));
         assert_eq!(c.stats().rejected, before.rejected + 1);
-        assert!(c.contains(&k(0, 0)) && c.contains(&k(0, 1)), "rejection must not evict anything");
-        assert!(matches!(c.insert(k(0, 0), (), 100, 1.0, 1.0), Insert::AlreadyPresent));
-        assert!(matches!(c.insert(k(9, 9), (), 1000, 1.0, 1.0), Insert::Rejected(())), "bigger than the whole cache");
+        assert!(
+            c.contains(&k(0, 0)) && c.contains(&k(0, 1)),
+            "rejection must not evict anything"
+        );
+        assert!(matches!(
+            c.insert(k(0, 0), (), 100, 1.0, 1.0),
+            Insert::AlreadyPresent
+        ));
+        assert!(
+            matches!(c.insert(k(9, 9), (), 1000, 1.0, 1.0), Insert::Rejected(())),
+            "bigger than the whole cache"
+        );
     }
 
     #[test]
@@ -277,10 +327,16 @@ mod tests {
         assert!(c.pin(&k(0, 0)));
         assert!(!c.pin(&k(5, 5)));
         // (0,0) is the obvious victim but is pinned, and (0,1) outranks the newcomer
-        assert!(matches!(c.insert(k(1, 0), (), 100, 1.0, 1.0), Insert::Rejected(())));
+        assert!(matches!(
+            c.insert(k(1, 0), (), 100, 1.0, 1.0),
+            Insert::Rejected(())
+        ));
         assert!(c.contains(&k(0, 0)));
         c.unpin(&k(0, 0));
-        assert!(matches!(c.insert(k(1, 0), (), 100, 1.0, 1.0), Insert::Admitted(_)));
+        assert!(matches!(
+            c.insert(k(1, 0), (), 100, 1.0, 1.0),
+            Insert::Admitted(_)
+        ));
         assert!(!c.contains(&k(0, 0)));
     }
 

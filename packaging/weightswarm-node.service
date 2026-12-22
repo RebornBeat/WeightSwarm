@@ -1,0 +1,38 @@
+# WeightSwarm swarm node. Install to /etc/systemd/system/, then:
+#   sudo useradd --system --home /var/lib/weightswarm --shell /usr/sbin/nologin weightswarm
+#   sudo install -d -o weightswarm -g weightswarm /var/lib/weightswarm
+#   sudo systemctl daemon-reload && sudo systemctl enable --now weightswarm-node
+# Seeds and other options go in /etc/weightswarm/node.env (WEIGHTSWARM_NODE_ARGS="--seed <id>@host:7447").
+[Unit]
+Description=WeightSwarm node (content-addressed weight streaming)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=weightswarm
+Group=weightswarm
+EnvironmentFile=-/etc/weightswarm/node.env
+ExecStart=/usr/local/bin/weightswarm --home /var/lib/weightswarm node --listen 0.0.0.0:7447 $WEIGHTSWARM_NODE_ARGS
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# hardening: the node needs the network and its own store directory, nothing else
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/weightswarm
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

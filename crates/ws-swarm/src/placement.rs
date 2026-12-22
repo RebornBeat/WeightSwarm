@@ -29,13 +29,21 @@ fn score(chunk: &ObjectId, slot: u32, node: &Candidate) -> f64 {
 }
 
 fn top(chunk: &ObjectId, slot: u32, nodes: &[Candidate], r: usize) -> Vec<NodeId> {
-    let mut v: Vec<(f64, NodeId)> = nodes.iter().map(|c| (score(chunk, slot, c), c.id)).collect();
+    let mut v: Vec<(f64, NodeId)> = nodes
+        .iter()
+        .map(|c| (score(chunk, slot, c), c.id))
+        .collect();
     v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     v.into_iter().take(r).map(|x| x.1).collect()
 }
 
 /// The `r` nodes that should hold fragment `index` of `chunk`.
-pub fn holders_of_fragment(chunk: &ObjectId, index: u16, nodes: &[Candidate], r: usize) -> Vec<NodeId> {
+pub fn holders_of_fragment(
+    chunk: &ObjectId,
+    index: u16,
+    nodes: &[Candidate],
+    r: usize,
+) -> Vec<NodeId> {
     top(chunk, index as u32, nodes, r)
 }
 
@@ -45,8 +53,16 @@ pub fn holders_of_whole(chunk: &ObjectId, nodes: &[Candidate], r: usize) -> Vec<
 }
 
 /// The fragment indexes `me` is responsible for.
-pub fn fragments_for(me: &NodeId, chunk: &ObjectId, params: Params, nodes: &[Candidate], r: usize) -> Vec<u16> {
-    (0..params.n).filter(|i| holders_of_fragment(chunk, *i, nodes, r).contains(me)).collect()
+pub fn fragments_for(
+    me: &NodeId,
+    chunk: &ObjectId,
+    params: Params,
+    nodes: &[Candidate],
+    r: usize,
+) -> Vec<u16> {
+    (0..params.n)
+        .filter(|i| holders_of_fragment(chunk, *i, nodes, r).contains(me))
+        .collect()
 }
 
 /// Assigns every fragment of a chunk to `r` distinct nodes, never giving one
@@ -55,7 +71,13 @@ pub fn fragments_for(me: &NodeId, chunk: &ObjectId, params: Params, nodes: &[Can
 /// computes the same assignment from the same candidate set. If the cap
 /// cannot be honoured (too few candidates) it is relaxed rather than leaving
 /// fragments unplaced.
-pub fn assign_fragments(chunk: &ObjectId, params: Params, nodes: &[Candidate], r: usize, max_per_node: usize) -> Vec<Vec<NodeId>> {
+pub fn assign_fragments(
+    chunk: &ObjectId,
+    params: Params,
+    nodes: &[Candidate],
+    r: usize,
+    max_per_node: usize,
+) -> Vec<Vec<NodeId>> {
     let r = r.max(1).min(nodes.len().max(1));
     let mut cap = max_per_node.max(1);
     while nodes.len() * cap < params.n as usize * r {
@@ -64,7 +86,10 @@ pub fn assign_fragments(chunk: &ObjectId, params: Params, nodes: &[Candidate], r
     let mut load: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(params.n as usize);
     for i in 0..params.n {
-        let mut ranked: Vec<(f64, NodeId)> = nodes.iter().map(|c| (score(chunk, i as u32, c), c.id)).collect();
+        let mut ranked: Vec<(f64, NodeId)> = nodes
+            .iter()
+            .map(|c| (score(chunk, i as u32, c), c.id))
+            .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut chosen = Vec::with_capacity(r);
         for (_, id) in ranked {
@@ -86,7 +111,12 @@ mod tests {
     use super::*;
 
     fn cands(n: u8, weight: impl Fn(u8) -> f64) -> Vec<Candidate> {
-        (0..n).map(|i| Candidate { id: NodeId([i; 32]), weight: weight(i) }).collect()
+        (0..n)
+            .map(|i| Candidate {
+                id: NodeId([i; 32]),
+                weight: weight(i),
+            })
+            .collect()
     }
 
     #[test]
@@ -165,7 +195,11 @@ mod tests {
                 *load.entry(holders[0]).or_default() += 1;
             }
             assert!(load.values().all(|l| *l <= 3), "{load:?}");
-            assert_eq!(a, assign_fragments(&chunk, params, &c, 1, 3), "must be deterministic");
+            assert_eq!(
+                a,
+                assign_fragments(&chunk, params, &c, 1, 3),
+                "must be deterministic"
+            );
         }
         // replicas land on distinct nodes
         let a = assign_fragments(&ObjectId::of(b"r"), params, &c, 3, 6);
@@ -184,7 +218,10 @@ mod tests {
         let c = cands(8, |_| 1.0);
         let chunk = ObjectId::of(b"part");
         let params = Params::new(4, 12).unwrap();
-        let mut all: Vec<u16> = c.iter().flat_map(|n| fragments_for(&n.id, &chunk, params, &c, 1)).collect();
+        let mut all: Vec<u16> = c
+            .iter()
+            .flat_map(|n| fragments_for(&n.id, &chunk, params, &c, 1))
+            .collect();
         all.sort_unstable();
         assert_eq!(all, (0..12).collect::<Vec<u16>>());
     }

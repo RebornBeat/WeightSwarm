@@ -7,20 +7,26 @@
 //! exact speculative sampling. It is a real engine — small and unfused, not
 //! a replacement for GPU runtimes.
 
-#![allow(clippy::chunks_exact_to_as_chunks)]
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 
 pub mod batch;
 pub mod chat;
 pub mod config;
+pub mod dflash;
 pub mod engine;
 pub mod gguf;
 pub mod json;
 pub mod kv;
 pub mod loader;
 pub mod lora;
+pub mod mamba;
 pub mod matrix;
+pub mod medusa;
+pub mod metrics;
 pub mod model;
+pub mod mtp;
 pub mod ops;
+pub mod precision;
 pub mod sampler;
 pub mod server;
 #[cfg(any(test, feature = "testing"))]
@@ -31,7 +37,9 @@ pub use config::Config;
 pub use engine::{Engine, GenParams, Stats};
 pub use kv::{KvCache, KvFormat};
 pub use matrix::Matrix;
-pub use model::{Expert, ExpertSource, Ffn, Model, MoeFfn, ResidentExperts, SharedExpert, Slot, Want};
+pub use model::{
+    Expert, ExpertSource, Ffn, Model, MoeFfn, ResidentExperts, SharedExpert, Slot, Want,
+};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;
 

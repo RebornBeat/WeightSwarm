@@ -153,7 +153,10 @@ impl Manifest {
                 sum += c.len as u64;
             }
             if sum != f.size {
-                return bad(format!("file '{}' chunk lengths sum to {sum}, size is {}", f.path, f.size));
+                return bad(format!(
+                    "file '{}' chunk lengths sum to {sum}, size is {}",
+                    f.path, f.size
+                ));
             }
         }
         let mut names = HashSet::new();
@@ -162,7 +165,10 @@ impl Manifest {
                 return bad(format!("duplicate tensor '{}'", t.name));
             }
             let Some(f) = self.files.get(t.file as usize) else {
-                return bad(format!("tensor '{}' references missing file {}", t.name, t.file));
+                return bad(format!(
+                    "tensor '{}' references missing file {}",
+                    t.name, t.file
+                ));
             };
             match t.offset.checked_add(t.len) {
                 Some(end) if end <= f.size => {}
@@ -176,7 +182,11 @@ impl Manifest {
 /// Rejects absolute paths, `..`, empty components, backslashes and NULs so a
 /// hostile manifest cannot escape the export directory.
 pub fn validate_rel_path(p: &str) -> Result<()> {
-    let bad = |why: &str| Err(Error::InvalidManifest(format!("illegal file path '{p}': {why}")));
+    let bad = |why: &str| {
+        Err(Error::InvalidManifest(format!(
+            "illegal file path '{p}': {why}"
+        )))
+    };
     if p.is_empty() {
         return bad("empty");
     }
@@ -187,7 +197,8 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
         if comp.is_empty() || comp == "." || comp == ".." {
             return bad("contains an empty, '.' or '..' component");
         }
-        if comp.len() >= 2 && comp.as_bytes()[1] == b':' && comp.as_bytes()[0].is_ascii_alphabetic() {
+        if comp.len() >= 2 && comp.as_bytes()[1] == b':' && comp.as_bytes()[0].is_ascii_alphabetic()
+        {
             return bad("drive-like component");
         }
     }
@@ -234,7 +245,13 @@ impl ManifestIndex {
         ManifestIndex { starts }
     }
 
-    pub fn spans(&self, m: &Manifest, file: usize, offset: u64, len: u64) -> Result<Vec<ChunkSpan>> {
+    pub fn spans(
+        &self,
+        m: &Manifest,
+        file: usize,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<ChunkSpan>> {
         let f = m
             .files
             .get(file)
@@ -242,7 +259,12 @@ impl ManifestIndex {
         let end = offset
             .checked_add(len)
             .filter(|e| *e <= f.size)
-            .ok_or_else(|| Error::OutOfRange(format!("{}..+{} in '{}' (size {})", offset, len, f.path, f.size)))?;
+            .ok_or_else(|| {
+                Error::OutOfRange(format!(
+                    "{}..+{} in '{}' (size {})",
+                    offset, len, f.path, f.size
+                ))
+            })?;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -273,7 +295,10 @@ mod tests {
     use super::*;
 
     pub(crate) fn sample() -> Manifest {
-        let c = |b: u8, len: u32| ChunkRef { id: ObjectId::of(&[b]), len };
+        let c = |b: u8, len: u32| ChunkRef {
+            id: ObjectId::of(&[b]),
+            len,
+        };
         Manifest {
             schema: SCHEMA_VERSION,
             name: "demo".into(),
@@ -298,7 +323,11 @@ mod tests {
                 shape: vec![100],
                 quant: None,
             }],
-            provenance: Provenance { source: None, tool: "test".into(), created_unix: 1 },
+            provenance: Provenance {
+                source: None,
+                tool: "test".into(),
+                created_unix: 1,
+            },
         }
     }
 

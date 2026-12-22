@@ -88,7 +88,18 @@ impl Measurement {
     }
 
     pub const METRICS: [&'static str; 12] = [
-        "ttft_ms", "prefill_tps", "decode_tps", "tpot_ms", "e2e_ms", "peak_vram_mb", "peak_ram_mb", "quality", "energy_j_per_token", "stall_ms_p95", "cache_hit_rate", "network_bytes",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "tpot_ms",
+        "e2e_ms",
+        "peak_vram_mb",
+        "peak_ram_mb",
+        "quality",
+        "energy_j_per_token",
+        "stall_ms_p95",
+        "cache_hit_rate",
+        "network_bytes",
     ];
 }
 
@@ -106,7 +117,10 @@ pub struct ProfileStore {
 
 impl ProfileStore {
     pub fn in_memory() -> Self {
-        ProfileStore { path: None, data: BTreeMap::new() }
+        ProfileStore {
+            path: None,
+            data: BTreeMap::new(),
+        }
     }
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
@@ -123,7 +137,10 @@ impl ProfileStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(ProfileStore { path: Some(path.to_path_buf()), data })
+        Ok(ProfileStore {
+            path: Some(path.to_path_buf()),
+            data,
+        })
     }
 
     pub fn record(&mut self, key: ProfileKey, m: Measurement) -> std::io::Result<()> {
@@ -131,8 +148,15 @@ impl ProfileStore {
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
-            let mut line = serde_json::to_vec(&Line { key: key.clone(), m: m.clone() }).map_err(std::io::Error::other)?;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)?;
+            let mut line = serde_json::to_vec(&Line {
+                key: key.clone(),
+                m: m.clone(),
+            })
+            .map_err(std::io::Error::other)?;
             line.push(b'\n');
             f.write_all(&line)?;
         }
@@ -149,12 +173,23 @@ impl ProfileStore {
     }
 
     pub fn summary(&self, key: &ProfileKey, metric: &str) -> Summary {
-        summarize(&self.runs(key).iter().filter_map(|m| m.get(metric)).collect::<Vec<_>>())
+        summarize(
+            &self
+                .runs(key)
+                .iter()
+                .filter_map(|m| m.get(metric))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Distribution of `metric` at the most specific level that has at least
     /// `min_runs` samples; returns the level used.
-    pub fn best_available(&self, key: &ProfileKey, metric: &str, min_runs: usize) -> Option<(usize, Summary)> {
+    pub fn best_available(
+        &self,
+        key: &ProfileKey,
+        metric: &str,
+        min_runs: usize,
+    ) -> Option<(usize, Summary)> {
         for level in 0..=4 {
             let g = key.generalize(level);
             let samples: Vec<f64> = self
@@ -176,11 +211,22 @@ mod tests {
     use super::*;
 
     fn key(hw: &str, workload: &str) -> ProfileKey {
-        ProfileKey { family: "dense".into(), model_core: "llama-q4".into(), target: "decode".into(), capsule: "c1".into(), hardware: hw.into(), runtime: "rt-1".into(), workload: workload.into() }
+        ProfileKey {
+            family: "dense".into(),
+            model_core: "llama-q4".into(),
+            target: "decode".into(),
+            capsule: "c1".into(),
+            hardware: hw.into(),
+            runtime: "rt-1".into(),
+            workload: workload.into(),
+        }
     }
 
     fn m(tps: f64) -> Measurement {
-        Measurement { decode_tps: Some(tps), ..Default::default() }
+        Measurement {
+            decode_tps: Some(tps),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -192,10 +238,18 @@ mod tests {
         s.record(key("nvidia/4090", "chat"), m(100.0)).unwrap();
         s.record(key("nvidia/4090", "chat"), m(110.0)).unwrap();
         drop(s);
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"key\": broken").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"key\": broken")
+            .unwrap();
         let s = ProfileStore::open(&path).unwrap();
         assert_eq!(s.runs(&key("nvidia/4090", "chat")).len(), 2);
-        assert_eq!(s.summary(&key("nvidia/4090", "chat"), "decode_tps").mean, 105.0);
+        assert_eq!(
+            s.summary(&key("nvidia/4090", "chat"), "decode_tps").mean,
+            105.0
+        );
         assert_eq!(s.summary(&key("nvidia/4090", "chat"), "ttft_ms").n, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -204,7 +258,8 @@ mod tests {
     fn sparse_keys_fall_back_to_coarser_cohorts() {
         let mut s = ProfileStore::in_memory();
         for i in 0..6 {
-            s.record(key("nvidia/4090", &format!("w{i}")), m(100.0 + i as f64)).unwrap();
+            s.record(key("nvidia/4090", &format!("w{i}")), m(100.0 + i as f64))
+                .unwrap();
         }
         let wanted = key("nvidia/4090", "never-seen");
         assert!(s.best_available(&wanted, "decode_tps", 20).is_none());

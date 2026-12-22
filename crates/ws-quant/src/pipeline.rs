@@ -49,9 +49,19 @@ fn derive_one(t: RawTensor, fmt: Format) -> Derived {
         && let Some(f) = decode_float(&t.dtype, &t.bytes)
         && f.len() == t.shape[0] * t.shape[1]
     {
-        return Derived { quantized: Some(QuantMatrix::quantize(fmt, &f, t.shape[1], None)), name: t.name, shape: t.shape, passthrough: None };
+        return Derived {
+            quantized: Some(QuantMatrix::quantize(fmt, &f, t.shape[1], None)),
+            name: t.name,
+            shape: t.shape,
+            passthrough: None,
+        };
     }
-    Derived { name: t.name, shape: t.shape, quantized: None, passthrough: Some(t.bytes) }
+    Derived {
+        name: t.name,
+        shape: t.shape,
+        quantized: None,
+        passthrough: Some(t.bytes),
+    }
 }
 
 /// Runs the pipeline. `produce` is called on the calling thread and must
@@ -113,24 +123,44 @@ mod tests {
         let mut s = i as u64 + 1;
         let bytes: Vec<u8> = (0..rows * cols)
             .flat_map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5).to_le_bytes()
             })
             .collect();
-        RawTensor { name: format!("t{i}"), dtype: "F32".into(), shape: vec![rows, cols], bytes }
+        RawTensor {
+            name: format!("t{i}"),
+            dtype: "F32".into(),
+            shape: vec![rows, cols],
+            bytes,
+        }
     }
 
     #[test]
     fn results_arrive_in_order_and_match_serial_quantization() {
-        let cfg = Config { format: Format::Q8_0, workers: 4, queue_depth: 2 };
+        let cfg = Config {
+            format: Format::Q8_0,
+            workers: 4,
+            queue_depth: 2,
+        };
         let mut got = Vec::new();
-        run(cfg, |emit| (0..20).for_each(|i| emit(tensor(i, 8, 64))), |d| got.push(d));
+        run(
+            cfg,
+            |emit| (0..20).for_each(|i| emit(tensor(i, 8, 64))),
+            |d| got.push(d),
+        );
         assert_eq!(got.len(), 20);
         for (i, d) in got.iter().enumerate() {
             assert_eq!(d.name, format!("t{i}"));
             let want = {
                 let t = tensor(i, 8, 64);
-                QuantMatrix::quantize(Format::Q8_0, &decode_float("F32", &t.bytes).unwrap(), 64, None)
+                QuantMatrix::quantize(
+                    Format::Q8_0,
+                    &decode_float("F32", &t.bytes).unwrap(),
+                    64,
+                    None,
+                )
             };
             assert_eq!(d.quantized.as_ref().unwrap().data, want.data, "tensor {i}");
         }
@@ -138,12 +168,35 @@ mod tests {
 
     #[test]
     fn unquantizable_tensors_pass_through_untouched() {
-        let cfg = Config { format: Format::Q4_0, workers: 2, queue_depth: 1 };
-        let one_d = RawTensor { name: "bias".into(), dtype: "F32".into(), shape: vec![5], bytes: vec![7; 20] };
-        let odd = RawTensor { name: "odd".into(), dtype: "F32".into(), shape: vec![2, 33], bytes: vec![1; 2 * 33 * 4] };
-        let int = RawTensor { name: "ids".into(), dtype: "I32".into(), shape: vec![2, 32], bytes: vec![2; 256] };
+        let cfg = Config {
+            format: Format::Q4_0,
+            workers: 2,
+            queue_depth: 1,
+        };
+        let one_d = RawTensor {
+            name: "bias".into(),
+            dtype: "F32".into(),
+            shape: vec![5],
+            bytes: vec![7; 20],
+        };
+        let odd = RawTensor {
+            name: "odd".into(),
+            dtype: "F32".into(),
+            shape: vec![2, 33],
+            bytes: vec![1; 2 * 33 * 4],
+        };
+        let int = RawTensor {
+            name: "ids".into(),
+            dtype: "I32".into(),
+            shape: vec![2, 32],
+            bytes: vec![2; 256],
+        };
         let mut got = Vec::new();
-        run(cfg, |emit| [one_d, odd, int].into_iter().for_each(&mut *emit), |d| got.push(d));
+        run(
+            cfg,
+            |emit| [one_d, odd, int].into_iter().for_each(&mut *emit),
+            |d| got.push(d),
+        );
         assert!(got.iter().all(|d| d.quantized.is_none()));
         assert_eq!(got[0].passthrough.as_deref(), Some(&[7u8; 20][..]));
         assert_eq!(got.len(), 3);
@@ -153,7 +206,11 @@ mod tests {
     fn overlapping_fetch_with_compute_beats_doing_them_in_sequence() {
         // a "network" that takes 15 ms per tensor, and quantization of ~15 ms-equivalent work
         let n = 16;
-        let cfg = Config { format: Format::Q5_1, workers: 4, queue_depth: 4 };
+        let cfg = Config {
+            format: Format::Q5_1,
+            workers: 4,
+            queue_depth: 4,
+        };
         let mut inputs: Vec<RawTensor> = (0..n).map(|i| tensor(i, 128, 512)).collect(); // built before timing starts
         let compute_probe = {
             let s = Instant::now();
@@ -163,7 +220,10 @@ mod tests {
         let fetch = Duration::from_millis(15).max(compute_probe);
         inputs.reverse();
         let serial_estimate = (fetch + compute_probe) * n as u32;
-        assert!(compute_probe > Duration::from_micros(200), "probe too small to be meaningful");
+        assert!(
+            compute_probe > Duration::from_micros(200),
+            "probe too small to be meaningful"
+        );
         let done = AtomicUsize::new(0);
         let start = Instant::now();
         run(
@@ -180,12 +240,19 @@ mod tests {
         );
         let took = start.elapsed();
         assert_eq!(done.load(Ordering::SeqCst), n);
-        assert!(took < serial_estimate.mul_f64(0.8), "pipelined {took:?} vs serial estimate {serial_estimate:?}");
+        assert!(
+            took < serial_estimate.mul_f64(0.8),
+            "pipelined {took:?} vs serial estimate {serial_estimate:?}"
+        );
     }
 
     #[test]
     fn a_slow_consumer_back_pressures_the_producer_so_memory_stays_bounded() {
-        let cfg = Config { format: Format::Q8_0, workers: 2, queue_depth: 2 };
+        let cfg = Config {
+            format: Format::Q8_0,
+            workers: 2,
+            queue_depth: 2,
+        };
         let produced = Arc::new(AtomicUsize::new(0));
         let consumed = Arc::new(AtomicUsize::new(0));
         let max_gap = Arc::new(AtomicUsize::new(0));
@@ -210,6 +277,10 @@ mod tests {
         );
         assert_eq!(consumed.load(Ordering::SeqCst), 30);
         // queue(2) + queue(2) + workers(2) + one being consumed + one being sent
-        assert!(max_gap.load(Ordering::SeqCst) <= 10, "in-flight tensors were unbounded: {}", max_gap.load(Ordering::SeqCst));
+        assert!(
+            max_gap.load(Ordering::SeqCst) <= 10,
+            "in-flight tensors were unbounded: {}",
+            max_gap.load(Ordering::SeqCst)
+        );
     }
 }

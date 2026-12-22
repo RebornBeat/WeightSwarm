@@ -99,7 +99,11 @@ pub struct Reservation<'a> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut p = self.ledger.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut p = self
+            .ledger
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some(v) = p.get_mut(&self.peer) {
             *v = v.saturating_sub(self.bytes);
             if *v == 0 {
@@ -115,30 +119,58 @@ fn day_of(unix: u64) -> u64 {
 
 impl Ledger {
     pub fn new(cfg: LedgerConfig) -> Self {
-        Ledger { cfg, path: None, accounts: Mutex::new(HashMap::new()), revoked: Mutex::new(HashSet::new()), pending: Mutex::new(HashMap::new()) }
+        Ledger {
+            cfg,
+            path: None,
+            accounts: Mutex::new(HashMap::new()),
+            revoked: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
+        }
     }
 
     /// A ledger persisted to `path` (JSON, written atomically by `flush`).
     pub fn open(cfg: LedgerConfig, path: PathBuf) -> std::io::Result<Self> {
         let accounts: HashMap<NodeId, Account> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Vec<(NodeId, Account)>>(&b).map(|v| v.into_iter().collect()).unwrap_or_default(),
+            Ok(b) => serde_json::from_slice::<Vec<(NodeId, Account)>>(&b)
+                .map(|v| v.into_iter().collect())
+                .unwrap_or_default(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e),
         };
-        Ok(Ledger { cfg, path: Some(path), accounts: Mutex::new(accounts), revoked: Mutex::new(HashSet::new()), pending: Mutex::new(HashMap::new()) })
+        Ok(Ledger {
+            cfg,
+            path: Some(path),
+            accounts: Mutex::new(accounts),
+            revoked: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn flush(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else { return Ok(()) };
-        let list: Vec<(NodeId, Account)> = self.accounts.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (*k, v.clone())).collect();
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let list: Vec<(NodeId, Account)> = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&list).map_err(std::io::Error::other)?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec(&list).map_err(std::io::Error::other)?,
+        )?;
         std::fs::rename(tmp, path)
     }
 
     fn with<R>(&self, id: NodeId, now: u64, f: impl FnOnce(&mut Account) -> R) -> R {
         let mut m = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
-        let a = m.entry(id).or_insert_with(|| Account { first_seen_unix: now, ..Default::default() });
+        let a = m.entry(id).or_insert_with(|| Account {
+            first_seen_unix: now,
+            ..Default::default()
+        });
         f(a)
     }
 
@@ -162,7 +194,13 @@ impl Ledger {
     }
 
     pub fn record_challenge(&self, peer: NodeId, passed: bool, now: u64) {
-        self.with(peer, now, |a| if passed { a.challenges_ok += 1 } else { a.challenges_failed += 1 });
+        self.with(peer, now, |a| {
+            if passed {
+                a.challenges_ok += 1
+            } else {
+                a.challenges_failed += 1
+            }
+        });
     }
 
     pub fn record_corrupt(&self, peer: NodeId, now: u64) {
@@ -170,12 +208,24 @@ impl Ledger {
     }
 
     pub fn revoke(&self, issuer: NodeId) {
-        self.revoked.lock().unwrap_or_else(|p| p.into_inner()).insert(issuer);
+        self.revoked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(issuer);
     }
 
     /// Validates and records a peer's credential.
-    pub fn present(&self, peer: NodeId, cred: &Credential, now: u64) -> Result<usize, crate::trust::CredentialError> {
-        let revoked = self.revoked.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    pub fn present(
+        &self,
+        peer: NodeId,
+        cred: &Credential,
+        now: u64,
+    ) -> Result<usize, crate::trust::CredentialError> {
+        let revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let depth = cred.verify(&peer, &self.cfg.trusted_roots, &revoked, now)?;
         self.with(peer, now, |a| a.credential_depth = Some(depth as u32));
         Ok(depth)
@@ -183,23 +233,50 @@ impl Ledger {
 
     /// Places a hold on `bytes` about to be served to `peer`.
     pub fn reserve(&self, peer: NodeId, bytes: u64) -> Reservation<'_> {
-        *self.pending.lock().unwrap_or_else(|p| p.into_inner()).entry(peer).or_default() += bytes;
-        Reservation { ledger: self, peer, bytes }
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(peer)
+            .or_default() += bytes;
+        Reservation {
+            ledger: self,
+            peer,
+            bytes,
+        }
     }
 
     pub fn standing(&self, peer: &NodeId, now: u64) -> Standing {
-        let in_flight = self.pending.lock().unwrap_or_else(|p| p.into_inner()).get(peer).copied().unwrap_or(0);
+        let in_flight = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(peer)
+            .copied()
+            .unwrap_or(0);
         let m = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
-        let default = Account { first_seen_unix: now, ..Default::default() };
+        let default = Account {
+            first_seen_unix: now,
+            ..Default::default()
+        };
         let a = m.get(peer).unwrap_or(&default);
         let cutoff = day_of(now).saturating_sub(self.cfg.window_days as u64);
-        let (served, received) = a.days.iter().filter(|(d, _)| **d >= cutoff).fold((0u64, 0u64), |s, (_, v)| (s.0 + v.0, s.1 + v.1));
+        let (served, received) = a
+            .days
+            .iter()
+            .filter(|(d, _)| **d >= cutoff)
+            .fold((0u64, 0u64), |s, (_, v)| (s.0 + v.0, s.1 + v.1));
         let settled_served = served;
         let served = served + in_flight;
-        let allowance = self.cfg.grace_bytes + a.credential_depth.map_or(0, |d| self.cfg.credential_bonus / d.max(1) as u64);
+        let allowance = self.cfg.grace_bytes
+            + a.credential_depth
+                .map_or(0, |d| self.cfg.credential_bonus / d.max(1) as u64);
         let debt = served as i64 - received as i64;
         let strikes = a.challenges_failed + a.corrupt_deliveries;
-        let class = if strikes >= self.cfg.max_strikes && a.challenges_failed >= a.challenges_ok.max(1) || a.corrupt_deliveries >= self.cfg.max_strikes {
+        let class = if strikes >= self.cfg.max_strikes
+            && a.challenges_failed >= a.challenges_ok.max(1)
+            || a.corrupt_deliveries >= self.cfg.max_strikes
+        {
             Class::Denied
         } else if received >= settled_served && received >= self.cfg.priority_min_served {
             Class::Priority
@@ -210,7 +287,13 @@ impl Ledger {
         } else {
             Class::Denied
         };
-        Standing { class, served_to_peer: served, received_from_peer: received, allowance, debt }
+        Standing {
+            class,
+            served_to_peer: served,
+            received_from_peer: received,
+            allowance,
+            debt,
+        }
     }
 
     pub fn class_of(&self, peer: &NodeId, now: u64) -> Class {
@@ -218,7 +301,10 @@ impl Ledger {
     }
 
     pub fn peers(&self) -> usize {
-        self.accounts.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.accounts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 }
 
@@ -258,14 +344,21 @@ impl Shaper {
     }
 
     pub fn set_inference_active(&self, active: bool) {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).inference_active = active;
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inference_active = active;
     }
 
     /// Reserves capacity for `bytes` and returns how long to wait first.
     pub fn reserve(&self, class: Class, bytes: u64) -> Duration {
         let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let now = tokio::time::Instant::now();
-        let rate = if s.inference_active { s.base_bps * s.inference_fraction } else { s.base_bps };
+        let rate = if s.inference_active {
+            s.base_bps * s.inference_fraction
+        } else {
+            s.base_bps
+        };
         let gstart = s.global_free.max(now);
         s.global_free = gstart + Duration::from_secs_f64(bytes as f64 / rate);
         let mut start = gstart;
@@ -293,7 +386,15 @@ mod tests {
     const NOW: u64 = 100 * DAY;
 
     fn cfg() -> LedgerConfig {
-        LedgerConfig { grace_bytes: 1000, credential_bonus: 4000, window_days: 30, priority_min_served: 500, deny_multiple: 4.0, max_strikes: 3, trusted_roots: vec![] }
+        LedgerConfig {
+            grace_bytes: 1000,
+            credential_bonus: 4000,
+            window_days: 30,
+            priority_min_served: 500,
+            deny_multiple: 4.0,
+            max_strikes: 3,
+            trusted_roots: vec![],
+        }
     }
     fn peer(n: u8) -> NodeId {
         NodeId([n; 32])
@@ -303,7 +404,11 @@ mod tests {
     fn classes_follow_the_share_ratio() {
         let l = Ledger::new(cfg());
         let p = peer(1);
-        assert_eq!(l.class_of(&p, NOW), Class::Standard, "newcomers get their grace allowance");
+        assert_eq!(
+            l.class_of(&p, NOW),
+            Class::Standard,
+            "newcomers get their grace allowance"
+        );
         l.record_served(p, 900, NOW);
         assert_eq!(l.class_of(&p, NOW), Class::Standard);
         l.record_served(p, 1000, NOW); // debt 1900 > allowance 1000
@@ -322,7 +427,11 @@ mod tests {
         assert_eq!(l.class_of(&p, NOW), Class::Standard, "old debt is forgiven");
         l.record_received(p, 9999, NOW - 40 * DAY);
         l.record_served(p, 10, NOW);
-        assert_eq!(l.standing(&p, NOW).received_from_peer, 0, "old credit expires too");
+        assert_eq!(
+            l.standing(&p, NOW).received_from_peer,
+            0,
+            "old credit expires too"
+        );
     }
 
     #[test]
@@ -337,7 +446,11 @@ mod tests {
         l.record_challenge(q, true, NOW);
         l.record_challenge(q, true, NOW);
         l.record_challenge(q, false, NOW);
-        assert_ne!(l.class_of(&q, NOW), Class::Denied, "an isolated failure among passes is tolerated");
+        assert_ne!(
+            l.class_of(&q, NOW),
+            Class::Denied,
+            "an isolated failure among passes is tolerated"
+        );
         let r = peer(5);
         for _ in 0..3 {
             l.record_corrupt(r, NOW);
@@ -357,8 +470,15 @@ mod tests {
         assert_eq!(l.present(a.id, &ca, NOW + 1), Ok(1));
         assert_eq!(l.present(b.id, &cb, NOW + 1), Ok(2));
         assert_eq!(l.standing(&a.id, NOW).allowance, 1000 + 4000);
-        assert_eq!(l.standing(&b.id, NOW).allowance, 1000 + 2000, "deeper lineage, smaller bonus");
-        assert!(l.present(b.id, &ca, NOW + 1).is_err(), "stolen credential rejected");
+        assert_eq!(
+            l.standing(&b.id, NOW).allowance,
+            1000 + 2000,
+            "deeper lineage, smaller bonus"
+        );
+        assert!(
+            l.present(b.id, &ca, NOW + 1).is_err(),
+            "stolen credential rejected"
+        );
         l.revoke(a.id);
         let c3 = Identity::generate().unwrap();
         let cc = Credential::delegate(&b, &cb, c3.id, NOW, 10_000);

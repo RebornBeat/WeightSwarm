@@ -23,7 +23,10 @@ pub struct FrequencyModel {
 
 impl FrequencyModel {
     pub fn new(layers: usize, experts: usize, decay: f64) -> Self {
-        FrequencyModel { counts: vec![vec![0.0; experts]; layers], decay: decay.clamp(0.0, 1.0) }
+        FrequencyModel {
+            counts: vec![vec![0.0; experts]; layers],
+            decay: decay.clamp(0.0, 1.0),
+        }
     }
 
     /// Seeds a layer from a population prior worth `strength` observations.
@@ -36,7 +39,9 @@ impl FrequencyModel {
     }
 
     pub fn observe(&mut self, layer: usize, experts: &[usize]) {
-        let Some(c) = self.counts.get_mut(layer) else { return };
+        let Some(c) = self.counts.get_mut(layer) else {
+            return;
+        };
         for x in c.iter_mut() {
             *x *= self.decay;
         }
@@ -65,11 +70,17 @@ pub struct TransitionModel {
 
 impl TransitionModel {
     pub fn new(layers: usize, experts: usize, decay: f32) -> Self {
-        TransitionModel { experts, rows: vec![Vec::new(); layers.saturating_sub(1)], decay }
+        TransitionModel {
+            experts,
+            rows: vec![Vec::new(); layers.saturating_sub(1)],
+            decay,
+        }
     }
 
     pub fn observe(&mut self, layer: usize, from: &[usize], to: &[usize]) {
-        let Some(rows) = self.rows.get_mut(layer) else { return };
+        let Some(rows) = self.rows.get_mut(layer) else {
+            return;
+        };
         if rows.is_empty() {
             *rows = vec![0.0; self.experts * self.experts];
         }
@@ -129,7 +140,9 @@ pub struct Calibrator {
 
 impl Default for Calibrator {
     fn default() -> Self {
-        Calibrator { buckets: [(0.0, 0.0); 10] }
+        Calibrator {
+            buckets: [(0.0, 0.0); 10],
+        }
     }
 }
 
@@ -173,7 +186,11 @@ impl Calibrator {
             }
         }
         let bucket = Self::bucket(p);
-        blocks.iter().find(|b| b.2 <= bucket && bucket <= b.3).map_or(p, |b| b.0).clamp(0.0, 1.0)
+        blocks
+            .iter()
+            .find(|b| b.2 <= bucket && bucket <= b.3)
+            .map_or(p, |b| b.0)
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -205,7 +222,14 @@ pub struct Ensemble {
 
 impl Ensemble {
     pub fn new(layers: usize, experts: usize) -> Self {
-        Ensemble { freq: FrequencyModel::new(layers, experts, 0.999), trans: TransitionModel::new(layers, experts, 0.9995), w_trans: vec![0.5; layers], eta: 2.0, calibrator: Calibrator::default(), experts }
+        Ensemble {
+            freq: FrequencyModel::new(layers, experts, 0.999),
+            trans: TransitionModel::new(layers, experts, 0.9995),
+            w_trans: vec![0.5; layers],
+            eta: 2.0,
+            calibrator: Calibrator::default(),
+            experts,
+        }
     }
 
     /// Scores for layer `layer`, using what layer `layer-1` selected (if known).
@@ -215,17 +239,31 @@ impl Ensemble {
         match t {
             Some(t) => {
                 let w = self.w_trans[layer];
-                f.iter().zip(&t).map(|(a, b)| (1.0 - w) * a + w * b).collect()
+                f.iter()
+                    .zip(&t)
+                    .map(|(a, b)| (1.0 - w) * a + w * b)
+                    .collect()
             }
             None => f,
         }
     }
 
-    pub fn top_k(&self, layer: usize, previous: Option<&[(usize, f32)]>, k: usize) -> Vec<Prediction> {
+    pub fn top_k(
+        &self,
+        layer: usize,
+        previous: Option<&[(usize, f32)]>,
+        k: usize,
+    ) -> Vec<Prediction> {
         let s = self.scores(layer, previous);
         let mut idx: Vec<usize> = (0..self.experts).collect();
         idx.sort_by(|a, b| s[*b].total_cmp(&s[*a]).then(a.cmp(b)));
-        idx.into_iter().take(k).map(|e| Prediction { expert: e, prob: self.calibrator.calibrate(s[e]) }).collect()
+        idx.into_iter()
+            .take(k)
+            .map(|e| Prediction {
+                expert: e,
+                prob: self.calibrator.calibrate(s[e]),
+            })
+            .collect()
     }
 
     /// Learns from the router's actual choice at `layer`.
@@ -236,7 +274,13 @@ impl Ensemble {
             let f = self.freq.probs(layer);
             let t = self.trans.predict(layer - 1, prev);
             if let Some(t) = t {
-                let mass = |p: &[f64]| selected.iter().filter_map(|e| p.get(*e)).sum::<f64>().max(1e-9);
+                let mass = |p: &[f64]| {
+                    selected
+                        .iter()
+                        .filter_map(|e| p.get(*e))
+                        .sum::<f64>()
+                        .max(1e-9)
+                };
                 let (lf, lt) = (mass(&f).ln(), mass(&t).ln());
                 // multiplicative weights on log-score advantage
                 let w = self.w_trans[layer];
@@ -316,7 +360,13 @@ mod tests {
                         let p = ens.freq.probs(l);
                         let mut idx: Vec<usize> = (0..experts).collect();
                         idx.sort_by(|a, b| p[*b].total_cmp(&p[*a]));
-                        idx.into_iter().take(4).map(|e| Prediction { expert: e, prob: p[e] }).collect()
+                        idx.into_iter()
+                            .take(4)
+                            .map(|e| Prediction {
+                                expert: e,
+                                prob: p[e],
+                            })
+                            .collect()
                     };
                     rec_f += score_topk(&freq_only, &r[l]).0;
                     rec_e += score_topk(&ens.top_k(l, prev.as_deref(), 4), &r[l]).0;
@@ -326,8 +376,14 @@ mod tests {
             }
         }
         let (rf, re) = (rec_f / n, rec_e / n);
-        assert!(re > rf + 0.15, "ensemble recall {re:.2} should clearly beat frequency-only {rf:.2}");
-        assert!(ens.weight_on_transition(3) > 0.6, "weights should shift to the informative model");
+        assert!(
+            re > rf + 0.15,
+            "ensemble recall {re:.2} should clearly beat frequency-only {rf:.2}"
+        );
+        assert!(
+            ens.weight_on_transition(3) > 0.6,
+            "weights should shift to the informative model"
+        );
     }
 
     #[test]
@@ -342,7 +398,11 @@ mod tests {
                 ens.observe(l, &r[l], prev.as_deref());
             }
         }
-        assert!(ens.weight_on_transition(2) < 0.7, "no signal in transitions: {}", ens.weight_on_transition(2));
+        assert!(
+            ens.weight_on_transition(2) < 0.7,
+            "no signal in transitions: {}",
+            ens.weight_on_transition(2)
+        );
     }
 
     #[test]
@@ -384,7 +444,10 @@ mod tests {
         t.observe(0, &[1], &[2]);
         let p = t.predict(0, &[(1, 1.0)]).unwrap();
         assert!(p[2] > 0.9);
-        assert!(t.predict(0, &[(7, 1.0)]).is_none(), "never-seen source expert");
+        assert!(
+            t.predict(0, &[(7, 1.0)]).is_none(),
+            "never-seen source expert"
+        );
         assert!(t.predict(9, &[(1, 1.0)]).is_none());
         t.observe(9, &[1], &[2]); // out-of-range layer ignored
         assert_eq!(score_topk(&[], &[1]), (0.0, 0.0));

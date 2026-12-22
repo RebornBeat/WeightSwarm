@@ -28,7 +28,10 @@ use crate::source::{ObjectSource, Tier};
 const MAX_REDIRECTS: usize = 5;
 
 fn host_of(url: &str) -> &str {
-    url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("")
+    url.split("://")
+        .nth(1)
+        .and_then(|r| r.split('/').next())
+        .unwrap_or("")
 }
 
 fn io_err(url: &str, what: impl std::fmt::Display) -> Error {
@@ -45,25 +48,41 @@ pub struct WebClient {
 
 impl WebClient {
     pub fn new(auth_env: Option<String>) -> WebClient {
-        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(60)).user_agent("weightswarm").build();
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(60))
+            .user_agent("weightswarm")
+            .build();
         WebClient { agent, auth_env }
     }
 
     fn token(&self) -> Option<String> {
-        self.auth_env.as_ref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty())
+        self.auth_env
+            .as_ref()
+            .and_then(|v| std::env::var(v).ok())
+            .filter(|t| !t.is_empty())
     }
 
     /// GET `url` for bytes `offset..offset+len` (or to the end), following redirects by hand so the
     /// token only ever goes to the origin host. Returns the status, the total size when the server
     /// reported one, and a reader over the body.
-    pub fn get(&self, url: &str, offset: u64, len: Option<u64>) -> Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    pub fn get(
+        &self,
+        url: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
         let origin = host_of(url).to_string();
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
-            let mut req = self.agent.get(&current).set("Range", &match len {
-                Some(l) => format!("bytes={offset}-{}", offset + l.max(1) - 1),
-                None => format!("bytes={offset}-"),
-            });
+            let mut req = self.agent.get(&current).set(
+                "Range",
+                &match len {
+                    Some(l) => format!("bytes={offset}-{}", offset + l.max(1) - 1),
+                    None => format!("bytes={offset}-"),
+                },
+            );
             if host_of(&current) == origin
                 && let Some(t) = self.token()
             {
@@ -82,14 +101,43 @@ impl WebClient {
             };
             let status = resp.status();
             if (301..=308).contains(&status) {
-                let loc = resp.header("Location").ok_or_else(|| io_err(url, "redirect without a Location"))?.to_string();
-                current = if loc.starts_with("http") { loc } else { format!("{}://{}{}", if current.starts_with("https") { "https" } else { "http" }, host_of(&current), loc) };
+                let loc = resp
+                    .header("Location")
+                    .ok_or_else(|| io_err(url, "redirect without a Location"))?
+                    .to_string();
+                current = if loc.starts_with("http") {
+                    loc
+                } else {
+                    format!(
+                        "{}://{}{}",
+                        if current.starts_with("https") {
+                            "https"
+                        } else {
+                            "http"
+                        },
+                        host_of(&current),
+                        loc
+                    )
+                };
                 continue;
             }
             if status != 206 && !(status == 200 && offset == 0) {
-                return Err(io_err(url, format!("HTTP {status} to a range request (the origin must support byte ranges)")));
+                return Err(io_err(
+                    url,
+                    format!(
+                        "HTTP {status} to a range request (the origin must support byte ranges)"
+                    ),
+                ));
             }
-            let total = resp.header("Content-Range").and_then(|c| c.rsplit('/').next()).and_then(|t| t.parse().ok()).or_else(|| (status == 200).then(|| resp.header("Content-Length").and_then(|c| c.parse().ok())).flatten());
+            let total = resp
+                .header("Content-Range")
+                .and_then(|c| c.rsplit('/').next())
+                .and_then(|t| t.parse().ok())
+                .or_else(|| {
+                    (status == 200)
+                        .then(|| resp.header("Content-Length").and_then(|c| c.parse().ok()))
+                        .flatten()
+                });
             return Ok((status, total, Box::new(resp.into_reader())));
         }
         Err(io_err(url, "too many redirects"))
@@ -114,7 +162,11 @@ pub struct WebFile {
 impl WebFile {
     pub fn open(client: WebClient, url: &str) -> Result<WebFile> {
         let size = client.size_of(url)?;
-        Ok(WebFile { url: url.to_string(), size, client })
+        Ok(WebFile {
+            url: url.to_string(),
+            size,
+            client,
+        })
     }
 }
 
@@ -126,7 +178,13 @@ impl FileSource for WebFile {
         if offset >= self.size {
             return Ok(Box::new(std::io::empty()));
         }
-        Ok(Box::new(RangedReader { client: self.client.clone(), url: self.url.clone(), pos: offset, end: self.size, body: None }))
+        Ok(Box::new(RangedReader {
+            client: self.client.clone(),
+            url: self.url.clone(),
+            pos: offset,
+            end: self.size,
+            body: None,
+        }))
     }
 }
 
@@ -176,7 +234,10 @@ impl Read for RangedReader {
                 if take == 0 {
                     continue;
                 }
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the origin ended a range response early"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the origin ended a range response early",
+                ));
             }
             *left -= n as u64;
             self.pos += n as u64;
@@ -229,14 +290,20 @@ impl WebSource {
     pub fn new(manifest: &Manifest, seed: &WebSeed) -> WebSource {
         let mut index = HashMap::new();
         for f in &manifest.files {
-            let Some(url) = seed.files.get(&f.path) else { continue };
+            let Some(url) = seed.files.get(&f.path) else {
+                continue;
+            };
             let mut off = 0u64;
             for c in &f.chunks {
                 index.entry(c.id).or_insert((url.clone(), off, c.len));
                 off += c.len as u64;
             }
         }
-        WebSource { client: WebClient::new(seed.auth_env.clone()), index, cache: seed.cache }
+        WebSource {
+            client: WebClient::new(seed.auth_env.clone()),
+            index,
+            cache: seed.cache,
+        }
     }
 }
 
@@ -252,7 +319,9 @@ impl ObjectSource for WebSource {
         self.index.contains_key(id)
     }
     async fn fetch(&self, id: &ObjectId, _len: u32) -> Result<Option<Bytes>> {
-        let Some((url, off, len)) = self.index.get(id).cloned() else { return Ok(None) };
+        let Some((url, off, len)) = self.index.get(id).cloned() else {
+            return Ok(None);
+        };
         let client = self.client.clone();
         let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let mut last = None;
@@ -282,13 +351,16 @@ impl ObjectSource for WebSource {
 }
 
 /// The web source for `manifest`, if a seed was recorded for it.
-pub fn web_sources(store: &ObjectStore, root: &ObjectId, manifest: &Manifest) -> Result<Vec<Arc<dyn ObjectSource>>> {
+pub fn web_sources(
+    store: &ObjectStore,
+    root: &ObjectId,
+    manifest: &Manifest,
+) -> Result<Vec<Arc<dyn ObjectSource>>> {
     Ok(match load_seed(store, root)? {
         Some(seed) => vec![Arc::new(WebSource::new(manifest, &seed))],
         None => Vec::new(),
     })
 }
-
 
 /// A tiny range-capable HTTP origin for tests (also used by the CLI's tests).
 #[cfg(any(test, feature = "testing"))]
@@ -305,7 +377,11 @@ pub mod testing {
         pub seen_auth: Arc<Mutex<Vec<Option<String>>>>,
     }
 
-    pub fn serve(files: HashMap<String, Vec<u8>>, token: Option<&'static str>, redirect_to: Option<String>) -> Origin {
+    pub fn serve(
+        files: HashMap<String, Vec<u8>>,
+        token: Option<&'static str>,
+        redirect_to: Option<String>,
+    ) -> Origin {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -326,7 +402,9 @@ pub mod testing {
                         }
                         let lower = h.to_ascii_lowercase();
                         if let Some(v) = lower.strip_prefix("range: bytes=") {
-                            range = v.trim().split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().ok()));
+                            range = v.trim().split_once('-').map(|(a, b)| {
+                                (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().ok())
+                            });
                         }
                         if lower.starts_with("authorization:") {
                             auth = Some(h.split_once(':').unwrap().1.trim().to_string());
@@ -341,7 +419,10 @@ pub mod testing {
                         return;
                     }
                     if let Some(to) = &redirect_to {
-                        let _ = write!(w, "HTTP/1.1 302 Found\r\nlocation: http://{to}{path}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        let _ = write!(
+                            w,
+                            "HTTP/1.1 302 Found\r\nlocation: http://{to}{path}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        );
                         return;
                     }
                     let Some(data) = files.get(path.trim_start_matches('/')) else {
@@ -355,14 +436,21 @@ pub mod testing {
                         return;
                     }
                     let body = &data[a..=b];
-                    let _ = write!(w, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {a}-{b}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", data.len(), body.len());
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {a}-{b}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
                     let _ = w.write_all(body);
                 });
             }
         });
-        Origin { addr, seen_auth: seen }
+        Origin {
+            addr,
+            seen_auth: seen,
+        }
     }
-
 }
 
 #[cfg(test)]
@@ -372,8 +460,30 @@ mod tests {
 
     fn model_files() -> HashMap<String, Vec<u8>> {
         use ws_core::format::testing::*;
-        let st = safetensors(&[StTensor { name: "w", dtype: "F32", shape: vec![300_000], data: random_bytes(1_200_000, 3) }, StTensor { name: "b", dtype: "F32", shape: vec![8], data: random_bytes(32, 4) }], &[]);
-        HashMap::from([("model.safetensors".to_string(), st), ("config.json".to_string(), br#"{"model_type":"llama"}"#.to_vec())])
+        let st = safetensors(
+            &[
+                StTensor {
+                    name: "w",
+                    dtype: "F32",
+                    shape: vec![300_000],
+                    data: random_bytes(1_200_000, 3),
+                },
+                StTensor {
+                    name: "b",
+                    dtype: "F32",
+                    shape: vec![8],
+                    data: random_bytes(32, 4),
+                },
+            ],
+            &[],
+        );
+        HashMap::from([
+            ("model.safetensors".to_string(), st),
+            (
+                "config.json".to_string(),
+                br#"{"model_type":"llama"}"#.to_vec(),
+            ),
+        ])
     }
 
     struct Mem(HashMap<ObjectId, Vec<u8>>);
@@ -384,9 +494,29 @@ mod tests {
         }
     }
 
-    fn import_from(client: &WebClient, base: &str, files: &[&str]) -> (ws_core::manifest::Manifest, Mem) {
-        let opts = ws_core::builder::ImportOptions { name: "web".into(), revision: "1".into(), license: None, source: Some(base.into()), created_unix: 1, base: None };
-        let srcs: Vec<(String, Box<dyn FileSource>)> = files.iter().map(|f| (f.to_string(), Box::new(WebFile::open(client.clone(), &format!("{base}/{f}")).unwrap()) as Box<dyn FileSource>)).collect();
+    fn import_from(
+        client: &WebClient,
+        base: &str,
+        files: &[&str],
+    ) -> (ws_core::manifest::Manifest, Mem) {
+        let opts = ws_core::builder::ImportOptions {
+            name: "web".into(),
+            revision: "1".into(),
+            license: None,
+            source: Some(base.into()),
+            created_unix: 1,
+            base: None,
+        };
+        let srcs: Vec<(String, Box<dyn FileSource>)> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.to_string(),
+                    Box::new(WebFile::open(client.clone(), &format!("{base}/{f}")).unwrap())
+                        as Box<dyn FileSource>,
+                )
+            })
+            .collect();
         let mut sink = Mem(HashMap::new());
         let r = ws_core::builder::import_sources(&srcs, &opts, &mut sink).unwrap();
         (r.manifest, sink)
@@ -397,14 +527,31 @@ mod tests {
         let files = model_files();
         let o = serve(files.clone(), None, None);
         let base = format!("http://{}", o.addr);
-        let (remote, _) = import_from(&WebClient::new(None), &base, &["config.json", "model.safetensors"]);
+        let (remote, _) = import_from(
+            &WebClient::new(None),
+            &base,
+            &["config.json", "model.safetensors"],
+        );
         let dir = tempfile::tempdir().unwrap();
         for (n, b) in &files {
             std::fs::write(dir.path().join(n), b).unwrap();
         }
-        let opts = ws_core::builder::ImportOptions { name: "web".into(), revision: "1".into(), license: None, source: Some(base), created_unix: 1, base: None };
-        let local = ws_core::builder::import_path(dir.path(), &opts, &mut ws_core::builder::NullSink).unwrap();
-        assert_eq!(remote.root_id().unwrap(), local.manifest.root_id().unwrap(), "where the bytes came from does not change their identity");
+        let opts = ws_core::builder::ImportOptions {
+            name: "web".into(),
+            revision: "1".into(),
+            license: None,
+            source: Some(base),
+            created_unix: 1,
+            base: None,
+        };
+        let local =
+            ws_core::builder::import_path(dir.path(), &opts, &mut ws_core::builder::NullSink)
+                .unwrap();
+        assert_eq!(
+            remote.root_id().unwrap(),
+            local.manifest.root_id().unwrap(),
+            "where the bytes came from does not change their identity"
+        );
         assert_eq!(remote.tensors.len(), 2);
     }
 
@@ -414,18 +561,38 @@ mod tests {
         let o = serve(files.clone(), None, None);
         let base = format!("http://{}", o.addr);
         let (manifest, _) = import_from(&WebClient::new(None), &base, &["model.safetensors"]);
-        let seed = WebSeed { files: BTreeMap::from([("model.safetensors".to_string(), format!("{base}/model.safetensors"))]), auth_env: None, cache: false };
+        let seed = WebSeed {
+            files: BTreeMap::from([(
+                "model.safetensors".to_string(),
+                format!("{base}/model.safetensors"),
+            )]),
+            auth_env: None,
+            cache: false,
+        };
         let provider = ws_provider_stub::provider(&manifest, WebSource::new(&manifest, &seed));
         let t = provider.read_tensor("w").await.unwrap();
         let entry = manifest.tensor("w").unwrap();
-        assert_eq!(t, files["model.safetensors"][entry.offset as usize..(entry.offset + entry.len) as usize]);
+        assert_eq!(
+            t,
+            files["model.safetensors"][entry.offset as usize..(entry.offset + entry.len) as usize]
+        );
         // an origin serving different bytes for the same path
         let mut other = files.clone();
         other.get_mut("model.safetensors").unwrap()[500_000] ^= 0xFF;
         let liar = serve(other, None, None);
-        let bad_seed = WebSeed { files: BTreeMap::from([("model.safetensors".to_string(), format!("http://{}/model.safetensors", liar.addr))]), auth_env: None, cache: false };
+        let bad_seed = WebSeed {
+            files: BTreeMap::from([(
+                "model.safetensors".to_string(),
+                format!("http://{}/model.safetensors", liar.addr),
+            )]),
+            auth_env: None,
+            cache: false,
+        };
         let provider = ws_provider_stub::provider(&manifest, WebSource::new(&manifest, &bad_seed));
-        assert!(provider.read_tensor("w").await.is_err(), "corrupted chunks must be rejected, not served");
+        assert!(
+            provider.read_tensor("w").await.is_err(),
+            "corrupted chunks must be rejected, not served"
+        );
     }
 
     #[test]
@@ -436,13 +603,29 @@ mod tests {
         // the env var is read at request time; the seed stores only its name
         unsafe { std::env::set_var("WS_TEST_WEB_TOKEN", "s3cret") };
         let client = WebClient::new(Some("WS_TEST_WEB_TOKEN".into()));
-        let size = client.size_of(&format!("http://{}/config.json", origin.addr)).unwrap();
+        let size = client
+            .size_of(&format!("http://{}/config.json", origin.addr))
+            .unwrap();
         assert_eq!(size, 22);
-        assert!(origin.seen_auth.lock().unwrap().iter().any(|a| a.as_deref() == Some("Bearer s3cret")));
-        assert!(cdn.seen_auth.lock().unwrap().iter().all(|a| a.is_none()), "the redirect target must not receive the token: {:?}", cdn.seen_auth.lock().unwrap());
+        assert!(
+            origin
+                .seen_auth
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_deref() == Some("Bearer s3cret"))
+        );
+        assert!(
+            cdn.seen_auth.lock().unwrap().iter().all(|a| a.is_none()),
+            "the redirect target must not receive the token: {:?}",
+            cdn.seen_auth.lock().unwrap()
+        );
         // without the token the origin refuses
         let anon = WebClient::new(None);
-        assert!(anon.size_of(&format!("http://{}/config.json", origin.addr)).is_err());
+        assert!(
+            anon.size_of(&format!("http://{}/config.json", origin.addr))
+                .is_err()
+        );
     }
 
     #[test]
@@ -451,7 +634,11 @@ mod tests {
         let store = ObjectStore::open(dir.path()).unwrap();
         let root = ObjectId::of(b"m");
         assert!(load_seed(&store, &root).unwrap().is_none());
-        let seed = WebSeed { files: BTreeMap::from([("a".to_string(), "https://x/a".to_string())]), auth_env: Some("HF_TOKEN".into()), cache: true };
+        let seed = WebSeed {
+            files: BTreeMap::from([("a".to_string(), "https://x/a".to_string())]),
+            auth_env: Some("HF_TOKEN".into()),
+            cache: true,
+        };
         save_seed(&store, &root, &seed).unwrap();
         assert_eq!(load_seed(&store, &root).unwrap(), Some(seed));
         let raw = std::fs::read_to_string(seed_path(&store, &root)).unwrap();
@@ -462,7 +649,12 @@ mod tests {
     fn errors_are_specific() {
         let o = serve(model_files(), None, None);
         let c = WebClient::new(None);
-        assert!(c.size_of(&format!("http://{}/missing", o.addr)).unwrap_err().to_string().contains("404"));
+        assert!(
+            c.size_of(&format!("http://{}/missing", o.addr))
+                .unwrap_err()
+                .to_string()
+                .contains("404")
+        );
         assert!(c.size_of("http://127.0.0.1:1/x").is_err());
     }
 
@@ -474,21 +666,34 @@ mod tests {
             source: WebSource,
         }
         pub fn provider(m: &ws_core::manifest::Manifest, s: WebSource) -> Stub {
-            Stub { manifest: m.clone(), source: s }
+            Stub {
+                manifest: m.clone(),
+                source: s,
+            }
         }
         impl Stub {
             /// Reads a tensor's bytes through the source, verifying every chunk against the manifest.
             pub async fn read_tensor(&self, name: &str) -> Result<Vec<u8>> {
-                let t = self.manifest.tensor(name).ok_or_else(|| Error::NotFound(name.into()))?;
+                let t = self
+                    .manifest
+                    .tensor(name)
+                    .ok_or_else(|| Error::NotFound(name.into()))?;
                 let f = &self.manifest.files[t.file as usize];
                 let mut out = Vec::new();
                 let mut off = 0u64;
                 for c in &f.chunks {
                     let end = off + c.len as u64;
                     if end > t.offset && off < t.offset + t.len {
-                        let b = self.source.fetch(&c.id, c.len).await?.ok_or(Error::Unavailable(c.id))?;
+                        let b = self
+                            .source
+                            .fetch(&c.id, c.len)
+                            .await?
+                            .ok_or(Error::Unavailable(c.id))?;
                         if ObjectId::of(&b) != c.id {
-                            return Err(Error::Integrity { id: c.id, reason: "origin served different bytes".into() });
+                            return Err(Error::Integrity {
+                                id: c.id,
+                                reason: "origin served different bytes".into(),
+                            });
                         }
                         let (lo, hi) = (t.offset.max(off) - off, (t.offset + t.len).min(end) - off);
                         out.extend_from_slice(&b[lo as usize..hi as usize]);

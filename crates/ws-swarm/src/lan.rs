@@ -32,14 +32,25 @@ fn signed_bytes(pk: &[u8; 32], port: u16, ms: u64) -> Vec<u8> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn verify(b: &Beacon) -> bool {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let Ok(vk) = VerifyingKey::from_bytes(&b.public_key) else { return false };
-    let Ok(sig) = <[u8; 64]>::try_from(b.signature.as_slice()) else { return false };
-    vk.verify(&signed_bytes(&b.public_key, b.quic_port, b.unix_ms), &Signature::from_bytes(&sig)).is_ok()
+    let Ok(vk) = VerifyingKey::from_bytes(&b.public_key) else {
+        return false;
+    };
+    let Ok(sig) = <[u8; 64]>::try_from(b.signature.as_slice()) else {
+        return false;
+    };
+    vk.verify(
+        &signed_bytes(&b.public_key, b.quic_port, b.unix_ms),
+        &Signature::from_bytes(&sig),
+    )
+    .is_ok()
 }
 
 #[derive(Clone, Debug)]
@@ -55,7 +66,12 @@ pub struct LanConfig {
 impl LanConfig {
     /// Standard LAN setup: listen and broadcast on UDP port 47123.
     pub fn standard() -> Self {
-        LanConfig { bind: "0.0.0.0:47123".parse().unwrap(), targets: vec!["255.255.255.255:47123".parse().unwrap()], interval: Duration::from_secs(5), expiry: Duration::from_secs(20) }
+        LanConfig {
+            bind: "0.0.0.0:47123".parse().unwrap(),
+            targets: vec!["255.255.255.255:47123".parse().unwrap()],
+            interval: Duration::from_secs(5),
+            expiry: Duration::from_secs(20),
+        }
     }
 }
 
@@ -73,11 +89,17 @@ impl LanPeers {
     }
 
     pub fn contains(&self, id: &NodeId) -> bool {
-        self.map.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id)
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
     }
 
     fn insert(&self, c: Contact) {
-        self.map.lock().unwrap_or_else(|p| p.into_inner()).insert(c.id, (c, Instant::now()));
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(c.id, (c, Instant::now()));
     }
 }
 
@@ -99,17 +121,24 @@ impl Lan {
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((n, from)) = s.recv_from(&mut buf).await else { continue };
+                let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                    continue;
+                };
                 if n < 4 || &buf[..4] != MAGIC {
                     continue;
                 }
-                let Ok(b) = postcard::from_bytes::<Beacon>(&buf[4..n]) else { continue };
+                let Ok(b) = postcard::from_bytes::<Beacon>(&buf[4..n]) else {
+                    continue;
+                };
                 if !verify(&b) || now_ms().abs_diff(b.unix_ms) > 60_000 {
                     continue;
                 }
                 let id = NodeId::from_public_key(&b.public_key);
                 if id != me {
-                    p.insert(Contact { id, addr: SocketAddr::new(from.ip(), b.quic_port) });
+                    p.insert(Contact {
+                        id,
+                        addr: SocketAddr::new(from.ip(), b.quic_port),
+                    });
                 }
             }
         }));
@@ -121,7 +150,12 @@ impl Lan {
                 let ms = now_ms();
                 let pk = identity.public_key();
                 let sig = identity.sign(&signed_bytes(&pk, quic_port, ms)).to_vec();
-                if let Ok(body) = postcard::to_stdvec(&Beacon { public_key: pk, quic_port, unix_ms: ms, signature: sig }) {
+                if let Ok(body) = postcard::to_stdvec(&Beacon {
+                    public_key: pk,
+                    quic_port,
+                    unix_ms: ms,
+                    signature: sig,
+                }) {
                     let mut pkt = MAGIC.to_vec();
                     pkt.extend_from_slice(&body);
                     for t in &targets {
@@ -131,7 +165,11 @@ impl Lan {
                 tokio::time::sleep(interval).await;
             }
         }));
-        Ok(Lan { peers, expiry: cfg.expiry, tasks })
+        Ok(Lan {
+            peers,
+            expiry: cfg.expiry,
+            tasks,
+        })
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
@@ -163,8 +201,30 @@ mod tests {
         let (pa, pb) = (probe_a.local_addr().unwrap(), probe_b.local_addr().unwrap());
         drop((probe_a, probe_b));
         let fast = Duration::from_millis(50);
-        let la = Lan::start(a_id.clone(), 4001, LanConfig { bind: pa, targets: vec![pb], interval: fast, expiry: Duration::from_secs(5) }).await.unwrap();
-        let lb = Lan::start(b_id.clone(), 4002, LanConfig { bind: pb, targets: vec![pa], interval: fast, expiry: Duration::from_secs(5) }).await.unwrap();
+        let la = Lan::start(
+            a_id.clone(),
+            4001,
+            LanConfig {
+                bind: pa,
+                targets: vec![pb],
+                interval: fast,
+                expiry: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        let lb = Lan::start(
+            b_id.clone(),
+            4002,
+            LanConfig {
+                bind: pb,
+                targets: vec![pa],
+                interval: fast,
+                expiry: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
         for _ in 0..40 {
             if !la.contacts().is_empty() && !lb.contacts().is_empty() {
                 break;
@@ -175,12 +235,21 @@ mod tests {
         assert_eq!(seen_by_a.len(), 1);
         assert_eq!(seen_by_a[0].id, b_id.id);
         assert_eq!(seen_by_a[0].addr.port(), 4002);
-        assert!(lb.contacts().iter().any(|c| c.id == a_id.id && c.addr.port() == 4001));
+        assert!(
+            lb.contacts()
+                .iter()
+                .any(|c| c.id == a_id.id && c.addr.port() == 4001)
+        );
 
         // a forged beacon (valid layout, wrong signature) is ignored
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let evil = Identity::generate().unwrap();
-        let mut b = Beacon { public_key: evil.public_key(), quic_port: 9, unix_ms: now_ms(), signature: vec![0; 64] };
+        let mut b = Beacon {
+            public_key: evil.public_key(),
+            quic_port: 9,
+            unix_ms: now_ms(),
+            signature: vec![0; 64],
+        };
         b.signature[0] = 1;
         let mut pkt = MAGIC.to_vec();
         pkt.extend(postcard::to_stdvec(&b).unwrap());

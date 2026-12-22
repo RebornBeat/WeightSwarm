@@ -34,23 +34,45 @@ pub struct Outcome {
 pub fn standard_field() -> Vec<Contender> {
     let mut v = Vec::new();
     for f in Format::ALL {
-        v.push(Contender { name: f.name().to_string(), format: f, importance: false });
+        v.push(Contender {
+            name: f.name().to_string(),
+            format: f,
+            importance: false,
+        });
     }
     for f in Format::QUANTISED {
-        v.push(Contender { name: format!("{}+imp", f.name()), format: f, importance: true });
+        v.push(Contender {
+            name: format!("{}+imp", f.name()),
+            format: f,
+            importance: true,
+        });
     }
     v
 }
 
-pub fn run(weights: &[f32], cols: usize, activations: &[Vec<f32>], field: &[Contender], timing_reps: usize) -> Vec<Outcome> {
+pub fn run(
+    weights: &[f32],
+    cols: usize,
+    activations: &[Vec<f32>],
+    field: &[Contender],
+    timing_reps: usize,
+) -> Vec<Outcome> {
     let rows = weights.len() / cols;
     let importance = importance_from_activations(activations, cols);
     field
         .iter()
         .map(|c| {
-            let q = QuantMatrix::quantize(c.format, weights, cols, c.importance.then_some(importance.as_slice()));
+            let q = QuantMatrix::quantize(
+                c.format,
+                weights,
+                cols,
+                c.importance.then_some(importance.as_slice()),
+            );
             let deq = q.dequantize();
-            let x = activations.first().cloned().unwrap_or_else(|| vec![1.0; cols]);
+            let x = activations
+                .first()
+                .cloned()
+                .unwrap_or_else(|| vec![1.0; cols]);
             let mut y = vec![0f32; rows];
             let mut times: Vec<f64> = (0..timing_reps.max(1))
                 .map(|_| {
@@ -78,9 +100,15 @@ pub fn run(weights: &[f32], cols: usize, activations: &[Vec<f32>], field: &[Cont
 /// Outcomes not dominated on (bytes, output error, matvec time).
 pub fn pareto_front(outcomes: &[Outcome]) -> Vec<&Outcome> {
     let dominates = |a: &Outcome, b: &Outcome| {
-        a.bytes <= b.bytes && a.output_error <= b.output_error && a.matvec_ns <= b.matvec_ns && (a.bytes < b.bytes || a.output_error < b.output_error || a.matvec_ns < b.matvec_ns)
+        a.bytes <= b.bytes
+            && a.output_error <= b.output_error
+            && a.matvec_ns <= b.matvec_ns
+            && (a.bytes < b.bytes || a.output_error < b.output_error || a.matvec_ns < b.matvec_ns)
     };
-    outcomes.iter().filter(|o| !outcomes.iter().any(|p| dominates(p, o))).collect()
+    outcomes
+        .iter()
+        .filter(|o| !outcomes.iter().any(|p| dominates(p, o)))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,8 +122,15 @@ pub struct Constraints {
 pub fn select<'a>(outcomes: &'a [Outcome], c: &Constraints) -> Option<&'a Outcome> {
     outcomes
         .iter()
-        .filter(|o| c.max_output_error.is_none_or(|e| o.output_error <= e) && c.max_bytes.is_none_or(|b| o.bytes <= b))
-        .min_by(|a, b| a.matvec_ns.total_cmp(&b.matvec_ns).then(a.output_error.total_cmp(&b.output_error)))
+        .filter(|o| {
+            c.max_output_error.is_none_or(|e| o.output_error <= e)
+                && c.max_bytes.is_none_or(|b| o.bytes <= b)
+        })
+        .min_by(|a, b| {
+            a.matvec_ns
+                .total_cmp(&b.matvec_ns)
+                .then(a.output_error.total_cmp(&b.output_error))
+        })
 }
 
 #[cfg(test)]
@@ -106,12 +141,18 @@ mod tests {
     fn fixture() -> (Vec<f32>, usize, Vec<Vec<f32>>) {
         let (rows, cols) = (64, 256);
         let mut rng = ws_telemetry::stats::Rng::new(11);
-        let w: Vec<f32> = (0..rows * cols).map(|_| (rng.unit() as f32 - 0.5) * 0.08).collect();
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|_| (rng.unit() as f32 - 0.5) * 0.08)
+            .collect();
         let mut acts = Vec::new();
         let mut r2 = Rng::new(12);
         for _ in 0..16 {
             // a few channels carry far more energy, as in real activations
-            acts.push((0..cols).map(|c| (r2.unit() as f32 - 0.5) * if c % 32 == 0 { 8.0 } else { 0.5 }).collect());
+            acts.push(
+                (0..cols)
+                    .map(|c| (r2.unit() as f32 - 0.5) * if c % 32 == 0 { 8.0 } else { 0.5 })
+                    .collect(),
+            );
         }
         (w, cols, acts)
     }
@@ -122,12 +163,24 @@ mod tests {
         let out = run(&w, cols, &acts, &standard_field(), 3);
         let get = |n: &str| out.iter().find(|o| o.name == n).unwrap();
         assert!((get("Q4_0").effective_bpw - 4.5).abs() < 1e-9);
-        assert!(get("Q4_0").bytes < get("Q5_0").bytes && get("Q5_0").bytes < get("Q8_0").bytes && get("Q8_0").bytes < get("F16").bytes);
-        assert!(get("Q4_0").output_error > get("Q5_0").output_error && get("Q5_0").output_error > get("Q8_0").output_error);
+        assert!(
+            get("Q4_0").bytes < get("Q5_0").bytes
+                && get("Q5_0").bytes < get("Q8_0").bytes
+                && get("Q8_0").bytes < get("F16").bytes
+        );
+        assert!(
+            get("Q4_0").output_error > get("Q5_0").output_error
+                && get("Q5_0").output_error > get("Q8_0").output_error
+        );
         assert!(get("F32").output_error < 1e-6);
         // importance weighting improves output error at identical size
         assert_eq!(get("Q4_0").bytes, get("Q4_0+imp").bytes);
-        assert!(get("Q4_0+imp").output_error < get("Q4_0").output_error, "{} vs {}", get("Q4_0+imp").output_error, get("Q4_0").output_error);
+        assert!(
+            get("Q4_0+imp").output_error < get("Q4_0").output_error,
+            "{} vs {}",
+            get("Q4_0+imp").output_error,
+            get("Q4_0").output_error
+        );
     }
 
     #[test]
@@ -137,13 +190,48 @@ mod tests {
         let front = pareto_front(&out);
         assert!(!front.is_empty() && front.len() < out.len());
         for o in &out {
-            let dominated = out.iter().any(|p| p.bytes <= o.bytes && p.output_error <= o.output_error && p.matvec_ns <= o.matvec_ns && (p.bytes < o.bytes || p.output_error < o.output_error || p.matvec_ns < o.matvec_ns));
-            assert_eq!(front.iter().any(|f| f.name == o.name), !dominated, "{}", o.name);
+            let dominated = out.iter().any(|p| {
+                p.bytes <= o.bytes
+                    && p.output_error <= o.output_error
+                    && p.matvec_ns <= o.matvec_ns
+                    && (p.bytes < o.bytes
+                        || p.output_error < o.output_error
+                        || p.matvec_ns < o.matvec_ns)
+            });
+            assert_eq!(
+                front.iter().any(|f| f.name == o.name),
+                !dominated,
+                "{}",
+                o.name
+            );
         }
-        let tight = select(&out, &Constraints { max_output_error: Some(0.005), max_bytes: None }).unwrap();
+        let tight = select(
+            &out,
+            &Constraints {
+                max_output_error: Some(0.005),
+                max_bytes: None,
+            },
+        )
+        .unwrap();
         assert!(tight.output_error <= 0.005);
-        let small = select(&out, &Constraints { max_output_error: None, max_bytes: Some(out.iter().find(|o| o.name == "Q4_0").unwrap().bytes) }).unwrap();
+        let small = select(
+            &out,
+            &Constraints {
+                max_output_error: None,
+                max_bytes: Some(out.iter().find(|o| o.name == "Q4_0").unwrap().bytes),
+            },
+        )
+        .unwrap();
         assert!(small.bytes <= out.iter().find(|o| o.name == "Q4_0").unwrap().bytes);
-        assert!(select(&out, &Constraints { max_output_error: Some(-1.0), max_bytes: None }).is_none());
+        assert!(
+            select(
+                &out,
+                &Constraints {
+                    max_output_error: Some(-1.0),
+                    max_bytes: None
+                }
+            )
+            .is_none()
+        );
     }
 }

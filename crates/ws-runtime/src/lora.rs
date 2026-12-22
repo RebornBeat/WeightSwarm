@@ -21,11 +21,29 @@ pub struct Lora {
 }
 
 impl Lora {
-    pub fn new(a: Vec<f32>, b: Vec<f32>, rank: usize, rows: usize, cols: usize, scale: f32) -> Result<Lora> {
+    pub fn new(
+        a: Vec<f32>,
+        b: Vec<f32>,
+        rank: usize,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+    ) -> Result<Lora> {
         if rank == 0 || a.len() != rank * cols || b.len() != rows * rank {
-            return Err(Error::Config(format!("LoRA factors do not fit: A has {} values (want {rank}×{cols}), B has {} (want {rows}×{rank})", a.len(), b.len())));
+            return Err(Error::Config(format!(
+                "LoRA factors do not fit: A has {} values (want {rank}×{cols}), B has {} (want {rows}×{rank})",
+                a.len(),
+                b.len()
+            )));
         }
-        Ok(Lora { a, b, rank, rows, cols, scale })
+        Ok(Lora {
+            a,
+            b,
+            rank,
+            rows,
+            cols,
+            scale,
+        })
     }
 
     pub fn bytes(&self) -> usize {
@@ -88,10 +106,27 @@ impl Adapter {
 /// `rank` and the scaling from a PEFT `adapter_config.json`: `lora_alpha / r`,
 /// or `lora_alpha / √r` for rank-stabilised LoRA.
 pub fn parse_adapter_config(text: &str) -> Result<(usize, f32)> {
-    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| Error::Config(format!("adapter_config.json: {e}")))?;
-    let r = v.get("r").and_then(|x| x.as_u64()).filter(|r| *r > 0).ok_or_else(|| Error::Config("adapter_config.json lacks a positive 'r'".into()))? as usize;
-    let alpha = v.get("lora_alpha").and_then(|x| x.as_f64()).unwrap_or(r as f64);
-    let scale = if v.get("use_rslora").and_then(|x| x.as_bool()).unwrap_or(false) { alpha / (r as f64).sqrt() } else { alpha / r as f64 };
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| Error::Config(format!("adapter_config.json: {e}")))?;
+    let r = v
+        .get("r")
+        .and_then(|x| x.as_u64())
+        .filter(|r| *r > 0)
+        .ok_or_else(|| Error::Config("adapter_config.json lacks a positive 'r'".into()))?
+        as usize;
+    let alpha = v
+        .get("lora_alpha")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(r as f64);
+    let scale = if v
+        .get("use_rslora")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        alpha / (r as f64).sqrt()
+    } else {
+        alpha / r as f64
+    };
     Ok((r, scale as f32))
 }
 
@@ -102,7 +137,8 @@ pub fn peft_target(name: &str) -> Option<(String, bool)> {
     if let Some(path) = rest.strip_suffix(".lora_A.weight") {
         Some((format!("{path}.weight"), true))
     } else {
-        rest.strip_suffix(".lora_B.weight").map(|path| (format!("{path}.weight"), false))
+        rest.strip_suffix(".lora_B.weight")
+            .map(|path| (format!("{path}.weight"), false))
     }
 }
 
@@ -112,26 +148,54 @@ mod tests {
 
     #[test]
     fn config_scaling_follows_the_peft_conventions() {
-        assert_eq!(parse_adapter_config(r#"{"r":8,"lora_alpha":16}"#).unwrap(), (8, 2.0));
+        assert_eq!(
+            parse_adapter_config(r#"{"r":8,"lora_alpha":16}"#).unwrap(),
+            (8, 2.0)
+        );
         let (r, s) = parse_adapter_config(r#"{"r":16,"lora_alpha":32,"use_rslora":true}"#).unwrap();
         assert_eq!(r, 16);
         assert!((s - 8.0).abs() < 1e-6, "alpha / sqrt(r)");
-        assert_eq!(parse_adapter_config(r#"{"r":4}"#).unwrap().1, 1.0, "alpha defaults to r");
-        assert!(parse_adapter_config(r#"{"lora_alpha":4}"#).is_err() && parse_adapter_config(r#"{"r":0}"#).is_err() && parse_adapter_config("nope").is_err());
+        assert_eq!(
+            parse_adapter_config(r#"{"r":4}"#).unwrap().1,
+            1.0,
+            "alpha defaults to r"
+        );
+        assert!(
+            parse_adapter_config(r#"{"lora_alpha":4}"#).is_err()
+                && parse_adapter_config(r#"{"r":0}"#).is_err()
+                && parse_adapter_config("nope").is_err()
+        );
     }
 
     #[test]
     fn tensor_names_map_to_the_weights_they_modify() {
-        assert_eq!(peft_target("base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight"), Some(("model.layers.3.self_attn.q_proj.weight".into(), true)));
-        assert_eq!(peft_target("base_model.model.model.layers.0.mlp.down_proj.lora_B.weight"), Some(("model.layers.0.mlp.down_proj.weight".into(), false)));
+        assert_eq!(
+            peft_target("base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight"),
+            Some(("model.layers.3.self_attn.q_proj.weight".into(), true))
+        );
+        assert_eq!(
+            peft_target("base_model.model.model.layers.0.mlp.down_proj.lora_B.weight"),
+            Some(("model.layers.0.mlp.down_proj.weight".into(), false))
+        );
         assert_eq!(peft_target("model.layers.0.mlp.down_proj.weight"), None);
-        assert_eq!(peft_target("base_model.model.lm_head.lora_embedding_A"), None);
+        assert_eq!(
+            peft_target("base_model.model.lm_head.lora_embedding_A"),
+            None
+        );
     }
 
     #[test]
     fn shapes_are_validated_and_the_dense_update_is_b_times_a_scaled() {
         assert!(Lora::new(vec![0.0; 5], vec![0.0; 6], 2, 3, 3, 1.0).is_err());
-        let l = Lora::new(vec![1.0, 2.0, 3.0, 0.0, 1.0, 0.0], vec![1.0, 0.0, 0.0, 1.0], 2, 2, 3, 0.5).unwrap();
+        let l = Lora::new(
+            vec![1.0, 2.0, 3.0, 0.0, 1.0, 0.0],
+            vec![1.0, 0.0, 0.0, 1.0],
+            2,
+            2,
+            3,
+            0.5,
+        )
+        .unwrap();
         // B = [[1,0],[0,1]] so B·A = A; scaled by 0.5
         assert_eq!(l.dense(), vec![0.5, 1.0, 1.5, 0.0, 0.5, 0.0]);
         let mut t = [0.0; 2];

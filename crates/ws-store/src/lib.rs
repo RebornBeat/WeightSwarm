@@ -11,7 +11,7 @@ pub mod web;
 pub use link::LinkIndex;
 pub use object_store::{GcReport, LinkFile, LinkRecord, ObjectStore, StoreSink, StoreStats};
 pub use ram::{RamCache, RamStats};
-pub use source::{LinkSource, ObjectSource, StoreSource, Tier};
+pub use source::{LinkSource, MappedChunk, ObjectSource, StoreSource, Tier};
 
 use std::sync::Arc;
 
@@ -24,10 +24,15 @@ pub fn local_sources(store: &ObjectStore) -> Result<Vec<Arc<dyn ObjectSource>>> 
     for rec in store.load_links()? {
         match store.load_envelope(&rec.manifest) {
             Ok(env) => index.add(&env.manifest, &rec),
-            Err(e) => tracing::warn!(manifest = %rec.manifest, error = %e, "link record without manifest"),
+            Err(e) => {
+                tracing::warn!(manifest = %rec.manifest, error = %e, "link record without manifest")
+            }
         }
     }
-    Ok(vec![Arc::new(StoreSource::new(store.clone())), Arc::new(LinkSource::new(index))])
+    Ok(vec![
+        Arc::new(StoreSource::new(store.clone())),
+        Arc::new(LinkSource::new(index)),
+    ])
 }
 
 /// Convenience used by tools: the set of chunk ids of a stored manifest that
@@ -35,5 +40,10 @@ pub fn local_sources(store: &ObjectStore) -> Result<Vec<Arc<dyn ObjectSource>>> 
 pub fn missing_locally(store: &ObjectStore, root: &ObjectId) -> Result<usize> {
     let env = store.load_envelope(root)?;
     let sources = local_sources(store)?;
-    Ok(env.manifest.unique_chunk_ids().iter().filter(|id| !sources.iter().any(|s| s.contains(id))).count())
+    Ok(env
+        .manifest
+        .unique_chunk_ids()
+        .iter()
+        .filter(|id| !sources.iter().any(|s| s.contains(id)))
+        .count())
 }

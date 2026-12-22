@@ -41,13 +41,22 @@ pub fn prune(data: &[f32], rows: usize, cols: usize) -> Option<Sparse24> {
     if let Some(lo) = pending {
         positions.push(lo);
     }
-    Some(Sparse24 { rows, cols, values, positions })
+    Some(Sparse24 {
+        rows,
+        cols,
+        values,
+        positions,
+    })
 }
 
 impl Sparse24 {
     fn code(&self, group: usize) -> (usize, usize) {
         let byte = self.positions[group / 2];
-        let nib = if group.is_multiple_of(2) { byte & 0xF } else { byte >> 4 };
+        let nib = if group.is_multiple_of(2) {
+            byte & 0xF
+        } else {
+            byte >> 4
+        };
         ((nib & 3) as usize, (nib >> 2) as usize)
     }
 
@@ -86,7 +95,11 @@ impl Sparse24 {
 /// Relative Frobenius error introduced by pruning.
 pub fn pruning_error(original: &[f32], s: &Sparse24) -> f64 {
     let pruned = s.to_dense();
-    let num: f64 = original.iter().zip(&pruned).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+    let num: f64 = original
+        .iter()
+        .zip(&pruned)
+        .map(|(a, b)| ((a - b) as f64).powi(2))
+        .sum();
     let den: f64 = original.iter().map(|a| (*a as f64).powi(2)).sum();
     if den == 0.0 { 0.0 } else { (num / den).sqrt() }
 }
@@ -96,9 +109,13 @@ mod tests {
     use super::*;
 
     pub(crate) fn lcg(seed: u64) -> impl FnMut() -> f32 {
-        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         }
     }
@@ -106,7 +123,11 @@ mod tests {
     #[test]
     fn the_two_largest_of_every_four_survive() {
         let s = prune(&[0.1, -5.0, 0.2, 3.0, 1.0, 1.0, 1.0, 1.0], 1, 8).unwrap();
-        assert_eq!(s.to_dense(), vec![0.0, -5.0, 0.0, 3.0, 1.0, 1.0, 0.0, 0.0], "ties keep the earlier positions");
+        assert_eq!(
+            s.to_dense(),
+            vec![0.0, -5.0, 0.0, 3.0, 1.0, 1.0, 0.0, 0.0],
+            "ties keep the earlier positions"
+        );
         assert_eq!(s.values.len(), 4);
         assert!(prune(&[1.0; 6], 1, 6).is_none() && prune(&[1.0; 7], 1, 8).is_none());
     }
@@ -141,7 +162,13 @@ mod tests {
         let e = pruning_error(&w, &s);
         assert!(e < 0.35, "{e}");
         let uniform: Vec<f32> = (0..8 * 12).map(|_| r()).collect();
-        assert!(pruning_error(&uniform, &prune(&uniform, 8, 12).unwrap()) > e, "peaky tensors tolerate 2:4 better");
-        assert_eq!(pruning_error(&[0.0; 8], &prune(&[0.0; 8], 1, 8).unwrap()), 0.0);
+        assert!(
+            pruning_error(&uniform, &prune(&uniform, 8, 12).unwrap()) > e,
+            "peaky tensors tolerate 2:4 better"
+        );
+        assert_eq!(
+            pruning_error(&[0.0; 8], &prune(&[0.0; 8], 1, 8).unwrap()),
+            0.0
+        );
     }
 }

@@ -15,7 +15,11 @@ pub fn layernorm(out: &mut [f32], x: &[f32], weight: &[f32], bias: Option<&[f32]
     debug_assert!(out.len() == x.len() && x.len() == weight.len());
     let n = x.len() as f64;
     let mean = x.iter().map(|v| *v as f64).sum::<f64>() / n;
-    let var = x.iter().map(|v| (*v as f64 - mean) * (*v as f64 - mean)).sum::<f64>() / n;
+    let var = x
+        .iter()
+        .map(|v| (*v as f64 - mean) * (*v as f64 - mean))
+        .sum::<f64>()
+        / n;
     let inv = 1.0 / ((var + eps as f64).sqrt() as f32);
     let mean = mean as f32;
     for (i, ((o, v), w)) in out.iter_mut().zip(x).zip(weight).enumerate() {
@@ -65,19 +69,36 @@ pub fn gelu(x: f32) -> f32 {
 
 /// Per-pair rotation frequencies `theta^(-2i/head_dim)`.
 pub fn rope_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
-    (0..head_dim / 2).map(|i| theta.powf(-2.0 * i as f32 / head_dim as f32)).collect()
+    (0..head_dim / 2)
+        .map(|i| theta.powf(-2.0 * i as f32 / head_dim as f32))
+        .collect()
 }
 
 /// Rotates every head of `x` (`heads × head_dim`) to position `pos`.
-pub fn rope(x: &mut [f32], heads: usize, head_dim: usize, pos: usize, freqs: &[f32], interleaved: bool) {
+pub fn rope(
+    x: &mut [f32],
+    heads: usize,
+    head_dim: usize,
+    pos: usize,
+    freqs: &[f32],
+    interleaved: bool,
+) {
     // `freqs.len()` pairs are rotated; when it is less than `head_dim / 2` only the first
     // `2 * freqs.len()` dimensions of each head rotate (partial rotary embeddings)
-    let half = if interleaved { head_dim / 2 } else { freqs.len().min(head_dim / 2) };
+    let half = if interleaved {
+        head_dim / 2
+    } else {
+        freqs.len().min(head_dim / 2)
+    };
     for h in 0..heads {
         let v = &mut x[h * head_dim..(h + 1) * head_dim];
         for (i, f) in freqs.iter().enumerate().take(head_dim / 2) {
             let (s, c) = (pos as f32 * f).sin_cos();
-            let (a, b) = if interleaved { (2 * i, 2 * i + 1) } else { (i, i + half) };
+            let (a, b) = if interleaved {
+                (2 * i, 2 * i + 1)
+            } else {
+                (i, i + half)
+            };
             let (x0, x1) = (v[a], v[b]);
             v[a] = x0 * c - x1 * s;
             v[b] = x0 * s + x1 * c;
@@ -102,8 +123,17 @@ mod tests {
         let var = out.iter().map(|v| v * v).sum::<f32>() / 4.0;
         assert!((var - 1.0).abs() < 1e-5, "unit variance");
         let mut shifted = [0.0; 4];
-        layernorm(&mut shifted, &x, &[2.0; 4], Some(&[1.0, 0.0, 0.0, -1.0]), 0.0);
-        assert!((shifted[0] - (2.0 * out[0] + 1.0)).abs() < 1e-5 && (shifted[3] - (2.0 * out[3] - 1.0)).abs() < 1e-5);
+        layernorm(
+            &mut shifted,
+            &x,
+            &[2.0; 4],
+            Some(&[1.0, 0.0, 0.0, -1.0]),
+            0.0,
+        );
+        assert!(
+            (shifted[0] - (2.0 * out[0] + 1.0)).abs() < 1e-5
+                && (shifted[3] - (2.0 * out[3] - 1.0)).abs() < 1e-5
+        );
     }
 
     #[test]
@@ -121,7 +151,10 @@ mod tests {
         assert!((x.iter().sum::<f32>() - 1.0).abs() < 1e-6 && x[1] > x[0] && x[0] > x[2]);
         let mut all_inf = [f32::NEG_INFINITY; 4];
         softmax(&mut all_inf);
-        assert!(all_inf.iter().all(|v| (*v - 0.25).abs() < 1e-6), "degenerate input becomes uniform, not NaN");
+        assert!(
+            all_inf.iter().all(|v| (*v - 0.25).abs() < 1e-6),
+            "degenerate input becomes uniform, not NaN"
+        );
     }
 
     #[test]
@@ -141,15 +174,25 @@ mod tests {
             assert!((n0 - n1).abs() < 1e-4, "rotation preserves length");
             let a = dot(&rot(&q, 10), &rot(&k, 4));
             let b = dot(&rot(&q, 110), &rot(&k, 104));
-            assert!((a - b).abs() < 1e-3, "score depends on the offset (6) only: {a} vs {b}");
-            assert!((rot(&q, 0).iter().zip(&q).all(|(x, y)| (x - y).abs() < 1e-6)), "position 0 is the identity");
+            assert!(
+                (a - b).abs() < 1e-3,
+                "score depends on the offset (6) only: {a} vs {b}"
+            );
+            assert!(
+                (rot(&q, 0).iter().zip(&q).all(|(x, y)| (x - y).abs() < 1e-6)),
+                "position 0 is the identity"
+            );
         }
     }
 
     #[test]
     fn gelu_tanh_known_values() {
         assert!(gelu_tanh(0.0).abs() < 1e-9);
-        assert!((gelu_tanh(1.0) - 0.841_192).abs() < 1e-4, "{}", gelu_tanh(1.0));
+        assert!(
+            (gelu_tanh(1.0) - 0.841_192).abs() < 1e-4,
+            "{}",
+            gelu_tanh(1.0)
+        );
         assert!((gelu_tanh(-1.0) + 0.158_808).abs() < 1e-4);
         assert!((gelu_tanh(6.0) - 6.0).abs() < 1e-3 && gelu_tanh(-6.0).abs() < 1e-3);
     }
@@ -161,8 +204,17 @@ mod tests {
         let q: Vec<f32> = (0..hd).map(|i| 1.0 + i as f32).collect();
         let mut r = q.clone();
         rope(&mut r, 1, hd, 9, &freqs, false);
-        assert_eq!(r[4..], q[4..], "dimensions past the rotary part are unchanged");
-        assert!(r[..4].iter().zip(&q[..4]).any(|(a, b)| (a - b).abs() > 1e-3));
+        assert_eq!(
+            r[4..],
+            q[4..],
+            "dimensions past the rotary part are unchanged"
+        );
+        assert!(
+            r[..4]
+                .iter()
+                .zip(&q[..4])
+                .any(|(a, b)| (a - b).abs() > 1e-3)
+        );
         let n0: f32 = q[..4].iter().map(|x| x * x).sum();
         let n1: f32 = r[..4].iter().map(|x| x * x).sum();
         assert!((n0 - n1).abs() < 1e-4);
@@ -178,6 +230,8 @@ mod tests {
 
     #[test]
     fn silu_known_values() {
-        assert!(silu(0.0).abs() < 1e-9 && (silu(10.0) - 10.0).abs() < 1e-3 && silu(-10.0).abs() < 1e-3);
+        assert!(
+            silu(0.0).abs() < 1e-9 && (silu(10.0) - 10.0).abs() < 1e-3 && silu(-10.0).abs() < 1e-3
+        );
     }
 }

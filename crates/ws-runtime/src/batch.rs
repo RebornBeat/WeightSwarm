@@ -80,7 +80,12 @@ pub struct BatchConfig {
 
 impl Default for BatchConfig {
     fn default() -> Self {
-        BatchConfig { max_seqs: 8, prefill_budget: 256, kv: KvFormat::F32, idle_caches: 8 }
+        BatchConfig {
+            max_seqs: 8,
+            prefill_budget: 256,
+            kv: KvFormat::F32,
+            idle_caches: 8,
+        }
     }
 }
 
@@ -124,23 +129,35 @@ pub struct BatchStats {
 pub struct BatchEngine {
     model: Arc<Model>,
     cfg: BatchConfig,
-    waiting: VecDeque<Request>,
+    waiting: VecDeque<(Request, std::time::Instant)>,
     active: Vec<Seq>,
     idle: Vec<(Vec<u32>, KvCache)>,
     pub stats: BatchStats,
+    /// Records how long each request waited in the queue before it was admitted.
+    pub queue_times: Arc<crate::metrics::Histogram>,
 }
 
 impl BatchEngine {
     pub fn new(model: Arc<Model>, cfg: BatchConfig) -> BatchEngine {
-        BatchEngine { model, cfg, waiting: VecDeque::new(), active: Vec::new(), idle: Vec::new(), stats: BatchStats::default() }
+        BatchEngine {
+            model,
+            cfg,
+            waiting: VecDeque::new(),
+            active: Vec::new(),
+            idle: Vec::new(),
+            stats: BatchStats::default(),
+            queue_times: Arc::default(),
+        }
     }
 
     pub fn submit(&mut self, mut r: Request) {
         if r.prompt.is_empty() {
-            let _ = r.sink.send(Ev::Failed("the prompt must contain at least one token".into()));
+            let _ = r.sink.send(Ev::Failed(
+                "the prompt must contain at least one token".into(),
+            ));
             return;
         }
-        self.waiting.push_back(r);
+        self.waiting.push_back((r, std::time::Instant::now()));
     }
 
     pub fn has_work(&self) -> bool {
@@ -156,24 +173,50 @@ impl BatchEngine {
     }
 
     fn take_cache(&mut self, prompt: &[u32]) -> (KvCache, usize) {
-        let best = self.idle.iter().enumerate().map(|(i, (t, _))| (t.iter().zip(prompt).take_while(|(a, b)| a == b).count(), i)).max();
+        let best = self
+            .idle
+            .iter()
+            .enumerate()
+            .map(|(i, (t, _))| (t.iter().zip(prompt).take_while(|(a, b)| a == b).count(), i))
+            .max();
         // an unrelated prompt gets a fresh cache: recycling an idle one would destroy a conversation that may continue
-        let (mut cache, common) = match best {
-            Some((n, i)) if n > 0 => (self.idle.swap_remove(i).1, n),
+        let (cache, keep) = match best {
+            // the prompt continues the cached conversation: take the cache over, nothing is copied
+            Some((n, i)) if n > 0 && n == self.idle[i].0.len() => {
+                let mut cache = self.idle.swap_remove(i).1;
+                let keep = n.min(prompt.len() - 1).min(cache.len());
+                cache.truncate(keep);
+                (cache, keep)
+            }
+            // it only shares a prefix (a common system prompt, a branch): copy that prefix and leave the
+            // cached conversation intact so it can still be continued
+            Some((n, i)) if n > 0 => {
+                let keep = n.min(prompt.len() - 1).min(self.idle[i].1.len());
+                (self.idle[i].1.prefix(keep), keep)
+            }
             _ => (KvCache::new(&self.model.cfg, self.cfg.kv), 0),
         };
-        let keep = common.min(prompt.len() - 1).min(cache.len());
-        cache.truncate(keep);
         (cache, keep)
     }
 
     fn admit(&mut self) {
         while self.active.len() < self.cfg.max_seqs.max(1) {
-            let Some(r) = self.waiting.pop_front() else { break };
+            let Some((r, queued_at)) = self.waiting.pop_front() else {
+                break;
+            };
+            self.queue_times.observe(queued_at.elapsed());
             let (cache, reused) = self.take_cache(&r.prompt);
             self.stats.prompt_tokens += r.prompt.len() as u64;
             self.stats.reused_prefix_tokens += reused as u64;
-            self.active.push(Seq { tokens: r.prompt, cache, params: r.params, sampler: Sampler::new(r.sampler), sink: r.sink, generated: 0, constraint: r.constraint });
+            self.active.push(Seq {
+                tokens: r.prompt,
+                cache,
+                params: r.params,
+                sampler: Sampler::new(r.sampler),
+                sink: r.sink,
+                generated: 0,
+                constraint: r.constraint,
+            });
         }
     }
 
@@ -192,7 +235,7 @@ impl BatchEngine {
         let model = self.model.clone();
 
         // drop clients that went away, queued or running
-        self.waiting.retain(|r| !r.sink.closed());
+        self.waiting.retain(|(r, _)| !r.sink.closed());
         for i in (0..self.active.len()).rev() {
             if self.active[i].sink.closed() {
                 let s = self.active.remove(i);
@@ -224,7 +267,13 @@ impl BatchEngine {
         }
 
         // 3. one batched decode pass over every ready, listening sequence
-        let ready: Vec<usize> = (0..self.active.len()).filter(|i| self.active[*i].prefilled() && self.active[*i].sink.ready() && !failed.iter().any(|f| f.0 == *i)).collect();
+        let ready: Vec<usize> = (0..self.active.len())
+            .filter(|i| {
+                self.active[*i].prefilled()
+                    && self.active[*i].sink.ready()
+                    && !failed.iter().any(|f| f.0 == *i)
+            })
+            .collect();
         let mut finished: Vec<(usize, Option<Finish>)> = Vec::new(); // None = abandoned
         if !ready.is_empty() {
             let logits = {
@@ -234,7 +283,10 @@ impl BatchEngine {
                 for &i in &ready {
                     let (_, tail) = std::mem::take(&mut rest).split_at_mut(i - offset);
                     let (head, tail) = tail.split_first_mut().expect("index in range");
-                    slots.push(Slot { token: *head.tokens.last().expect("non-empty"), cache: &mut head.cache });
+                    slots.push(Slot {
+                        token: *head.tokens.last().expect("non-empty"),
+                        cache: &mut head.cache,
+                    });
                     rest = tail;
                     offset = i + 1;
                 }
@@ -248,25 +300,36 @@ impl BatchEngine {
                         let s = &mut self.active[i];
                         let t = match &mut s.constraint {
                             None => s.sampler.sample(l, &s.tokens),
-                            Some(c) => match s.sampler.sample_filtered(l, &s.tokens, &|t| c.allows(t)) {
-                                Some(t) => {
-                                    c.advance(t);
-                                    t
+                            Some(c) => {
+                                match s.sampler.sample_filtered(l, &s.tokens, &|t| c.allows(t)) {
+                                    Some(t) => {
+                                        c.advance(t);
+                                        t
+                                    }
+                                    None => {
+                                        failed.push((
+                                            i,
+                                            "no token can continue the constrained output".into(),
+                                        ));
+                                        continue;
+                                    }
                                 }
-                                None => {
-                                    failed.push((i, "no token can continue the constrained output".into()));
-                                    continue;
-                                }
-                            },
+                            }
                         };
                         s.tokens.push(t);
                         s.generated += 1;
                         self.stats.generated_tokens += 1;
                         let sent = s.sink.send(Ev::Token(t));
-                        let room = model.cfg.max_seq.min(s.cache.capacity()).saturating_sub(s.cache.len() + 1);
+                        let room = model
+                            .cfg
+                            .max_seq
+                            .min(s.cache.capacity())
+                            .saturating_sub(s.cache.len() + 1);
                         if sent == Sent::Closed {
                             finished.push((i, None));
-                        } else if s.params.stop.contains(&t) || s.constraint.as_ref().is_some_and(|c| c.finished()) {
+                        } else if s.params.stop.contains(&t)
+                            || s.constraint.as_ref().is_some_and(|c| c.finished())
+                        {
                             finished.push((i, Some(Finish::Stop)));
                         } else if s.generated >= s.params.max_new || room == 0 {
                             finished.push((i, Some(Finish::Length)));
@@ -278,13 +341,21 @@ impl BatchEngine {
         }
         // sequences that outgrew the window while idle (e.g. paused) are ended cleanly
         for (i, s) in self.active.iter().enumerate() {
-            if s.prefilled() && model.cfg.max_seq.min(s.cache.capacity()) <= s.cache.len() + 1 && !finished.iter().any(|f| f.0 == i) && !failed.iter().any(|f| f.0 == i) {
+            if s.prefilled()
+                && model.cfg.max_seq.min(s.cache.capacity()) <= s.cache.len() + 1
+                && !finished.iter().any(|f| f.0 == i)
+                && !failed.iter().any(|f| f.0 == i)
+            {
                 finished.push((i, Some(Finish::Length)));
             }
         }
 
         // 4. retire (highest index first so removals keep earlier indices valid)
-        let mut ends: Vec<(usize, Result<Option<Finish>, String>)> = finished.into_iter().map(|(i, f)| (i, Ok(f))).chain(failed.into_iter().map(|(i, m)| (i, Err(m)))).collect();
+        let mut ends: Vec<(usize, Result<Option<Finish>, String>)> = finished
+            .into_iter()
+            .map(|(i, f)| (i, Ok(f)))
+            .chain(failed.into_iter().map(|(i, m)| (i, Err(m))))
+            .collect();
         ends.sort_by_key(|e| std::cmp::Reverse(e.0));
         ends.dedup_by_key(|e| e.0);
         for (i, how) in ends {
@@ -331,7 +402,10 @@ mod tests {
 
     impl Sink for Collect {
         fn ready(&self) -> bool {
-            !self.closed.load(std::sync::atomic::Ordering::SeqCst) && self.capacity.is_none_or(|c| self.events.lock().unwrap().len() < c)
+            !self.closed.load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .capacity
+                    .is_none_or(|c| self.events.lock().unwrap().len() < c)
         }
         fn closed(&self) -> bool {
             self.closed.load(std::sync::atomic::Ordering::SeqCst)
@@ -347,10 +421,19 @@ mod tests {
 
     impl Collect {
         fn tokens(&self) -> Vec<u32> {
-            self.events.lock().unwrap().iter().filter_map(|e| if let Ev::Token(t) = e { Some(*t) } else { None }).collect()
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| if let Ev::Token(t) = e { Some(*t) } else { None })
+                .collect()
         }
         fn finish(&self) -> Option<Finish> {
-            self.events.lock().unwrap().iter().find_map(|e| if let Ev::Done(f) = e { Some(*f) } else { None })
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|e| if let Ev::Done(f) = e { Some(*f) } else { None })
         }
     }
 
@@ -362,26 +445,59 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((s >> 33) % 96) as u32
             })
             .collect()
     }
 
     fn alone(m: &Arc<Model>, p: &[u32], max_new: usize) -> Vec<u32> {
-        Engine::new(m.clone(), KvFormat::F32).generate(p, &GenParams { max_new, stop: vec![] }, &mut Sampler::new(SamplerConfig::greedy())).unwrap()
+        Engine::new(m.clone(), KvFormat::F32)
+            .generate(
+                p,
+                &GenParams {
+                    max_new,
+                    stop: vec![],
+                },
+                &mut Sampler::new(SamplerConfig::greedy()),
+            )
+            .unwrap()
     }
 
     fn req(p: Vec<u32>, max_new: usize, sink: &Collect) -> Request {
-        Request { prompt: p, params: GenParams { max_new, stop: vec![] }, sampler: SamplerConfig::greedy(), sink: Box::new(sink.clone()), constraint: None }
+        Request {
+            prompt: p,
+            params: GenParams {
+                max_new,
+                stop: vec![],
+            },
+            sampler: SamplerConfig::greedy(),
+            sink: Box::new(sink.clone()),
+            constraint: None,
+        }
     }
 
     #[test]
     fn batched_decoding_is_bit_identical_to_decoding_each_sequence_alone() {
         let m = model();
-        let prompts: Vec<Vec<u32>> = vec![prompt(5, 1), prompt(23, 2), prompt(1, 3), prompt(40, 4), prompt(9, 5)];
+        let prompts: Vec<Vec<u32>> = vec![
+            prompt(5, 1),
+            prompt(23, 2),
+            prompt(1, 3),
+            prompt(40, 4),
+            prompt(9, 5),
+        ];
         let sinks: Vec<Collect> = prompts.iter().map(|_| Collect::default()).collect();
-        let mut be = BatchEngine::new(m.clone(), BatchConfig { max_seqs: 8, prefill_budget: 16, ..Default::default() });
+        let mut be = BatchEngine::new(
+            m.clone(),
+            BatchConfig {
+                max_seqs: 8,
+                prefill_budget: 16,
+                ..Default::default()
+            },
+        );
         for (p, s) in prompts.iter().zip(&sinks) {
             be.submit(req(p.clone(), 12, s));
         }
@@ -390,7 +506,11 @@ mod tests {
             assert_eq!(s.tokens(), alone(&m, p, 12), "prompt of {} tokens", p.len());
             assert_eq!(s.finish(), Some(Finish::Length));
         }
-        assert!(be.stats.batched_sequences as f64 / be.stats.steps as f64 > 2.0, "sequences really shared passes: {:?}", be.stats);
+        assert!(
+            be.stats.batched_sequences as f64 / be.stats.steps as f64 > 2.0,
+            "sequences really shared passes: {:?}",
+            be.stats
+        );
     }
 
     #[test]
@@ -398,7 +518,14 @@ mod tests {
         let m = model();
         let (pa, pb, pc) = (prompt(10, 11), prompt(30, 12), prompt(4, 13));
         let (sa, sb, sc) = (Collect::default(), Collect::default(), Collect::default());
-        let mut be = BatchEngine::new(m.clone(), BatchConfig { max_seqs: 4, prefill_budget: 8, ..Default::default() });
+        let mut be = BatchEngine::new(
+            m.clone(),
+            BatchConfig {
+                max_seqs: 4,
+                prefill_budget: 8,
+                ..Default::default()
+            },
+        );
         be.submit(req(pa.clone(), 20, &sa));
         for _ in 0..6 {
             be.step();
@@ -419,7 +546,14 @@ mod tests {
         let m = model();
         let (short, long) = (prompt(3, 21), prompt(200, 22));
         let (ss, sl) = (Collect::default(), Collect::default());
-        let mut be = BatchEngine::new(m.clone(), BatchConfig { max_seqs: 4, prefill_budget: 20, ..Default::default() });
+        let mut be = BatchEngine::new(
+            m.clone(),
+            BatchConfig {
+                max_seqs: 4,
+                prefill_budget: 20,
+                ..Default::default()
+            },
+        );
         be.submit(req(short, 40, &ss));
         be.step();
         be.step();
@@ -437,8 +571,14 @@ mod tests {
                 stalled += 1;
             }
         }
-        assert_eq!(stalled, 0, "the running stream advanced on every step while the long prompt was prefilled");
-        assert!(prefill_steps >= 9, "a 200-token prompt took {prefill_steps} bounded slices");
+        assert_eq!(
+            stalled, 0,
+            "the running stream advanced on every step while the long prompt was prefilled"
+        );
+        assert!(
+            prefill_steps >= 9,
+            "a 200-token prompt took {prefill_steps} bounded slices"
+        );
         be.run_to_completion();
         assert_eq!(sl.tokens(), alone(&m, &long, 5));
     }
@@ -446,14 +586,25 @@ mod tests {
     #[test]
     fn capacity_queues_requests_and_a_follow_up_reuses_a_finished_cache() {
         let m = model();
-        let mut be = BatchEngine::new(m.clone(), BatchConfig { max_seqs: 2, prefill_budget: 64, ..Default::default() });
+        let mut be = BatchEngine::new(
+            m.clone(),
+            BatchConfig {
+                max_seqs: 2,
+                prefill_budget: 64,
+                ..Default::default()
+            },
+        );
         let prompts: Vec<Vec<u32>> = (0..5).map(|i| prompt(8 + i, 30 + i as u64)).collect();
         let sinks: Vec<Collect> = (0..5).map(|_| Collect::default()).collect();
         for (p, s) in prompts.iter().zip(&sinks) {
             be.submit(req(p.clone(), 6, s));
         }
         let info = be.step();
-        assert_eq!((info.active, info.waiting), (2, 3), "only max_seqs run at once");
+        assert_eq!(
+            (info.active, info.waiting),
+            (2, 3),
+            "only max_seqs run at once"
+        );
         be.run_to_completion();
         for (p, s) in prompts.iter().zip(&sinks) {
             assert_eq!(s.tokens(), alone(&m, p, 6));
@@ -466,8 +617,61 @@ mod tests {
         let before = be.stats.reused_prefix_tokens;
         be.submit(req(next.clone(), 4, &sn));
         be.run_to_completion();
-        assert!(be.stats.reused_prefix_tokens - before >= prompts[0].len() as u64, "{:?}", be.stats);
-        assert_eq!(sn.tokens(), alone(&m, &next, 4), "reuse never changes the answer");
+        assert!(
+            be.stats.reused_prefix_tokens - before >= prompts[0].len() as u64,
+            "{:?}",
+            be.stats
+        );
+        assert_eq!(
+            sn.tokens(),
+            alone(&m, &next, 4),
+            "reuse never changes the answer"
+        );
+    }
+
+    #[test]
+    fn a_request_sharing_only_a_prefix_does_not_destroy_the_cached_conversation() {
+        let m = model();
+        let mut be = BatchEngine::new(
+            m.clone(),
+            BatchConfig {
+                max_seqs: 2,
+                prefill_budget: 64,
+                ..Default::default()
+            },
+        );
+        let system = prompt(12, 90);
+        let (mut pa, mut pb) = (system.clone(), system.clone());
+        pa.extend([3, 4, 5, 6]);
+        pb.extend([9, 8, 7]);
+        let (sa, sb) = (Collect::default(), Collect::default());
+        be.submit(req(pa.clone(), 5, &sa));
+        be.run_to_completion();
+        let before = be.stats.reused_prefix_tokens;
+        be.submit(req(pb.clone(), 5, &sb));
+        be.run_to_completion();
+        assert!(
+            be.stats.reused_prefix_tokens - before >= system.len() as u64,
+            "B starts from the shared system prompt"
+        );
+        assert_eq!(
+            sb.tokens(),
+            alone(&m, &pb, 5),
+            "starting from a copied prefix never changes the answer"
+        );
+        // A's cache survived B: its continuation reuses A's whole history, not just the system prompt
+        let mut next = pa.clone();
+        next.extend(sa.tokens());
+        next.extend([1, 2]);
+        let (sn, before) = (Collect::default(), be.stats.reused_prefix_tokens);
+        be.submit(req(next.clone(), 4, &sn));
+        be.run_to_completion();
+        assert!(
+            be.stats.reused_prefix_tokens - before >= (pa.len() + 4) as u64,
+            "{:?}",
+            be.stats
+        );
+        assert_eq!(sn.tokens(), alone(&m, &next, 4));
     }
 
     #[test]
@@ -479,7 +683,16 @@ mod tests {
         let first = free.iter().position(|t| *t == stop).unwrap();
         let (sa, sb) = (Collect::default(), Collect::default());
         let mut be = BatchEngine::new(m.clone(), BatchConfig::default());
-        be.submit(Request { prompt: p.clone(), params: GenParams { max_new: 10, stop: vec![stop] }, sampler: SamplerConfig::greedy(), sink: Box::new(sa.clone()), constraint: None });
+        be.submit(Request {
+            prompt: p.clone(),
+            params: GenParams {
+                max_new: 10,
+                stop: vec![stop],
+            },
+            sampler: SamplerConfig::greedy(),
+            sink: Box::new(sa.clone()),
+            constraint: None,
+        });
         be.submit(req(p.clone(), 10, &sb));
         be.run_to_completion();
         assert_eq!(sa.tokens(), free[..=first]);
@@ -490,7 +703,14 @@ mod tests {
     #[test]
     fn a_vanished_client_is_dropped_and_a_slow_one_only_pauses_itself() {
         let m = model();
-        let (gone, slow, fast) = (Collect::default(), Collect { capacity: Some(3), ..Default::default() }, Collect::default());
+        let (gone, slow, fast) = (
+            Collect::default(),
+            Collect {
+                capacity: Some(3),
+                ..Default::default()
+            },
+            Collect::default(),
+        );
         let mut be = BatchEngine::new(m.clone(), BatchConfig::default());
         let p = prompt(5, 51);
         be.submit(req(p.clone(), 30, &gone));
@@ -504,13 +724,30 @@ mod tests {
             be.step();
         }
         assert_eq!(be.stats.cancelled, 1);
-        assert_eq!(fast.tokens(), alone(&m, &p, 30), "the healthy stream was unaffected by both");
-        assert_eq!(slow.tokens().len(), 3, "the full sink paused its sequence at its capacity");
-        assert_eq!((be.active(), be.waiting()), (1, 0), "only the paused sequence remains: {:?} {:?}", be.stats, slow.events.lock().unwrap());
+        assert_eq!(
+            fast.tokens(),
+            alone(&m, &p, 30),
+            "the healthy stream was unaffected by both"
+        );
+        assert_eq!(
+            slow.tokens().len(),
+            3,
+            "the full sink paused its sequence at its capacity"
+        );
+        assert_eq!(
+            (be.active(), be.waiting()),
+            (1, 0),
+            "only the paused sequence remains: {:?} {:?}",
+            be.stats,
+            slow.events.lock().unwrap()
+        );
         // once the slow client drains, it resumes and still gets the right answer
         let mut guard = 0;
         while be.has_work() && guard < 200 {
-            slow.events.lock().unwrap().retain(|e| !matches!(e, Ev::Token(_)));
+            slow.events
+                .lock()
+                .unwrap()
+                .retain(|e| !matches!(e, Ev::Token(_)));
             be.step();
             guard += 1;
         }
@@ -520,8 +757,23 @@ mod tests {
 
     #[test]
     fn bad_input_and_context_limits_are_reported_not_fatal() {
-        let m = Arc::new(random_tensors(&crate::Config { max_seq: 16, ..tiny_config() }, 3, Scheme::Hf).model(None, 1));
-        let (empty, oov, long, ok) = (Collect::default(), Collect::default(), Collect::default(), Collect::default());
+        let m = Arc::new(
+            random_tensors(
+                &crate::Config {
+                    max_seq: 16,
+                    ..tiny_config()
+                },
+                3,
+                Scheme::Hf,
+            )
+            .model(None, 1),
+        );
+        let (empty, oov, long, ok) = (
+            Collect::default(),
+            Collect::default(),
+            Collect::default(),
+            Collect::default(),
+        );
         let mut be = BatchEngine::new(m.clone(), BatchConfig::default());
         be.submit(req(vec![], 5, &empty));
         be.submit(req(vec![1, 9999, 3], 5, &oov));
@@ -529,24 +781,53 @@ mod tests {
         be.submit(req(prompt(4, 62), 3, &ok));
         be.run_to_completion();
         assert!(matches!(empty.events.lock().unwrap()[0], Ev::Failed(_)));
-        assert!(matches!(oov.events.lock().unwrap().last(), Some(Ev::Failed(_))), "{:?}", oov.events.lock().unwrap());
-        assert_eq!(long.finish(), Some(Finish::Length), "the context window ends generation cleanly");
+        assert!(
+            matches!(oov.events.lock().unwrap().last(), Some(Ev::Failed(_))),
+            "{:?}",
+            oov.events.lock().unwrap()
+        );
+        assert_eq!(
+            long.finish(),
+            Some(Finish::Length),
+            "the context window ends generation cleanly"
+        );
         assert!(long.tokens().len() <= 16 - 10);
-        assert_eq!(ok.tokens(), alone(&m, &prompt(4, 62), 3), "other sequences are untouched");
+        assert_eq!(
+            ok.tokens(),
+            alone(&m, &prompt(4, 62), 3),
+            "other sequences are untouched"
+        );
     }
 
     #[test]
     fn sharing_passes_makes_decoding_faster_when_weights_dominate() {
         use ws_quant::formats::Format;
         // a quantized model big enough that streaming the weights is the cost
-        let cfg = crate::Config { dim: 256, heads: 4, kv_heads: 4, head_dim: 64, ffn: 768, layers: 2, vocab: 1024, ..tiny_config() };
+        let cfg = crate::Config {
+            dim: 256,
+            heads: 4,
+            kv_heads: 4,
+            head_dim: 64,
+            ffn: 768,
+            layers: 2,
+            vocab: 1024,
+            ..tiny_config()
+        };
         let m = Arc::new(random_tensors(&cfg, 9, Scheme::Hf).model(Some(Format::Q8_0), 1));
-        let prompts: Vec<Vec<u32>> = (0..8).map(|i| (0..4).map(|j| ((i * 31 + j * 7) % 1000) as u32).collect()).collect();
+        let prompts: Vec<Vec<u32>> = (0..8)
+            .map(|i| (0..4).map(|j| ((i * 31 + j * 7) % 1000) as u32).collect())
+            .collect();
         let time = |batched: bool| {
             let started = std::time::Instant::now();
             if batched {
                 let sinks: Vec<Collect> = prompts.iter().map(|_| Collect::default()).collect();
-                let mut be = BatchEngine::new(m.clone(), BatchConfig { max_seqs: 8, ..Default::default() });
+                let mut be = BatchEngine::new(
+                    m.clone(),
+                    BatchConfig {
+                        max_seqs: 8,
+                        ..Default::default()
+                    },
+                );
                 for (p, s) in prompts.iter().zip(&sinks) {
                     be.submit(req(p.clone(), 12, s));
                 }
@@ -560,6 +841,9 @@ mod tests {
         };
         let best = |batched| (0..3).map(|_| time(batched)).min().unwrap();
         let (seq, bat) = (best(false), best(true));
-        assert!(bat < seq.mul_f64(0.8), "batched {bat:?} vs one-by-one {seq:?}");
+        assert!(
+            bat < seq.mul_f64(0.8),
+            "batched {bat:?} vs one-by-one {seq:?}"
+        );
     }
 }

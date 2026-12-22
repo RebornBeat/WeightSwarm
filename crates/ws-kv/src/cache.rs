@@ -69,7 +69,14 @@ pub struct Lease {
 impl<H: Clone> PrefixCache<H> {
     pub fn new(block_size: usize, tiers: Vec<TierSpec>) -> Self {
         assert!(!tiers.is_empty() && block_size > 0);
-        PrefixCache { block_size, used: vec![0; tiers.len()], tiers, blocks: HashMap::new(), clock: 0, stats: Stats::default() }
+        PrefixCache {
+            block_size,
+            used: vec![0; tiers.len()],
+            tiers,
+            blocks: HashMap::new(),
+            clock: 0,
+            stats: Stats::default(),
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -93,7 +100,9 @@ impl<H: Clone> PrefixCache<H> {
         let mut hashes = Vec::new();
         let mut tiers = Vec::new();
         for h in chain_hashes(scope, tokens, self.block_size) {
-            let Some(b) = self.blocks.get_mut(&h) else { break };
+            let Some(b) = self.blocks.get_mut(&h) else {
+                break;
+            };
             b.hits += 1;
             b.last_used = self.clock;
             hashes.push(h);
@@ -101,12 +110,19 @@ impl<H: Clone> PrefixCache<H> {
         }
         let covered = hashes.len() * self.block_size;
         self.stats.hit_tokens += covered as u64;
-        Match { tokens: covered, hashes, tiers }
+        Match {
+            tokens: covered,
+            hashes,
+            tiers,
+        }
     }
 
     /// Handles for a match, in prefix order.
     pub fn handles(&self, m: &Match) -> Vec<H> {
-        m.hashes.iter().filter_map(|h| self.blocks.get(h).map(|b| b.handle.clone())).collect()
+        m.hashes
+            .iter()
+            .filter_map(|h| self.blocks.get(h).map(|b| b.handle.clone()))
+            .collect()
     }
 
     /// Protects the matched blocks from eviction until released.
@@ -116,7 +132,9 @@ impl<H: Clone> PrefixCache<H> {
                 b.leases += 1;
             }
         }
-        Lease { hashes: m.hashes.clone() }
+        Lease {
+            hashes: m.hashes.clone(),
+        }
     }
 
     pub fn release(&mut self, lease: Lease) {
@@ -131,7 +149,12 @@ impl<H: Clone> PrefixCache<H> {
     /// `make(i)` yields the handle and size of block `i` (only called for
     /// new blocks). Returns how many blocks were added; stops early if the
     /// fastest tier cannot be made to fit.
-    pub fn insert(&mut self, scope: &CacheScope, tokens: &[u32], mut make: impl FnMut(usize) -> (H, u64)) -> usize {
+    pub fn insert(
+        &mut self,
+        scope: &CacheScope,
+        tokens: &[u32],
+        mut make: impl FnMut(usize) -> (H, u64),
+    ) -> usize {
         self.clock += 1;
         let hashes = chain_hashes(scope, tokens, self.block_size);
         let mut added = 0;
@@ -160,7 +183,21 @@ impl<H: Clone> PrefixCache<H> {
                 }
                 None => 0,
             };
-            self.blocks.insert(*h, Block { parent, depth, children: 0, tier: 0, bytes, handle, leases: 1, hits: 0, last_used: self.clock, revisit: 0.0 });
+            self.blocks.insert(
+                *h,
+                Block {
+                    parent,
+                    depth,
+                    children: 0,
+                    tier: 0,
+                    bytes,
+                    handle,
+                    leases: 1,
+                    hits: 0,
+                    last_used: self.clock,
+                    revisit: 0.0,
+                },
+            );
             protected.push(*h);
             self.stats.inserted_blocks += 1;
             parent = Some(*h);
@@ -186,7 +223,12 @@ impl<H: Clone> PrefixCache<H> {
 
     /// Drops block `from_block` of this prefix and everything after it (the
     /// prompt was edited from there on).
-    pub fn invalidate_from(&mut self, scope: &CacheScope, tokens: &[u32], from_block: usize) -> usize {
+    pub fn invalidate_from(
+        &mut self,
+        scope: &CacheScope,
+        tokens: &[u32],
+        from_block: usize,
+    ) -> usize {
         let hs = chain_hashes(scope, tokens, self.block_size);
         let mut removed = 0;
         if let Some(first) = hs.get(from_block) {
@@ -202,7 +244,12 @@ impl<H: Clone> PrefixCache<H> {
         let mut victims = Vec::new();
         while let Some(h) = stack.pop() {
             victims.push(h);
-            stack.extend(self.blocks.iter().filter(|(_, b)| b.parent == Some(h)).map(|(k, _)| *k));
+            stack.extend(
+                self.blocks
+                    .iter()
+                    .filter(|(_, b)| b.parent == Some(h))
+                    .map(|(k, _)| *k),
+            );
         }
         let mut n = 0;
         for h in victims.into_iter().rev() {
@@ -217,7 +264,9 @@ impl<H: Clone> PrefixCache<H> {
     }
 
     fn remove_block(&mut self, h: &BlockHash) -> bool {
-        let Some(b) = self.blocks.get(h) else { return false };
+        let Some(b) = self.blocks.get(h) else {
+            return false;
+        };
         if b.children > 0 {
             return false;
         }
@@ -248,7 +297,12 @@ impl<H: Clone> PrefixCache<H> {
                 .blocks
                 .iter()
                 .filter(|(_, b)| b.tier == tier && b.leases == 0 && (has_slower || b.children == 0))
-                .min_by(|a, b| self.keep_score(a.1).total_cmp(&self.keep_score(b.1)).then(b.1.depth.cmp(&a.1.depth)).then(a.0.cmp(b.0)))
+                .min_by(|a, b| {
+                    self.keep_score(a.1)
+                        .total_cmp(&self.keep_score(b.1))
+                        .then(b.1.depth.cmp(&a.1.depth))
+                        .then(a.0.cmp(b.0))
+                })
                 .map(|(h, _)| *h);
             let Some(h) = victim else { return false };
             let (vb, can_demote) = {
@@ -273,7 +327,9 @@ impl<H: Clone> PrefixCache<H> {
     /// Moves a matched block to the fastest tier (after the runtime has
     /// reloaded its data), making room by demoting colder leaves.
     pub fn promote(&mut self, h: &BlockHash) -> bool {
-        let Some(b) = self.blocks.get(h) else { return false };
+        let Some(b) = self.blocks.get(h) else {
+            return false;
+        };
         if b.tier == 0 {
             return true;
         }
@@ -293,7 +349,11 @@ impl<H: Clone> PrefixCache<H> {
     }
 
     pub fn hit_rate(&self) -> f64 {
-        if self.stats.queried_tokens == 0 { 0.0 } else { self.stats.hit_tokens as f64 / self.stats.queried_tokens as f64 }
+        if self.stats.queried_tokens == 0 {
+            0.0
+        } else {
+            self.stats.hit_tokens as f64 / self.stats.queried_tokens as f64
+        }
     }
 }
 
@@ -305,15 +365,37 @@ mod tests {
     const BS: usize = 16;
 
     fn scope(salt: u8) -> CacheScope {
-        CacheScope { model: ObjectId::of(b"m"), tokenizer: ObjectId::of(b"t"), adapter: None, positional: "rope".into(), template: "chatml".into(), kv_format: "f16".into(), security_salt: [salt; 16] }
+        CacheScope {
+            model: ObjectId::of(b"m"),
+            tokenizer: ObjectId::of(b"t"),
+            adapter: None,
+            positional: "rope".into(),
+            template: "chatml".into(),
+            kv_format: "f16".into(),
+            security_salt: [salt; 16],
+        }
     }
 
     fn cache(gpu_blocks: u64, ram_blocks: u64) -> PrefixCache<u32> {
-        PrefixCache::new(BS, vec![TierSpec { name: "gpu".into(), capacity_bytes: gpu_blocks * 100 }, TierSpec { name: "ram".into(), capacity_bytes: ram_blocks * 100 }])
+        PrefixCache::new(
+            BS,
+            vec![
+                TierSpec {
+                    name: "gpu".into(),
+                    capacity_bytes: gpu_blocks * 100,
+                },
+                TierSpec {
+                    name: "ram".into(),
+                    capacity_bytes: ram_blocks * 100,
+                },
+            ],
+        )
     }
 
     fn toks(prefix: u32, blocks: usize) -> Vec<u32> {
-        (0..blocks * BS).map(|i| prefix * 100_000 + i as u32).collect()
+        (0..blocks * BS)
+            .map(|i| prefix * 100_000 + i as u32)
+            .collect()
     }
 
     fn fill(c: &mut PrefixCache<u32>, s: &CacheScope, t: &[u32]) -> usize {
@@ -349,8 +431,15 @@ mod tests {
         let t = toks(1, 5);
         fill(&mut c, &alice, &t);
         assert_eq!(c.lookup(&alice, &t).tokens, 5 * BS);
-        assert_eq!(c.lookup(&bob, &t).tokens, 0, "a different security salt shares nothing");
-        let other_model = CacheScope { model: ObjectId::of(b"other"), ..alice.clone() };
+        assert_eq!(
+            c.lookup(&bob, &t).tokens,
+            0,
+            "a different security salt shares nothing"
+        );
+        let other_model = CacheScope {
+            model: ObjectId::of(b"other"),
+            ..alice.clone()
+        };
         assert_eq!(c.lookup(&other_model, &t).tokens, 0);
     }
 
@@ -374,7 +463,10 @@ mod tests {
         for p in 10..30 {
             let hs = chain_hashes(&s, &toks(p, 3), BS);
             let present: Vec<bool> = hs.iter().map(|h| c.blocks.contains_key(h)).collect();
-            assert!(present.windows(2).all(|w| w[0] || !w[1]), "orphaned descendant for prompt {p}: {present:?}");
+            assert!(
+                present.windows(2).all(|w| w[0] || !w[1]),
+                "orphaned descendant for prompt {p}: {present:?}"
+            );
         }
         assert!(c.used_bytes(0) <= 600);
     }
@@ -407,11 +499,19 @@ mod tests {
         fill(&mut c, &s, &a);
         let m = c.lookup(&s, &a);
         let lease = c.lease(&m);
-        assert_eq!(fill(&mut c, &s, &toks(2, 3)), 0, "nothing can be evicted, so nothing new fits");
+        assert_eq!(
+            fill(&mut c, &s, &toks(2, 3)),
+            0,
+            "nothing can be evicted, so nothing new fits"
+        );
         assert_eq!(c.lookup(&s, &a).tokens, 3 * BS);
         c.release(lease);
         assert_eq!(fill(&mut c, &s, &toks(2, 3)), 3);
-        assert_eq!(c.lookup(&s, &a).tokens, 0, "released blocks become evictable");
+        assert_eq!(
+            c.lookup(&s, &a).tokens,
+            0,
+            "released blocks become evictable"
+        );
     }
 
     #[test]
@@ -445,7 +545,11 @@ mod tests {
     fn oversized_blocks_and_tiny_inputs_are_handled() {
         let mut c = cache(1, 0);
         let s = scope(0);
-        assert_eq!(c.insert(&s, &toks(1, 2), |_| (0, 10_000)), 0, "a block larger than the tier cannot be stored");
+        assert_eq!(
+            c.insert(&s, &toks(1, 2), |_| (0, 10_000)),
+            0,
+            "a block larger than the tier cannot be stored"
+        );
         assert_eq!(c.lookup(&s, &[1, 2, 3]).tokens, 0);
         assert_eq!(c.insert(&s, &[1, 2, 3], |_| (0, 1)), 0);
         assert!(c.is_empty());

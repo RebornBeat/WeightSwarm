@@ -38,7 +38,11 @@ pub fn summarize(samples: &[f64]) -> Summary {
     v.sort_by(|a, b| a.total_cmp(b));
     let n = v.len();
     let mean = v.iter().sum::<f64>() / n as f64;
-    let var = if n > 1 { v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
+    let var = if n > 1 {
+        v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+    } else {
+        0.0
+    };
     Summary {
         n,
         mean,
@@ -76,7 +80,13 @@ impl Rng {
 
 /// Percentile bootstrap confidence interval for `stat` over `samples`.
 /// Returns `(lo, hi)` for confidence `conf` (e.g. 0.95).
-pub fn bootstrap_ci(samples: &[f64], stat: impl Fn(&[f64]) -> f64, iters: usize, conf: f64, seed: u64) -> (f64, f64) {
+pub fn bootstrap_ci(
+    samples: &[f64],
+    stat: impl Fn(&[f64]) -> f64,
+    iters: usize,
+    conf: f64,
+    seed: u64,
+) -> (f64, f64) {
     let v: Vec<f64> = samples.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -92,7 +102,10 @@ pub fn bootstrap_ci(samples: &[f64], stat: impl Fn(&[f64]) -> f64, iters: usize,
     }
     stats.sort_by(|a, b| a.total_cmp(b));
     let alpha = (1.0 - conf) / 2.0;
-    (quantile_sorted(&stats, alpha), quantile_sorted(&stats, 1.0 - alpha))
+    (
+        quantile_sorted(&stats, alpha),
+        quantile_sorted(&stats, 1.0 - alpha),
+    )
 }
 
 pub fn mean(xs: &[f64]) -> f64 {
@@ -123,13 +136,24 @@ pub fn compare_paired(baseline: &[f64], candidate: &[f64], seed: u64) -> Option<
     if baseline.len() != candidate.len() || baseline.is_empty() {
         return None;
     }
-    let logs: Vec<f64> = baseline.iter().zip(candidate).filter(|(b, c)| **b > 0.0 && **c > 0.0 && b.is_finite() && c.is_finite()).map(|(b, c)| (c / b).ln()).collect();
+    let logs: Vec<f64> = baseline
+        .iter()
+        .zip(candidate)
+        .filter(|(b, c)| **b > 0.0 && **c > 0.0 && b.is_finite() && c.is_finite())
+        .map(|(b, c)| (c / b).ln())
+        .collect();
     if logs.is_empty() {
         return None;
     }
     let (lo, hi) = bootstrap_ci(&logs, mean, 2000, 0.95, seed);
     let (ratio, ci_low, ci_high) = (mean(&logs).exp(), lo.exp(), hi.exp());
-    Some(Comparison { ratio, ci_low, ci_high, significant: ci_low > 1.0 + PRACTICAL_MARGIN || ci_high < 1.0 - PRACTICAL_MARGIN, pairs: logs.len() })
+    Some(Comparison {
+        ratio,
+        ci_low,
+        ci_high,
+        significant: ci_low > 1.0 + PRACTICAL_MARGIN || ci_high < 1.0 - PRACTICAL_MARGIN,
+        pairs: logs.len(),
+    })
 }
 
 /// Median absolute deviation (scaled to be comparable to a standard deviation).
@@ -172,11 +196,19 @@ mod tests {
     #[test]
     fn paired_comparison_detects_real_gains_and_not_noise() {
         let mut rng = Rng::new(9);
-        let base: Vec<f64> = (0..40).map(|_| 100.0 * (1.0 + (rng.unit() - 0.5) * 0.1)).collect();
-        let faster: Vec<f64> = base.iter().map(|b| b * 1.15 * (1.0 + (rng.unit() - 0.5) * 0.02)).collect();
+        let base: Vec<f64> = (0..40)
+            .map(|_| 100.0 * (1.0 + (rng.unit() - 0.5) * 0.1))
+            .collect();
+        let faster: Vec<f64> = base
+            .iter()
+            .map(|b| b * 1.15 * (1.0 + (rng.unit() - 0.5) * 0.02))
+            .collect();
         let c = compare_paired(&base, &faster, 3).unwrap();
         assert!(c.significant && (c.ratio - 1.15).abs() < 0.02, "{c:?}");
-        let same: Vec<f64> = base.iter().map(|b| b * (1.0 + (rng.unit() - 0.5) * 0.02)).collect();
+        let same: Vec<f64> = base
+            .iter()
+            .map(|b| b * (1.0 + (rng.unit() - 0.5) * 0.02))
+            .collect();
         let c = compare_paired(&base, &same, 3).unwrap();
         assert!(!c.significant, "noise flagged as a win: {c:?}");
         assert!(compare_paired(&[1.0], &[1.0, 2.0], 0).is_none());

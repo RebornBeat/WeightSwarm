@@ -77,7 +77,11 @@ fn join(planes: &[Vec<u8>]) -> Vec<u8> {
 
 fn put_plane(out: &mut Vec<u8>, plane: &[u8]) {
     let enc = rans::encode(plane);
-    let (tag, body): (u8, &[u8]) = if enc.len() < plane.len() { (1, &enc) } else { (0, plane) };
+    let (tag, body): (u8, &[u8]) = if enc.len() < plane.len() {
+        (1, &enc)
+    } else {
+        (0, plane)
+    };
     out.push(tag);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(body);
@@ -85,8 +89,15 @@ fn put_plane(out: &mut Vec<u8>, plane: &[u8]) {
 
 fn get_plane(blob: &[u8], pos: &mut usize, max_len: usize) -> Result<Vec<u8>> {
     let tag = *blob.get(*pos).ok_or(Error::Corrupt("missing plane"))?;
-    let len = u32::from_le_bytes(blob.get(*pos + 1..*pos + 5).ok_or(Error::Corrupt("truncated plane header"))?.try_into().unwrap()) as usize;
-    let body = blob.get(*pos + 5..*pos + 5 + len).ok_or(Error::Corrupt("plane runs past the end"))?;
+    let len = u32::from_le_bytes(
+        blob.get(*pos + 1..*pos + 5)
+            .ok_or(Error::Corrupt("truncated plane header"))?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let body = blob
+        .get(*pos + 5..*pos + 5 + len)
+        .ok_or(Error::Corrupt("plane runs past the end"))?;
     *pos += 5 + len;
     match tag {
         0 => Ok(body.to_vec()),
@@ -120,12 +131,16 @@ fn unpack(blob: &[u8], expect_mode: u8, max_bytes: usize) -> Result<(Dtype, Vec<
     }
     let dtype = Dtype::from_code(blob[5])?;
     let n = u64::from_le_bytes(blob[6..14].try_into().unwrap()) as usize;
-    let total = n.checked_mul(dtype.elem_size()).ok_or(Error::Corrupt("element count overflows"))?;
+    let total = n
+        .checked_mul(dtype.elem_size())
+        .ok_or(Error::Corrupt("element count overflows"))?;
     if total > max_bytes {
         return Err(Error::TooLarge(total, max_bytes));
     }
     let mut pos = 14;
-    let planes: Vec<Vec<u8>> = (0..dtype.elem_size()).map(|_| get_plane(blob, &mut pos, n)).collect::<Result<_>>()?;
+    let planes: Vec<Vec<u8>> = (0..dtype.elem_size())
+        .map(|_| get_plane(blob, &mut pos, n))
+        .collect::<Result<_>>()?;
     if planes.iter().any(|p| p.len() != n) {
         return Err(Error::Corrupt("plane length mismatch"));
     }
@@ -193,20 +208,39 @@ mod tests {
     fn bf16_weights(n: usize, seed: u64) -> (Vec<f32>, Vec<u8>) {
         let mut r = rng(seed);
         let w: Vec<f32> = (0..n).map(|_| gaussian(&mut r) * 0.02).collect();
-        let bytes = w.iter().flat_map(|x| half::bf16::from_f32(*x).to_le_bytes()).collect();
+        let bytes = w
+            .iter()
+            .flat_map(|x| half::bf16::from_f32(*x).to_le_bytes())
+            .collect();
         (w, bytes)
     }
 
     #[test]
     fn tensors_roundtrip_exactly_for_every_dtype() {
         let mut r = rng(1);
-        let f32s: Vec<u8> = (0..5000).flat_map(|_| (gaussian(&mut r) * 0.1).to_le_bytes()).collect();
+        let f32s: Vec<u8> = (0..5000)
+            .flat_map(|_| (gaussian(&mut r) * 0.1).to_le_bytes())
+            .collect();
         let (_, bf) = bf16_weights(5000, 2);
-        let f16s: Vec<u8> = (0..5000).flat_map(|_| half::f16::from_f32(gaussian(&mut r) * 0.1).to_le_bytes()).collect();
+        let f16s: Vec<u8> = (0..5000)
+            .flat_map(|_| half::f16::from_f32(gaussian(&mut r) * 0.1).to_le_bytes())
+            .collect();
         let raw: Vec<u8> = (0..5003).map(|i| (i * 31 % 251) as u8).collect();
-        for (d, data) in [(Dtype::F32, f32s), (Dtype::Bf16, bf), (Dtype::F16, f16s), (Dtype::Bytes, raw), (Dtype::Bf16, vec![]), (Dtype::F32, vec![0u8; 4096])] {
+        for (d, data) in [
+            (Dtype::F32, f32s),
+            (Dtype::Bf16, bf),
+            (Dtype::F16, f16s),
+            (Dtype::Bytes, raw),
+            (Dtype::Bf16, vec![]),
+            (Dtype::F32, vec![0u8; 4096]),
+        ] {
             let blob = compress_tensor(d, &data).unwrap();
-            assert_eq!(decompress_tensor(&blob).unwrap(), data, "{d:?} len {}", data.len());
+            assert_eq!(
+                decompress_tensor(&blob).unwrap(),
+                data,
+                "{d:?} len {}",
+                data.len()
+            );
         }
     }
 
@@ -219,7 +253,12 @@ mod tests {
         assert!(ratio > 1.15 && ratio < 1.6, "bf16 ratio {ratio:.3}");
         // a generic order-0 coder on the interleaved bytes does worse
         let interleaved = rans::encode(&bf);
-        assert!(blob.len() < interleaved.len(), "{} vs {}", blob.len(), interleaved.len());
+        assert!(
+            blob.len() < interleaved.len(),
+            "{} vs {}",
+            blob.len(),
+            interleaved.len()
+        );
     }
 
     #[test]
@@ -227,12 +266,30 @@ mod tests {
         let (w, base) = bf16_weights(1 << 19, 4);
         let mut r = rng(5);
         // a fine-tune nudges every weight by ~0.1%
-        let target: Vec<u8> = w.iter().flat_map(|x| half::bf16::from_f32(x * (1.0 + (r() as f32 - 0.5) * 0.002)).to_le_bytes()).collect();
+        let target: Vec<u8> = w
+            .iter()
+            .flat_map(|x| {
+                half::bf16::from_f32(x * (1.0 + (r() as f32 - 0.5) * 0.002)).to_le_bytes()
+            })
+            .collect();
         let full = compress_tensor(Dtype::Bf16, &target).unwrap();
         let delta = delta_compress(Dtype::Bf16, &base, &target).unwrap();
-        assert_eq!(delta_apply(&base, &delta).unwrap(), target, "the delta must reconstruct the fine-tune bit for bit");
-        assert!(delta.len() < full.len(), "delta {} vs full {}", delta.len(), full.len());
-        assert!((target.len() as f64 / delta.len() as f64) > 1.4, "{}", target.len() as f64 / delta.len() as f64);
+        assert_eq!(
+            delta_apply(&base, &delta).unwrap(),
+            target,
+            "the delta must reconstruct the fine-tune bit for bit"
+        );
+        assert!(
+            delta.len() < full.len(),
+            "delta {} vs full {}",
+            delta.len(),
+            full.len()
+        );
+        assert!(
+            (target.len() as f64 / delta.len() as f64) > 1.4,
+            "{}",
+            target.len() as f64 / delta.len() as f64
+        );
         // identical tensors cost almost nothing
         let same = delta_compress(Dtype::Bf16, &base, &base).unwrap();
         assert!(same.len() < base.len() / 100, "{}", same.len());
@@ -250,8 +307,14 @@ mod tests {
 
     #[test]
     fn misuse_and_corruption_are_errors() {
-        assert_eq!(compress_tensor(Dtype::F32, &[1, 2, 3]), Err(Error::Misaligned(3, 4)));
-        assert_eq!(delta_compress(Dtype::Bytes, &[1, 2], &[1]), Err(Error::LengthMismatch(2, 1)));
+        assert_eq!(
+            compress_tensor(Dtype::F32, &[1, 2, 3]),
+            Err(Error::Misaligned(3, 4))
+        );
+        assert_eq!(
+            delta_compress(Dtype::Bytes, &[1, 2], &[1]),
+            Err(Error::LengthMismatch(2, 1))
+        );
         let blob = compress_tensor(Dtype::F16, &vec![9u8; 1000]).unwrap();
         assert!(decompress_tensor(&blob[..10]).is_err());
         assert!(decompress_tensor(b"NOPE-not-a-blob-at-all").is_err());
@@ -262,12 +325,18 @@ mod tests {
         let mut bomb = blob.clone();
         bomb[6..14].copy_from_slice(&(u64::MAX / 4).to_le_bytes());
         assert!(decompress_tensor(&bomb).is_err());
-        assert!(matches!(decompress_tensor_limited(&blob, 100), Err(Error::TooLarge(1000, 100))));
+        assert!(matches!(
+            decompress_tensor_limited(&blob, 100),
+            Err(Error::TooLarge(1000, 100))
+        ));
         // a delta blob cannot be mistaken for a tensor blob (and vice versa)
         let d = delta_compress(Dtype::Bytes, &[1, 2, 3], &[3, 2, 1]).unwrap();
         assert!(decompress_tensor(&d).is_err());
         assert!(delta_apply(&[1, 2, 3], &blob).is_err());
-        assert!(delta_apply(&[1, 2], &d).is_err(), "base of the wrong length");
+        assert!(
+            delta_apply(&[1, 2], &d).is_err(),
+            "base of the wrong length"
+        );
         assert_eq!(Dtype::parse("bf16"), Dtype::Bf16);
         assert_eq!(Dtype::parse("Q4_0"), Dtype::Bytes);
     }

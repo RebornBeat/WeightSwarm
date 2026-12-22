@@ -59,50 +59,101 @@ pub struct PriorReply {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
-    Ping { nonce: u64 },
+    Ping {
+        nonce: u64,
+    },
     /// "What address do you see me at?" (NAT discovery).
     WhoAmI,
-    FindNode { target: [u8; 32] },
-    FindProviders { key: ObjectId },
+    FindNode {
+        target: [u8; 32],
+    },
+    FindProviders {
+        key: ObjectId,
+    },
     /// The sender announces that it can serve `key`. The provider identity is
     /// the authenticated sender, never a claimed field.
-    AddProvider { key: ObjectId, kind: ProviderKind, ttl_secs: u32 },
-    GetChunk { id: ObjectId },
-    GetFragment { chunk: ObjectId, index: u16 },
-    Have { ids: Vec<ObjectId> },
-    GetManifest { root: ObjectId },
+    AddProvider {
+        key: ObjectId,
+        kind: ProviderKind,
+        ttl_secs: u32,
+    },
+    GetChunk {
+        id: ObjectId,
+    },
+    GetFragment {
+        chunk: ObjectId,
+        index: u16,
+    },
+    Have {
+        ids: Vec<ObjectId>,
+    },
+    GetManifest {
+        root: ObjectId,
+    },
     /// Proof-of-storage: return fragment `index` of `chunk` with its proof.
-    Challenge { chunk: ObjectId, index: u16, nonce: [u8; 16] },
+    Challenge {
+        chunk: ObjectId,
+        index: u16,
+        nonce: [u8; 16],
+    },
     /// Ask for a compact summary of the chunks this node holds (opaque
     /// bytes; the swarm layer defines the encoding).
     GetSummary,
     /// Replicate a whole chunk onto this node (hot-object replication). The
     /// receiver verifies the hash and decides whether it has room.
-    PutChunk { id: ObjectId, data: Vec<u8> },
+    PutChunk {
+        id: ObjectId,
+        data: Vec<u8>,
+    },
     /// Contribute anonymous measurements to the aggregator that owns this key.
-    SubmitReports { reports: Vec<TelemetryReport> },
+    SubmitReports {
+        reports: Vec<TelemetryReport>,
+    },
     /// Ask for the population prior of one metric.
-    GetPrior { key: [String; 7], metric: String },
+    GetPrior {
+        key: [String; 7],
+        metric: String,
+    },
     /// Push a fragment this node should store (diffusion / repair).
-    PutFragment { fragment: Box<Fragment> },
+    PutFragment {
+        fragment: Box<Fragment>,
+    },
     /// Fetch the signed erasure plan (JSON) for a manifest.
-    GetPlan { manifest: ObjectId },
+    GetPlan {
+        manifest: ObjectId,
+    },
     /// Push a signed erasure plan (JSON) so the receiver can verify fragments.
-    PutPlan { plan: Vec<u8> },
+    PutPlan {
+        plan: Vec<u8>,
+    },
     /// Present an invite-tree credential (postcard bytes).
-    Present { credential: Vec<u8> },
+    Present {
+        credential: Vec<u8>,
+    },
     /// Ask a relay to tell `target` to dial `requester` (hole punching).
-    Punch { target: NodeId, requester: Contact },
+    Punch {
+        target: NodeId,
+        requester: Contact,
+    },
     /// Relay → target: dial this contact now.
-    PunchNotify { requester: Contact },
+    PunchNotify {
+        requester: Contact,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
-    Pong { nonce: u64 },
-    YouAre { addr: SocketAddr },
+    Pong {
+        nonce: u64,
+    },
+    YouAre {
+        addr: SocketAddr,
+    },
     Nodes(Vec<Contact>),
-    Providers { records: Vec<ProviderRecord>, closer: Vec<Contact> },
+    Providers {
+        records: Vec<ProviderRecord>,
+        closer: Vec<Contact>,
+    },
     Ok,
     Chunk(Vec<u8>),
     Summary(Vec<u8>),
@@ -110,12 +161,17 @@ pub enum Response {
     Have(Vec<bool>),
     Manifest(Vec<u8>),
     /// Challenge answer: the fragment plus the echoed nonce.
-    Proof { fragment: Box<Fragment>, nonce: [u8; 16] },
+    Proof {
+        fragment: Box<Fragment>,
+        nonce: [u8; 16],
+    },
     Plan(Vec<u8>),
     Prior(Option<PriorReply>),
     NotFound,
     /// Overloaded or rate-limited; retry later.
-    Busy { retry_ms: u32 },
+    Busy {
+        retry_ms: u32,
+    },
     /// The service refused (e.g. share-ratio gate).
     Denied(String),
     Error(String),
@@ -140,7 +196,11 @@ mod tests {
             Request::Ping { nonce: 7 },
             Request::GetChunk { id },
             Request::Have { ids: vec![id; 3] },
-            Request::AddProvider { key: id, kind: ProviderKind::Fragments(vec![1, 2, 3]), ttl_secs: 60 },
+            Request::AddProvider {
+                key: id,
+                kind: ProviderKind::Fragments(vec![1, 2, 3]),
+                ttl_secs: 60,
+            },
         ];
         for r in reqs {
             let b = encode(&r).unwrap();
@@ -150,7 +210,9 @@ mod tests {
         let big = Response::Chunk(vec![9u8; 1 << 20]);
         let b = encode(&big).unwrap();
         assert!(b.len() < MAX_FRAME);
-        assert!(matches!(decode::<Response>(&b).unwrap(), Response::Chunk(v) if v.len() == 1 << 20));
+        assert!(
+            matches!(decode::<Response>(&b).unwrap(), Response::Chunk(v) if v.len() == 1 << 20)
+        );
     }
 
     #[test]

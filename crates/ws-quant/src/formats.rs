@@ -17,8 +17,22 @@ pub enum Format {
 }
 
 impl Format {
-    pub const ALL: [Format; 7] = [Format::F32, Format::F16, Format::Q8_0, Format::Q5_1, Format::Q5_0, Format::Q4_1, Format::Q4_0];
-    pub const QUANTISED: [Format; 5] = [Format::Q8_0, Format::Q5_1, Format::Q5_0, Format::Q4_1, Format::Q4_0];
+    pub const ALL: [Format; 7] = [
+        Format::F32,
+        Format::F16,
+        Format::Q8_0,
+        Format::Q5_1,
+        Format::Q5_0,
+        Format::Q4_1,
+        Format::Q4_0,
+    ];
+    pub const QUANTISED: [Format; 5] = [
+        Format::Q8_0,
+        Format::Q5_1,
+        Format::Q5_0,
+        Format::Q4_1,
+        Format::Q4_0,
+    ];
 
     /// Elements per block.
     pub fn block_elems(self) -> usize {
@@ -67,7 +81,9 @@ impl Format {
     }
 
     pub fn parse(s: &str) -> Option<Format> {
-        Format::ALL.into_iter().find(|f| f.name().eq_ignore_ascii_case(s))
+        Format::ALL
+            .into_iter()
+            .find(|f| f.name().eq_ignore_ascii_case(s))
     }
 
     /// Bits per weight including the per-block scales (the figure that
@@ -95,16 +111,25 @@ fn quantize_block(fmt: Format, v: &[f32], w: Option<&[f32]>, out: &mut Vec<u8>) 
             let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
             let mut best_d = amax / 127.0;
             if let Some(w) = w {
-                best_d = search_scale(v, w, best_d, 127.0, -127.0, |x, d| round_ties_away(x / d).clamp(-127.0, 127.0) * d);
+                best_d = search_scale(v, w, best_d, 127.0, -127.0, |x, d| {
+                    round_ties_away(x / d).clamp(-127.0, 127.0) * d
+                });
             }
             let d16 = f16::from_f32(best_d);
             let d = d16.to_f32();
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             out.extend_from_slice(&d16.to_le_bytes());
-            out.extend(v.iter().map(|x| round_ties_away(x * id).clamp(-127.0, 127.0) as i8 as u8));
+            out.extend(
+                v.iter()
+                    .map(|x| round_ties_away(x * id).clamp(-127.0, 127.0) as i8 as u8),
+            );
         }
         Format::Q4_0 | Format::Q5_0 => {
-            let (levels, offset) = if fmt == Format::Q4_0 { (15.0f32, 8.0f32) } else { (31.0, 16.0) };
+            let (levels, offset) = if fmt == Format::Q4_0 {
+                (15.0f32, 8.0f32)
+            } else {
+                (31.0, 16.0)
+            };
             // the signed element of largest magnitude defines the scale
             let mut maxv = 0f32;
             let mut amax = 0f32;
@@ -116,13 +141,18 @@ fn quantize_block(fmt: Format, v: &[f32], w: Option<&[f32]>, out: &mut Vec<u8>) 
             }
             let mut d = maxv / -offset;
             if let Some(w) = w {
-                d = search_scale(v, w, d, 0.0, 0.0, move |x, d| ((x / d + offset + 0.5).floor().clamp(0.0, levels) - offset) * d);
+                d = search_scale(v, w, d, 0.0, 0.0, move |x, d| {
+                    ((x / d + offset + 0.5).floor().clamp(0.0, levels) - offset) * d
+                });
             }
             let d16 = f16::from_f32(d);
             let d = d16.to_f32();
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             out.extend_from_slice(&d16.to_le_bytes());
-            let q: Vec<u8> = v.iter().map(|x| ((x * id + offset + 0.5).floor().clamp(0.0, levels)) as u8).collect();
+            let q: Vec<u8> = v
+                .iter()
+                .map(|x| ((x * id + offset + 0.5).floor().clamp(0.0, levels)) as u8)
+                .collect();
             if fmt == Format::Q4_0 {
                 out.extend((0..16).map(|j| (q[j] & 0xF) | ((q[j + 16] & 0xF) << 4)));
             } else {
@@ -137,7 +167,9 @@ fn quantize_block(fmt: Format, v: &[f32], w: Option<&[f32]>, out: &mut Vec<u8>) 
         }
         Format::Q4_1 | Format::Q5_1 => {
             let levels = if fmt == Format::Q4_1 { 15.0f32 } else { 31.0 };
-            let (mn, mx) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+            let (mn, mx) = v
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
             let d = (mx - mn) / levels;
             let d16 = f16::from_f32(d);
             let m16 = f16::from_f32(mn);
@@ -145,7 +177,10 @@ fn quantize_block(fmt: Format, v: &[f32], w: Option<&[f32]>, out: &mut Vec<u8>) 
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             out.extend_from_slice(&d16.to_le_bytes());
             out.extend_from_slice(&m16.to_le_bytes());
-            let q: Vec<u8> = v.iter().map(|x| ((x - m) * id + 0.5).floor().clamp(0.0, levels) as u8).collect();
+            let q: Vec<u8> = v
+                .iter()
+                .map(|x| ((x - m) * id + 0.5).floor().clamp(0.0, levels) as u8)
+                .collect();
             if fmt == Format::Q5_1 {
                 let mut qh = 0u32;
                 for j in 0..16 {
@@ -171,11 +206,23 @@ fn quantize_block(fmt: Format, v: &[f32], w: Option<&[f32]>, out: &mut Vec<u8>) 
 
 /// Searches a multiplier around `d0` that minimises importance-weighted
 /// squared error under the supplied reconstruction function.
-fn search_scale(v: &[f32], w: &[f32], d0: f32, _hi: f32, _lo: f32, recon: impl Fn(f32, f32) -> f32) -> f32 {
+fn search_scale(
+    v: &[f32],
+    w: &[f32],
+    d0: f32,
+    _hi: f32,
+    _lo: f32,
+    recon: impl Fn(f32, f32) -> f32,
+) -> f32 {
     if d0 == 0.0 || !d0.is_finite() {
         return d0;
     }
-    let err = |d: f32| -> f32 { v.iter().zip(w).map(|(x, wi)| wi * (x - recon(*x, d)).powi(2)).sum() };
+    let err = |d: f32| -> f32 {
+        v.iter()
+            .zip(w)
+            .map(|(x, wi)| wi * (x - recon(*x, d)).powi(2))
+            .sum()
+    };
     let mut best = (err(d0), d0);
     for k in -24i32..=24 {
         if k == 0 {
@@ -192,9 +239,20 @@ fn search_scale(v: &[f32], w: &[f32], d0: f32, _hi: f32, _lo: f32, recon: impl F
 
 /// Quantizes a row-major `rows × cols` matrix (`cols` a multiple of 32 for
 /// block formats). `importance` has one weight per column (input channel).
-pub fn quantize_weighted(fmt: Format, data: &[f32], cols: usize, importance: Option<&[f32]>) -> Vec<u8> {
-    assert!(cols > 0 && data.len().is_multiple_of(cols), "data must be whole rows");
-    assert!(cols.is_multiple_of(fmt.block_elems()), "cols must be a multiple of the block size");
+pub fn quantize_weighted(
+    fmt: Format,
+    data: &[f32],
+    cols: usize,
+    importance: Option<&[f32]>,
+) -> Vec<u8> {
+    assert!(
+        cols > 0 && data.len().is_multiple_of(cols),
+        "data must be whole rows"
+    );
+    assert!(
+        cols.is_multiple_of(fmt.block_elems()),
+        "cols must be a multiple of the block size"
+    );
     if let Some(i) = importance {
         assert_eq!(i.len(), cols);
     }
@@ -232,20 +290,29 @@ pub fn dequantize_row(fmt: Format, bytes: &[u8], out: &mut [f32]) {
         }
         _ => {
             #[cfg(target_arch = "x86_64")]
-            if matches!(fmt, Format::Q8_0 | Format::Q4_0) && crate::simd::use_avx2() {
-                // SAFETY: AVX2 verified; slices have whole blocks (chunks below would otherwise drop a ragged tail)
+            if crate::simd::use_avx2() {
+                // SAFETY: AVX2 verified; slices are trimmed to whole blocks (a ragged tail would otherwise be dropped silently)
                 let blocks = bytes.len() / fmt.block_bytes();
-                let (bytes, out) = (&bytes[..blocks * fmt.block_bytes()], &mut out[..blocks * BLOCK]);
+                let (bytes, out) = (
+                    &bytes[..blocks * fmt.block_bytes()],
+                    &mut out[..blocks * BLOCK],
+                );
                 unsafe {
-                    if fmt == Format::Q8_0 {
-                        crate::simd::decode::q8_0_row(bytes, out)
-                    } else {
-                        crate::simd::decode::q4_0_row(bytes, out)
+                    match fmt {
+                        Format::Q8_0 => crate::simd::decode::q8_0_row(bytes, out),
+                        Format::Q4_0 => crate::simd::decode::q4_0_row(bytes, out),
+                        Format::Q4_1 => crate::simd::decode::q4_1_row(bytes, out),
+                        Format::Q5_0 => crate::simd::decode::q5_0_row(bytes, out),
+                        Format::Q5_1 => crate::simd::decode::q5_1_row(bytes, out),
+                        Format::F32 | Format::F16 => unreachable!("handled above"),
                     }
                 }
                 return;
             }
-            for (blk, o) in bytes.chunks_exact(fmt.block_bytes()).zip(out.chunks_exact_mut(BLOCK)) {
+            for (blk, o) in bytes
+                .chunks_exact(fmt.block_bytes())
+                .zip(out.chunks_exact_mut(BLOCK))
+            {
                 dequantize_block(fmt, blk, o);
             }
         }
@@ -254,21 +321,43 @@ pub fn dequantize_row(fmt: Format, bytes: &[u8], out: &mut [f32]) {
 
 /// Decode a row once into a cache-resident buffer, then one dot per input.
 #[inline(always)]
-fn matmul_rows_body(m: &QuantMatrix, xs: &[f32], batch: usize, first_row: usize, n_rows: usize, out: &mut [f32]) {
+fn matmul_rows_body(
+    m: &QuantMatrix,
+    xs: &[f32],
+    batch: usize,
+    first_row: usize,
+    n_rows: usize,
+    out: &mut [f32],
+) {
     let rb = m.format.row_bytes(m.cols);
     let mut row = vec![0f32; m.cols];
     for r in 0..n_rows {
-        dequantize_row(m.format, &m.data[(first_row + r) * rb..(first_row + r + 1) * rb], &mut row);
-        for b in 0..batch {
-            out[b * n_rows + r] = crate::simd::dot(&row, &xs[b * m.cols..(b + 1) * m.cols]);
-        }
+        dequantize_row(
+            m.format,
+            &m.data[(first_row + r) * rb..(first_row + r + 1) * rb],
+            &mut row,
+        );
+        crate::simd::dot_batch(
+            &row,
+            xs,
+            batch,
+            out.get_mut(r..).unwrap_or_default(),
+            n_rows,
+        );
     }
 }
 
 /// The same body compiled with AVX2 enabled, so the decode loops vectorise too.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn matmul_rows_avx2(m: &QuantMatrix, xs: &[f32], batch: usize, first_row: usize, n_rows: usize, out: &mut [f32]) {
+unsafe fn matmul_rows_avx2(
+    m: &QuantMatrix,
+    xs: &[f32],
+    batch: usize,
+    first_row: usize,
+    n_rows: usize,
+    out: &mut [f32],
+) {
     matmul_rows_body(m, xs, batch, first_row, n_rows, out)
 }
 
@@ -323,22 +412,47 @@ pub struct QuantMatrix {
     pub format: Format,
     pub rows: usize,
     pub cols: usize,
-    pub data: Vec<u8>,
+    pub data: crate::blob::Blob,
 }
 
 impl QuantMatrix {
-    pub fn quantize(fmt: Format, data: &[f32], cols: usize, importance: Option<&[f32]>) -> QuantMatrix {
-        QuantMatrix { format: fmt, rows: data.len() / cols, cols, data: quantize_weighted(fmt, data, cols, importance) }
+    pub fn quantize(
+        fmt: Format,
+        data: &[f32],
+        cols: usize,
+        importance: Option<&[f32]>,
+    ) -> QuantMatrix {
+        QuantMatrix {
+            format: fmt,
+            rows: data.len() / cols,
+            cols,
+            data: quantize_weighted(fmt, data, cols, importance).into(),
+        }
     }
 
-    pub fn from_bytes(fmt: Format, rows: usize, cols: usize, data: Vec<u8>) -> Option<QuantMatrix> {
-        (data.len() == rows * fmt.row_bytes(cols)).then_some(QuantMatrix { format: fmt, rows, cols, data })
+    pub fn from_bytes(
+        fmt: Format,
+        rows: usize,
+        cols: usize,
+        data: impl Into<crate::blob::Blob>,
+    ) -> Option<QuantMatrix> {
+        let data = data.into();
+        (data.len() == rows * fmt.row_bytes(cols)).then_some(QuantMatrix {
+            format: fmt,
+            rows,
+            cols,
+            data,
+        })
     }
 
     pub fn dequantize(&self) -> Vec<f32> {
         let rb = self.format.row_bytes(self.cols);
         let mut out = vec![0f32; self.rows * self.cols];
-        for (r, o) in self.data.chunks_exact(rb).zip(out.chunks_exact_mut(self.cols)) {
+        for (r, o) in self
+            .data
+            .chunks_exact(rb)
+            .zip(out.chunks_exact_mut(self.cols))
+        {
             dequantize_row(self.format, r, o);
         }
         out
@@ -356,7 +470,8 @@ impl QuantMatrix {
     pub fn matvec_rows(&self, x: &[f32], first_row: usize, out: &mut [f32]) {
         // one implementation for any batch size, so batched and single results are identical
         self.matmul_rows(x, 1, first_row, out.len(), out);
-    }}
+    }
+}
 
 impl QuantMatrix {
     /// Batched `Y = X·Wᵀ` for rows `first_row .. first_row + n_rows`: `xs` holds
@@ -365,10 +480,32 @@ impl QuantMatrix {
     /// decoded once and applied to every input, so the cost of reading and
     /// unpacking the weights is shared across the batch. Per-input results are
     /// bit-identical to [`matvec_rows`](Self::matvec_rows).
-    pub fn matmul_rows(&self, xs: &[f32], batch: usize, first_row: usize, n_rows: usize, out: &mut [f32]) {
+    pub fn matmul_rows(
+        &self,
+        xs: &[f32],
+        batch: usize,
+        first_row: usize,
+        n_rows: usize,
+        out: &mut [f32],
+    ) {
         assert_eq!(xs.len(), batch * self.cols);
         assert_eq!(out.len(), batch * n_rows);
         assert!(first_row + n_rows <= self.rows, "row range out of bounds");
+        if crate::int8::enabled()
+            && crate::int8::supports(self.format)
+            && self.cols.is_multiple_of(BLOCK)
+        {
+            return crate::int8::matmul_rows(
+                self.format,
+                &self.data,
+                self.cols,
+                xs,
+                batch,
+                first_row,
+                n_rows,
+                out,
+            );
+        }
         #[cfg(target_arch = "x86_64")]
         if crate::simd::use_avx2() {
             // SAFETY: `use_avx2` verified AVX2 and FMA support.
@@ -377,7 +514,6 @@ impl QuantMatrix {
         matmul_rows_body(self, xs, batch, first_row, n_rows, out)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -404,7 +540,17 @@ mod tests {
         for f in Format::ALL {
             let elems = 64usize;
             let data = vec![0u8; elems / f.block_elems() * f.block_bytes()];
-            let file = gguf(&[GgufTensor { name: "t", ggml_type: f.ggml_type(), dims: vec![elems as u64], data }], &[], &[], 32);
+            let file = gguf(
+                &[GgufTensor {
+                    name: "t",
+                    ggml_type: f.ggml_type(),
+                    dims: vec![elems as u64],
+                    data,
+                }],
+                &[],
+                &[],
+                32,
+            );
             let p = ws_core::format::parse_gguf(&file[..], file.len() as u64, "t").unwrap();
             assert_eq!(p.tensors[0].dtype, f.name(), "{f:?}");
         }
@@ -427,8 +573,16 @@ mod tests {
         for f in [Format::Q4_0, Format::Q5_0, Format::Q8_0] {
             let m = QuantMatrix::quantize(f, &data, 256, None);
             let back = m.dequantize();
-            let mse = data.iter().zip(&back).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / data.len() as f32;
-            assert!(mse < prev, "{f:?} should be more accurate than the previous format");
+            let mse = data
+                .iter()
+                .zip(&back)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                / data.len() as f32;
+            assert!(
+                mse < prev,
+                "{f:?} should be more accurate than the previous format"
+            );
             prev = mse;
         }
         // Q8_0: per-element error bounded by half a step (+ f16 scale rounding)
@@ -438,21 +592,33 @@ mod tests {
             let amax = a.iter().fold(0f32, |m, x| m.max(x.abs()));
             let step = amax / 127.0;
             for (x, y) in a.iter().zip(b) {
-                assert!((x - y).abs() <= step * 0.51 + 1e-6, "block {blk}: {x} vs {y}");
+                assert!(
+                    (x - y).abs() <= step * 0.51 + 1e-6,
+                    "block {blk}: {x} vs {y}"
+                );
             }
         }
         // lossless-ish formats
         let f16m = QuantMatrix::quantize(Format::F16, &data, 256, None).dequantize();
         assert!(data.iter().zip(&f16m).all(|(a, b)| (a - b).abs() < 1e-4));
-        assert_eq!(QuantMatrix::quantize(Format::F32, &data, 256, None).dequantize(), data);
+        assert_eq!(
+            QuantMatrix::quantize(Format::F32, &data, 256, None).dequantize(),
+            data
+        );
     }
 
     #[test]
     fn asymmetric_formats_beat_symmetric_on_skewed_data() {
-        let data: Vec<f32> = gaussian(32 * 128, 4).iter().map(|x| x.abs() + 0.1).collect(); // all positive
+        let data: Vec<f32> = gaussian(32 * 128, 4)
+            .iter()
+            .map(|x| x.abs() + 0.1)
+            .collect(); // all positive
         let err = |f| {
             let b = QuantMatrix::quantize(f, &data, 128, None).dequantize();
-            data.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
+            data.iter()
+                .zip(&b)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
         };
         assert!(err(Format::Q4_1) < err(Format::Q4_0));
         assert!(err(Format::Q5_1) < err(Format::Q5_0));
@@ -464,7 +630,11 @@ mod tests {
             let z = QuantMatrix::quantize(f, &vec![0.0; 64], 64, None).dequantize();
             assert!(z.iter().all(|x| *x == 0.0), "{f:?}");
             let c = QuantMatrix::quantize(f, &vec![0.5; 64], 64, None).dequantize();
-            assert!(c.iter().all(|x| (x - 0.5).abs() < 0.06), "{f:?}: {:?}", &c[..4]);
+            assert!(
+                c.iter().all(|x| (x - 0.5).abs() < 0.06),
+                "{f:?}: {:?}",
+                &c[..4]
+            );
         }
     }
 
@@ -491,7 +661,10 @@ mod tests {
                     dequantize_row(fmt, &m.data[r * rb..(r + 1) * rb], &mut row);
                 }
             }
-            println!("{fmt:?}: decode alone {:.1} ms", t.elapsed().as_secs_f64() / 5.0 * 1e3);
+            println!(
+                "{fmt:?}: decode alone {:.1} ms",
+                t.elapsed().as_secs_f64() / 5.0 * 1e3
+            );
             let t = std::time::Instant::now();
             let mut sink = 0.0;
             for _ in 0..5 {
@@ -499,8 +672,16 @@ mod tests {
                     sink += crate::simd::dot(&row, &x);
                 }
             }
-            println!("{fmt:?}: dot alone {:.1} ms ({sink})", t.elapsed().as_secs_f64() / 5.0 * 1e3);
-            println!("{fmt:?}: {:.1} ms per 4096x4096 matvec, {:.2} GB/s of weights, {:.2} GFLOP/s", per * 1e3, m.data.len() as f64 / per / 1e9, 2.0 * (rows * cols) as f64 / per / 1e9);
+            println!(
+                "{fmt:?}: dot alone {:.1} ms ({sink})",
+                t.elapsed().as_secs_f64() / 5.0 * 1e3
+            );
+            println!(
+                "{fmt:?}: {:.1} ms per 4096x4096 matvec, {:.2} GB/s of weights, {:.2} GFLOP/s",
+                per * 1e3,
+                m.data.len() as f64 / per / 1e9,
+                2.0 * (rows * cols) as f64 / per / 1e9
+            );
         }
     }
 
@@ -511,13 +692,22 @@ mod tests {
         w[5] = 0.0; // exact zeros and a few extreme magnitudes
         w[77] = 1e-6;
         w[300] = -500.0;
-        for fmt in [Format::Q8_0, Format::Q4_0] {
+        for fmt in [
+            Format::Q8_0,
+            Format::Q4_0,
+            Format::Q4_1,
+            Format::Q5_0,
+            Format::Q5_1,
+        ] {
             let m = QuantMatrix::quantize(fmt, &w, cols, None);
             let rb = fmt.row_bytes(cols);
             for r in 0..rows {
                 let (mut fast, mut slow) = (vec![0.0; cols], vec![0.0; cols]);
                 dequantize_row(fmt, &m.data[r * rb..(r + 1) * rb], &mut fast);
-                for (blk, o) in m.data[r * rb..(r + 1) * rb].chunks_exact(fmt.block_bytes()).zip(slow.chunks_exact_mut(BLOCK)) {
+                for (blk, o) in m.data[r * rb..(r + 1) * rb]
+                    .chunks_exact(fmt.block_bytes())
+                    .zip(slow.chunks_exact_mut(BLOCK))
+                {
                     dequantize_block(fmt, blk, o);
                 }
                 assert_eq!(fast, slow, "{fmt:?} row {r} ({})", crate::simd::backend());
@@ -530,7 +720,13 @@ mod tests {
         let (rows, cols, batch) = (9, 96, 5);
         let w = gaussian(rows * cols, 11);
         let xs = gaussian(batch * cols, 12);
-        for fmt in [Format::Q8_0, Format::Q5_1, Format::Q5_0, Format::Q4_1, Format::Q4_0] {
+        for fmt in [
+            Format::Q8_0,
+            Format::Q5_1,
+            Format::Q5_0,
+            Format::Q4_1,
+            Format::Q4_0,
+        ] {
             let m = QuantMatrix::quantize(fmt, &w, cols, None);
             let mut out = vec![0.0; batch * 7];
             m.matmul_rows(&xs, batch, 2, 7, &mut out);
@@ -547,19 +743,36 @@ mod tests {
         let cols = 64;
         let data = gaussian(256 * cols, 5);
         // a few input channels are hugely important (activation outliers)
-        let importance: Vec<f32> = (0..cols).map(|c| if c % 16 == 0 { 400.0 } else { 1.0 }).collect();
+        let importance: Vec<f32> = (0..cols)
+            .map(|c| if c % 16 == 0 { 400.0 } else { 1.0 })
+            .collect();
         let weighted_err = |m: &QuantMatrix| -> f32 {
-            m.dequantize().iter().zip(&data).enumerate().map(|(i, (a, b))| importance[i % cols] * (a - b).powi(2)).sum()
+            m.dequantize()
+                .iter()
+                .zip(&data)
+                .enumerate()
+                .map(|(i, (a, b))| importance[i % cols] * (a - b).powi(2))
+                .sum()
         };
         for f in [Format::Q4_0, Format::Q8_0] {
             let plain = QuantMatrix::quantize(f, &data, cols, None);
             let tuned = QuantMatrix::quantize(f, &data, cols, Some(&importance));
-            assert_eq!(plain.data.len(), tuned.data.len(), "same layout, so still a valid file");
-            assert!(weighted_err(&tuned) <= weighted_err(&plain) * 1.0001, "{f:?}");
+            assert_eq!(
+                plain.data.len(),
+                tuned.data.len(),
+                "same layout, so still a valid file"
+            );
+            assert!(
+                weighted_err(&tuned) <= weighted_err(&plain) * 1.0001,
+                "{f:?}"
+            );
         }
         let plain = QuantMatrix::quantize(Format::Q4_0, &data, cols, None);
         let tuned = QuantMatrix::quantize(Format::Q4_0, &data, cols, Some(&importance));
-        assert!(weighted_err(&tuned) < weighted_err(&plain) * 0.97, "search should find a measurably better scale");
+        assert!(
+            weighted_err(&tuned) < weighted_err(&plain) * 0.97,
+            "search should find a measurably better scale"
+        );
     }
 
     #[test]
@@ -573,8 +786,16 @@ mod tests {
             let mut y = vec![0f32; rows];
             m.matvec(&x, &mut y);
             for r in 0..rows {
-                let expect: f32 = deq[r * cols..(r + 1) * cols].iter().zip(&x).map(|(a, b)| a * b).sum();
-                assert!((y[r] - expect).abs() < 1e-4, "{f:?} row {r}: {} vs {expect}", y[r]);
+                let expect: f32 = deq[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                assert!(
+                    (y[r] - expect).abs() < 1e-4,
+                    "{f:?} row {r}: {} vs {expect}",
+                    y[r]
+                );
             }
         }
     }

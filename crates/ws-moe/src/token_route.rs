@@ -25,18 +25,29 @@ pub struct TokenRoutes {
 
 impl TokenRoutes {
     pub fn new(layers: usize, experts: usize, max_tokens: usize) -> Self {
-        TokenRoutes { experts, by_token: HashMap::new(), overall: vec![vec![0.0; experts]; layers], confidence_k: 4.0, max_tokens }
+        TokenRoutes {
+            experts,
+            by_token: HashMap::new(),
+            overall: vec![vec![0.0; experts]; layers],
+            confidence_k: 4.0,
+            max_tokens,
+        }
     }
 
     pub fn observe(&mut self, layer: usize, token: u32, chosen: &[usize]) {
-        let Some(o) = self.overall.get_mut(layer) else { return };
+        let Some(o) = self.overall.get_mut(layer) else {
+            return;
+        };
         for e in chosen.iter().filter(|e| **e < self.experts) {
             o[*e] += 1.0;
         }
         if !self.by_token.contains_key(&(layer, token)) && self.by_token.len() >= self.max_tokens {
             return; // bounded memory: keep the tokens we already know
         }
-        let row = self.by_token.entry((layer, token)).or_insert_with(|| vec![0.0; self.experts]);
+        let row = self
+            .by_token
+            .entry((layer, token))
+            .or_insert_with(|| vec![0.0; self.experts]);
         for e in chosen.iter().filter(|e| **e < self.experts) {
             row[*e] += 1.0;
         }
@@ -59,7 +70,10 @@ impl TokenRoutes {
                     return prior;
                 }
                 let w = (n / (n + self.confidence_k)) as f64;
-                row.iter().zip(&prior).map(|(c, p)| w * (*c / n) as f64 + (1.0 - w) * p).collect()
+                row.iter()
+                    .zip(&prior)
+                    .map(|(c, p)| w * (*c / n) as f64 + (1.0 - w) * p)
+                    .collect()
             }
             None => prior,
         }
@@ -67,7 +81,13 @@ impl TokenRoutes {
 
     /// Experts to prefetch for a set of draft tokens at one layer: the union
     /// of each token's top `per_token`, ranked by summed probability.
-    pub fn prefetch_set(&self, layer: usize, draft_tokens: &[u32], per_token: usize, limit: usize) -> Vec<usize> {
+    pub fn prefetch_set(
+        &self,
+        layer: usize,
+        draft_tokens: &[u32],
+        per_token: usize,
+        limit: usize,
+    ) -> Vec<usize> {
         let mut score = vec![0.0f64; self.experts];
         for t in draft_tokens {
             let p = self.probs(layer, *t);
@@ -90,9 +110,15 @@ mod tests {
 
     /// Routing that depends on the token 70% of the time and is random otherwise.
     fn route(layer: usize, token: u32, noise: &mut u64, experts: usize) -> usize {
-        *noise = noise.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *noise = noise
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let r = (*noise >> 33) as usize;
-        if r % 10 < 7 { (token as usize * 7 + layer * 3) % experts } else { r / 10 % experts }
+        if r % 10 < 7 {
+            (token as usize * 7 + layer * 3) % experts
+        } else {
+            r / 10 % experts
+        }
     }
 
     #[test]
@@ -103,7 +129,9 @@ mod tests {
         // layers and tokens vary independently (a lockstep pairing would leave most (layer, token) pairs unseen)
         let mut pick = 99u64;
         let mut next = |bound: u64| {
-            pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            pick = pick
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (pick >> 33) % bound
         };
         for _ in 0..60_000 {
@@ -118,7 +146,11 @@ mod tests {
             hit_token += (top(m.probs(layer, token)) == actual) as usize;
             hit_prior += (top(m.probs(layer, 9_999_999)) == actual) as usize; // an unseen token falls back to the prior
         }
-        assert!(hit_token as f64 > n as f64 * 0.55, "token-aware top-1 accuracy {}", hit_token as f64 / n as f64);
+        assert!(
+            hit_token as f64 > n as f64 * 0.55,
+            "token-aware top-1 accuracy {}",
+            hit_token as f64 / n as f64
+        );
         assert!(hit_token > hit_prior * 3, "{hit_token} vs {hit_prior}");
     }
 
@@ -136,7 +168,11 @@ mod tests {
         for e in [3, 9, 14] {
             assert!(set.contains(&e), "{set:?}");
         }
-        assert_eq!(m.prefetch_set(0, &[10, 11, 12], 1, 2).len(), 2, "the limit applies");
+        assert_eq!(
+            m.prefetch_set(0, &[10, 11, 12], 1, 2).len(),
+            2,
+            "the limit applies"
+        );
         assert!(m.prefetch_set(0, &[], 1, 5).is_empty());
     }
 
@@ -144,13 +180,20 @@ mod tests {
     fn it_is_safe_with_no_data_and_with_bounded_memory() {
         let mut m = TokenRoutes::new(1, 8, 3);
         let p = m.probs(0, 1);
-        assert!(p.iter().all(|x| (*x - 0.125).abs() < 1e-12), "no data → uniform");
+        assert!(
+            p.iter().all(|x| (*x - 0.125).abs() < 1e-12),
+            "no data → uniform"
+        );
         for t in 0..10 {
             m.observe(0, t, &[1, 99]); // 99 is out of range and ignored
         }
         assert!(m.by_token.len() <= 3);
         assert!((m.probs(0, 100).iter().sum::<f64>() - 1.0).abs() < 1e-9);
-        assert_eq!(m.probs(5, 0).len(), 8, "unknown layer is uniform, not a panic");
+        assert_eq!(
+            m.probs(5, 0).len(),
+            8,
+            "unknown layer is uniform, not a panic"
+        );
         m.observe(5, 0, &[1]); // ignored
     }
 }

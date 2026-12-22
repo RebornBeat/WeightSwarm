@@ -19,26 +19,52 @@ pub async fn build(provider: &WeightProvider, out: &Path, align: u64) -> Result<
         let Some(c) = classify(&t.name) else { continue };
         match c.kind {
             Kind::PerExpert { expert, role } => {
-                let view = provider.read_tensor(&t.name, ReadOptions::lane(Lane::Background)).await?;
-                grouped.entry(ExpertKey::new(c.layer as usize, expert as usize)).or_default().push(SourcePart { role, tensor: t.name.clone(), dtype: t.dtype.clone(), shape: t.shape.clone(), bytes: view.data.to_bytes().to_vec() });
+                let view = provider
+                    .read_tensor(&t.name, ReadOptions::lane(Lane::Background))
+                    .await?;
+                grouped
+                    .entry(ExpertKey::new(c.layer as usize, expert as usize))
+                    .or_default()
+                    .push(SourcePart {
+                        role,
+                        tensor: t.name.clone(),
+                        dtype: t.dtype.clone(),
+                        shape: t.shape.clone(),
+                        bytes: view.data.to_bytes().to_vec(),
+                    });
             }
             Kind::Stacked { role } => {
                 // experts are the outermost axis, i.e. the last GGUF dimension
-                let n = *t.shape.last().ok_or_else(|| Error::Store(format!("stacked tensor '{}' has no shape", t.name)))?;
+                let n = *t.shape.last().ok_or_else(|| {
+                    Error::Store(format!("stacked tensor '{}' has no shape", t.name))
+                })?;
                 if n == 0 || t.len % n != 0 {
-                    return Err(Error::Store(format!("stacked tensor '{}' does not split into {n} equal experts", t.name)));
+                    return Err(Error::Store(format!(
+                        "stacked tensor '{}' does not split into {n} equal experts",
+                        t.name
+                    )));
                 }
                 let slice = t.len / n;
                 let file = &m.files[t.file as usize].path;
                 for e in 0..n {
-                    let seg = provider.read_range(file, t.offset + e * slice, slice, ReadOptions::lane(Lane::Background)).await?;
-                    grouped.entry(ExpertKey::new(c.layer as usize, e as usize)).or_default().push(SourcePart {
-                        role,
-                        tensor: t.name.clone(),
-                        dtype: t.dtype.clone(),
-                        shape: t.shape[..t.shape.len() - 1].to_vec(),
-                        bytes: seg.to_bytes().to_vec(),
-                    });
+                    let seg = provider
+                        .read_range(
+                            file,
+                            t.offset + e * slice,
+                            slice,
+                            ReadOptions::lane(Lane::Background),
+                        )
+                        .await?;
+                    grouped
+                        .entry(ExpertKey::new(c.layer as usize, e as usize))
+                        .or_default()
+                        .push(SourcePart {
+                            role,
+                            tensor: t.name.clone(),
+                            dtype: t.dtype.clone(),
+                            shape: t.shape[..t.shape.len() - 1].to_vec(),
+                            bytes: seg.to_bytes().to_vec(),
+                        });
                 }
             }
             Kind::Shared => {}
@@ -76,7 +102,10 @@ pub struct BenchRow {
 /// Reads every expert `rounds` times in each available mode.
 pub fn bench(path: &Path, rounds: usize) -> Result<Vec<BenchRow>> {
     let mut rows = Vec::new();
-    let readers = [("buffered", PackReader::open_buffered(path)?), ("direct", PackReader::open(path)?)];
+    let readers = [
+        ("buffered", PackReader::open_buffered(path)?),
+        ("direct", PackReader::open(path)?),
+    ];
     for (name, r) in readers {
         if name == "direct" && r.mode() != ReadMode::Direct {
             continue; // the filesystem refused O_DIRECT; do not mislabel buffered reads
@@ -90,7 +119,11 @@ pub fn bench(path: &Path, rounds: usize) -> Result<Vec<BenchRow>> {
             }
         }
         let secs = start.elapsed().as_secs_f64().max(1e-9);
-        rows.push(BenchRow { mode: name, seconds: secs, mb_per_s: total as f64 / 1e6 / secs });
+        rows.push(BenchRow {
+            mode: name,
+            seconds: secs,
+            mb_per_s: total as f64 / 1e6 / secs,
+        });
     }
     Ok(rows)
 }

@@ -45,7 +45,11 @@ pub fn repack(m: &QuantMatrix) -> Option<Q4x4> {
             }
         }
     }
-    Some(Q4x4 { rows: m.rows, cols: m.cols, data })
+    Some(Q4x4 {
+        rows: m.rows,
+        cols: m.cols,
+        data,
+    })
 }
 
 impl Q4x4 {
@@ -66,7 +70,12 @@ impl Q4x4 {
                 }
             }
         }
-        QuantMatrix { format: Format::Q4_0, rows: self.rows, cols: self.cols, data: out }
+        QuantMatrix {
+            format: Format::Q4_0,
+            rows: self.rows,
+            cols: self.cols,
+            data: out.into(),
+        }
     }
 
     /// `y = W·x`, four rows per pass over `x`.
@@ -107,7 +116,9 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
             })
             .collect()
@@ -118,7 +129,7 @@ mod tests {
         let m = QuantMatrix::quantize(Format::Q4_0, &data(16 * 96, 1), 96, None);
         let p = repack(&m).unwrap();
         assert_eq!(p.data.len(), m.data.len(), "same size, different order");
-        assert_ne!(p.data, m.data);
+        assert_ne!(p.data[..], m.data[..]);
         assert_eq!(p.unpack().data, m.data);
     }
 

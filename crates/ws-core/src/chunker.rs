@@ -88,7 +88,13 @@ pub struct Chunker<R> {
 
 impl<R: Read> Chunker<R> {
     pub fn new(reader: R) -> Self {
-        Chunker { reader, buf: vec![0u8; MAX_CHUNK * 2], start: 0, end: 0, eof: false }
+        Chunker {
+            reader,
+            buf: vec![0u8; MAX_CHUNK * 2],
+            start: 0,
+            end: 0,
+            eof: false,
+        }
     }
 
     fn fill(&mut self) -> io::Result<()> {
@@ -163,8 +169,7 @@ mod tests {
     fn streaming_matches_slice() {
         let data = pseudo_random(5 * 1024 * 1024 + 77, 2);
         let slice_lens = chunk_lengths(&data);
-        let stream: Vec<usize> =
-            Chunker::new(&data[..]).map(|c| c.unwrap().len()).collect();
+        let stream: Vec<usize> = Chunker::new(&data[..]).map(|c| c.unwrap().len()).collect();
         assert_eq!(slice_lens, stream);
     }
 
@@ -181,7 +186,9 @@ mod tests {
         }
         let data = pseudo_random(3 * 1024 * 1024, 3);
         let expect = chunk_lengths(&data);
-        let got: Vec<usize> = Chunker::new(Dribble(&data)).map(|c| c.unwrap().len()).collect();
+        let got: Vec<usize> = Chunker::new(Dribble(&data))
+            .map(|c| c.unwrap().len())
+            .collect();
         assert_eq!(expect, got);
     }
 
@@ -206,7 +213,11 @@ mod tests {
         let a = ids(&base);
         let b = ids(&edited);
         let shared = a.intersection(&b).count();
-        assert!(shared * 10 >= a.len() * 8, "only {shared}/{} chunks survived", a.len());
+        assert!(
+            shared * 10 >= a.len() * 8,
+            "only {shared}/{} chunks survived",
+            a.len()
+        );
     }
 
     #[test]
@@ -215,7 +226,9 @@ mod tests {
         // manifests changes too.
         let data = pseudo_random(2 * 1024 * 1024, 7);
         let lens = chunk_lengths(&data);
-        let digest = blake3::hash(format!("{lens:?}").as_bytes()).to_hex().to_string();
+        let digest = blake3::hash(format!("{lens:?}").as_bytes())
+            .to_hex()
+            .to_string();
         assert_eq!(lens.iter().sum::<usize>(), data.len());
         assert_eq!(digest, GOLDEN, "chunker output changed: {lens:?}");
     }

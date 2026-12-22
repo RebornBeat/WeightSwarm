@@ -24,7 +24,10 @@ const MAX_KEYS_PER_NODE: usize = 200_000;
 const MAX_KEYS_TOTAL: usize = 2_000_000;
 
 pub fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn cmp_distance(a: &[u8; 32], b: &[u8; 32]) -> std::cmp::Ordering {
@@ -48,7 +51,11 @@ pub struct RoutingTable {
 
 impl RoutingTable {
     pub fn new(local: NodeId) -> Self {
-        RoutingTable { local, buckets: vec![Vec::new(); 256], replacements: vec![Vec::new(); 256] }
+        RoutingTable {
+            local,
+            buckets: vec![Vec::new(); 256],
+            replacements: vec![Vec::new(); 256],
+        }
     }
 
     fn bucket_of(&self, id: &NodeId) -> Option<usize> {
@@ -69,7 +76,9 @@ impl RoutingTable {
     /// newcomers in a replacement cache (the standard Kademlia preference
     /// for old, proven contacts).
     pub fn observe(&mut self, c: Contact) {
-        let Some(b) = self.bucket_of(&c.id) else { return };
+        let Some(b) = self.bucket_of(&c.id) else {
+            return;
+        };
         let bucket = &mut self.buckets[b];
         if let Some(pos) = bucket.iter().position(|e| e.contact.id == c.id) {
             let mut e = bucket.remove(pos);
@@ -78,7 +87,11 @@ impl RoutingTable {
             e.strikes = 0;
             bucket.push(e);
         } else if bucket.len() < K {
-            bucket.push(Entry { contact: c, last_seen: Instant::now(), strikes: 0 });
+            bucket.push(Entry {
+                contact: c,
+                last_seen: Instant::now(),
+                strikes: 0,
+            });
         } else {
             let cache = &mut self.replacements[b];
             cache.retain(|x| x.id != c.id);
@@ -97,7 +110,11 @@ impl RoutingTable {
             if bucket[pos].strikes >= MAX_STRIKES {
                 bucket.remove(pos);
                 if let Some(next) = self.replacements[b].pop() {
-                    bucket.push(Entry { contact: next, last_seen: Instant::now(), strikes: 0 });
+                    bucket.push(Entry {
+                        contact: next,
+                        last_seen: Instant::now(),
+                        strikes: 0,
+                    });
                 }
             }
         }
@@ -105,7 +122,12 @@ impl RoutingTable {
 
     pub fn closest(&self, target: &[u8; 32], n: usize) -> Vec<Contact> {
         let mut all: Vec<&Entry> = self.buckets.iter().flatten().collect();
-        all.sort_by(|a, b| cmp_distance(&a.contact.id.distance(target), &b.contact.id.distance(target)));
+        all.sort_by(|a, b| {
+            cmp_distance(
+                &a.contact.id.distance(target),
+                &b.contact.id.distance(target),
+            )
+        });
         all.into_iter().take(n).map(|e| e.contact).collect()
     }
 
@@ -162,7 +184,10 @@ impl ProviderStore {
 
     pub fn get(&self, key: &ObjectId) -> Vec<ProviderRecord> {
         let now = now_unix();
-        self.map.get(key).map(|l| l.iter().filter(|r| r.expires_unix > now).cloned().collect()).unwrap_or_default()
+        self.map
+            .get(key)
+            .map(|l| l.iter().filter(|r| r.expires_unix > now).cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn purge(&mut self) -> usize {
@@ -204,7 +229,11 @@ pub struct LookupOptions {
 
 impl Dht {
     pub fn new(local: Contact) -> Self {
-        Dht { local: Mutex::new(local), table: Mutex::new(RoutingTable::new(local.id)), store: Mutex::new(ProviderStore::default()) }
+        Dht {
+            local: Mutex::new(local),
+            table: Mutex::new(RoutingTable::new(local.id)),
+            store: Mutex::new(ProviderStore::default()),
+        }
     }
 
     fn local(&self) -> Contact {
@@ -252,7 +281,10 @@ impl Dht {
 
     /// Serves DHT requests; `None` for requests that are not DHT business.
     pub fn handle(&self, peer: Peer, req: &Request) -> Option<Response> {
-        self.observe(Contact { id: peer.id, addr: peer.addr });
+        self.observe(Contact {
+            id: peer.id,
+            addr: peer.addr,
+        });
         match req {
             Request::FindNode { target } => Some(Response::Nodes(self.table().closest(target, K))),
             Request::FindProviders { key } => {
@@ -260,7 +292,11 @@ impl Dht {
                 let closer = self.table().closest(key.as_bytes(), K);
                 Some(Response::Providers { records, closer })
             }
-            Request::AddProvider { key, kind, ttl_secs } => {
+            Request::AddProvider {
+                key,
+                kind,
+                ttl_secs,
+            } => {
                 if let ProviderKind::Fragments(f) = kind
                     && (f.is_empty() || f.len() > u16::MAX as usize)
                 {
@@ -268,8 +304,17 @@ impl Dht {
                 }
                 // The provider is the authenticated sender; claims about
                 // anyone else's identity are impossible by construction.
-                let rec = ProviderRecord { node: peer.id, addr: peer.addr, kind: kind.clone(), expires_unix: now_unix() + (*ttl_secs).min(MAX_TTL_SECS) as u64 };
-                Some(if self.store().add(*key, rec) { Response::Ok } else { Response::Busy { retry_ms: 60_000 } })
+                let rec = ProviderRecord {
+                    node: peer.id,
+                    addr: peer.addr,
+                    kind: kind.clone(),
+                    expires_unix: now_unix() + (*ttl_secs).min(MAX_TTL_SECS) as u64,
+                };
+                Some(if self.store().add(*key, rec) {
+                    Response::Ok
+                } else {
+                    Response::Busy { retry_ms: 60_000 }
+                })
             }
             _ => None,
         }
@@ -288,17 +333,28 @@ impl Dht {
             }
         }
         // Looking up our own id fills the buckets nearest to us.
-        self.lookup_nodes(node, self.local().id.0, &LookupOptions { paths: 1 }).await;
+        self.lookup_nodes(node, self.local().id.0, &LookupOptions { paths: 1 })
+            .await;
         self.routing_len()
     }
 
     /// Iterative lookup of the `K` nodes closest to `target`.
-    pub async fn lookup_nodes(&self, node: &Node, target: [u8; 32], opts: &LookupOptions) -> Vec<Contact> {
+    pub async fn lookup_nodes(
+        &self,
+        node: &Node,
+        target: [u8; 32],
+        opts: &LookupOptions,
+    ) -> Vec<Contact> {
         self.lookup(node, target, None, opts).await.0
     }
 
     /// Finds providers for `key`, following the DHT towards it.
-    pub async fn find_providers(&self, node: &Node, key: &ObjectId, opts: &LookupOptions) -> Vec<ProviderRecord> {
+    pub async fn find_providers(
+        &self,
+        node: &Node,
+        key: &ObjectId,
+        opts: &LookupOptions,
+    ) -> Vec<ProviderRecord> {
         let mut recs = self.local_providers(key);
         recs.extend(self.lookup(node, *key.as_bytes(), Some(*key), opts).await.1);
         let mut seen = HashSet::new();
@@ -307,15 +363,35 @@ impl Dht {
     }
 
     /// Announces that this node serves `key` to the nodes closest to it.
-    pub async fn announce(&self, node: &Node, key: &ObjectId, kind: ProviderKind, ttl_secs: u32) -> usize {
+    pub async fn announce(
+        &self,
+        node: &Node,
+        key: &ObjectId,
+        kind: ProviderKind,
+        ttl_secs: u32,
+    ) -> usize {
         // We serve this key ourselves, so our own store answers for it too.
         let me = self.local();
-        self.store().add(*key, ProviderRecord { node: me.id, addr: me.addr, kind: kind.clone(), expires_unix: now_unix() + ttl_secs.min(MAX_TTL_SECS) as u64 });
-        let closest = self.lookup_nodes(node, *key.as_bytes(), &LookupOptions { paths: 1 }).await;
+        self.store().add(
+            *key,
+            ProviderRecord {
+                node: me.id,
+                addr: me.addr,
+                kind: kind.clone(),
+                expires_unix: now_unix() + ttl_secs.min(MAX_TTL_SECS) as u64,
+            },
+        );
+        let closest = self
+            .lookup_nodes(node, *key.as_bytes(), &LookupOptions { paths: 1 })
+            .await;
         let mut ok = 0;
         let mut tasks = FuturesUnordered::new();
         for c in closest.into_iter().take(K) {
-            let req = Request::AddProvider { key: *key, kind: kind.clone(), ttl_secs };
+            let req = Request::AddProvider {
+                key: *key,
+                kind: kind.clone(),
+                ttl_secs,
+            };
             tasks.push(async move { node.request(&c, &req).await });
         }
         while let Some(r) = tasks.next().await {
@@ -326,13 +402,24 @@ impl Dht {
         ok
     }
 
-    async fn lookup(&self, node: &Node, target: [u8; 32], providers_of: Option<ObjectId>, opts: &LookupOptions) -> (Vec<Contact>, Vec<ProviderRecord>) {
+    async fn lookup(
+        &self,
+        node: &Node,
+        target: [u8; 32],
+        providers_of: Option<ObjectId>,
+        opts: &LookupOptions,
+    ) -> (Vec<Contact>, Vec<ProviderRecord>) {
         let paths = opts.paths.max(1);
         let seeds = self.table().closest(&target, K * paths.min(3));
         let claimed = Mutex::new(HashSet::<NodeId>::new());
         let futs = (0..paths).map(|p| {
             // Deal seeds round-robin so each path starts from different nodes.
-            let mine: Vec<Contact> = seeds.iter().enumerate().filter(|(i, _)| i % paths == p).map(|(_, c)| *c).collect();
+            let mine: Vec<Contact> = seeds
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % paths == p)
+                .map(|(_, c)| *c)
+                .collect();
             self.lookup_path(node, target, providers_of, mine, &claimed)
         });
         let results = futures::future::join_all(futs).await;
@@ -347,7 +434,14 @@ impl Dht {
         (contacts.into_values().take(K).collect(), records)
     }
 
-    async fn lookup_path(&self, node: &Node, target: [u8; 32], providers_of: Option<ObjectId>, seeds: Vec<Contact>, claimed: &Mutex<HashSet<NodeId>>) -> (Vec<Contact>, Vec<ProviderRecord>) {
+    async fn lookup_path(
+        &self,
+        node: &Node,
+        target: [u8; 32],
+        providers_of: Option<ObjectId>,
+        seeds: Vec<Contact>,
+        claimed: &Mutex<HashSet<NodeId>>,
+    ) -> (Vec<Contact>, Vec<ProviderRecord>) {
         // shortlist ordered by distance; value = queried?
         let mut shortlist: BTreeMap<[u8; 32], (Contact, bool)> = BTreeMap::new();
         for s in seeds {
@@ -360,7 +454,12 @@ impl Dht {
                 let mut claimed = claimed.lock().unwrap_or_else(|p| p.into_inner());
                 let picked: Vec<Contact> = shortlist
                     .values()
-                    .filter(|(c, queried)| !queried && !failed.contains(&c.id) && !claimed.contains(&c.id) && c.id != self.local().id)
+                    .filter(|(c, queried)| {
+                        !queried
+                            && !failed.contains(&c.id)
+                            && !claimed.contains(&c.id)
+                            && c.id != self.local().id
+                    })
                     .take(ALPHA)
                     .map(|(c, _)| *c)
                     .collect();
@@ -399,19 +498,86 @@ impl Dht {
                 records.extend(found);
                 for n in list {
                     if n.id != self.local().id {
-                        shortlist.entry(n.id.distance(&target)).or_insert((n, false));
+                        shortlist
+                            .entry(n.id.distance(&target))
+                            .or_insert((n, false));
                     }
                 }
             }
             // Converged when the K closest known nodes have all been queried.
-            let top_done = shortlist.values().filter(|(c, _)| !failed.contains(&c.id)).take(K).all(|(_, q)| *q);
+            let top_done = shortlist
+                .values()
+                .filter(|(c, _)| !failed.contains(&c.id))
+                .take(K)
+                .all(|(_, q)| *q);
             if top_done {
                 break;
             }
         }
-        let closest = shortlist.values().filter(|(c, q)| *q && !failed.contains(&c.id)).take(K).map(|(c, _)| *c).collect();
+        let closest = shortlist
+            .values()
+            .filter(|(c, q)| *q && !failed.contains(&c.id))
+            .take(K)
+            .map(|(c, _)| *c)
+            .collect();
         (closest, records)
     }
+}
+
+// ───────────────────────── routing-table persistence ─────────────────────────
+
+const ROUTING_MAGIC: &[u8; 6] = b"WSRT\x00\x01";
+/// The most contacts a saved routing table may hold, on write and on read.
+pub const MAX_SAVED_CONTACTS: usize = 4096;
+
+/// Serialises contacts for [`Dht::save_routing`]: a magic/version header, then a postcard list.
+pub fn encode_contacts(contacts: &[Contact]) -> Vec<u8> {
+    let mut out = ROUTING_MAGIC.to_vec();
+    let list: Vec<&Contact> = contacts.iter().take(MAX_SAVED_CONTACTS).collect();
+    out.extend(postcard::to_stdvec(&list).unwrap_or_default());
+    out
+}
+
+/// Parses a saved routing table. The file is untrusted (it may be truncated, corrupt or planted), so
+/// anything but a well-formed, size-capped list yields `None`; it never panics.
+pub fn decode_contacts(bytes: &[u8]) -> Option<Vec<Contact>> {
+    let body = bytes.strip_prefix(ROUTING_MAGIC.as_slice())?;
+    let (list, rest): (Vec<Contact>, &[u8]) = postcard::take_from_bytes(body).ok()?;
+    if !rest.is_empty() || list.len() > MAX_SAVED_CONTACTS {
+        return None;
+    }
+    Some(list)
+}
+
+impl Dht {
+    /// Every contact currently in the routing table.
+    pub fn contacts_snapshot(&self) -> Vec<Contact> {
+        self.table()
+            .buckets
+            .iter()
+            .flatten()
+            .map(|e| e.contact)
+            .collect()
+    }
+
+    /// Writes the routing table to `path` atomically (temporary file, then rename).
+    pub fn save_routing(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let contacts = self.contacts_snapshot();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, encode_contacts(&contacts))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(contacts.len().min(MAX_SAVED_CONTACTS))
+    }
+}
+
+/// Reads contacts saved by [`Dht::save_routing`]. They are *hints*: nothing here has been contacted, so
+/// callers must ping them (as [`Dht::bootstrap`] does for seeds) before treating them as live. A missing
+/// or malformed file yields no hints.
+pub fn load_routing_hints(path: &std::path::Path) -> Vec<Contact> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| decode_contacts(&b))
+        .unwrap_or_default()
 }
 
 /// Refreshes provider expiry by re-announcing; returns the TTL to use so
@@ -425,7 +591,10 @@ mod tests {
     use super::*;
 
     fn contact(n: u8) -> Contact {
-        Contact { id: NodeId([n; 32]), addr: "127.0.0.1:1".parse().unwrap() }
+        Contact {
+            id: NodeId([n; 32]),
+            addr: "127.0.0.1:1".parse().unwrap(),
+        }
     }
 
     #[test]
@@ -452,13 +621,19 @@ mod tests {
             let mut id = [0u8; 32];
             id[0] = 0x80;
             id[31] = i;
-            Contact { id: NodeId(id), addr: "127.0.0.1:1".parse().unwrap() }
+            Contact {
+                id: NodeId(id),
+                addr: "127.0.0.1:1".parse().unwrap(),
+            }
         };
         for i in 0..(K as u8 + 5) {
             t.observe(mk(i));
         }
         assert_eq!(t.len(), K, "bucket must not exceed K");
-        assert!(t.closest(&[0x80; 32], K).iter().any(|c| c.id == mk(0).id), "oldest contact kept");
+        assert!(
+            t.closest(&[0x80; 32], K).iter().any(|c| c.id == mk(0).id),
+            "oldest contact kept"
+        );
         for _ in 0..MAX_STRIKES {
             t.mark_failed(&mk(0).id);
         }
@@ -470,7 +645,10 @@ mod tests {
     fn self_is_never_inserted() {
         let local = NodeId([7; 32]);
         let mut t = RoutingTable::new(local);
-        t.observe(Contact { id: local, addr: "127.0.0.1:1".parse().unwrap() });
+        t.observe(Contact {
+            id: local,
+            addr: "127.0.0.1:1".parse().unwrap(),
+        });
         assert!(t.is_empty());
     }
 
@@ -478,7 +656,12 @@ mod tests {
     fn provider_store_expires_caps_and_refreshes() {
         let mut s = ProviderStore::default();
         let key = ObjectId::of(b"k");
-        let rec = |n: u8, exp: u64| ProviderRecord { node: NodeId([n; 32]), addr: "127.0.0.1:1".parse().unwrap(), kind: ProviderKind::Whole, expires_unix: exp };
+        let rec = |n: u8, exp: u64| ProviderRecord {
+            node: NodeId([n; 32]),
+            addr: "127.0.0.1:1".parse().unwrap(),
+            kind: ProviderKind::Whole,
+            expires_unix: exp,
+        };
         assert!(s.add(key, rec(1, now_unix() + 100)));
         assert!(s.add(key, rec(2, now_unix() - 1))); // already expired
         assert_eq!(s.get(&key).len(), 1);

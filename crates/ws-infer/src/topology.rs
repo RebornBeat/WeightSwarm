@@ -79,7 +79,10 @@ pub struct GpuTopology {
 
 /// Parses the matrix printed by `nvidia-smi topo -m`.
 pub fn parse_topo_matrix(text: &str) -> Option<GpuTopology> {
-    let mut lines = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty());
+    let mut lines = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next()?.split_whitespace().collect();
     let gpus = header.iter().take_while(|h| h.starts_with("GPU")).count();
     if gpus == 0 {
@@ -100,9 +103,18 @@ pub fn parse_topo_matrix(text: &str) -> Option<GpuTopology> {
         // header has a "GPU0 GPU1 ... CPU Affinity NUMA Affinity" tail; row cells are offset by the label column
         cpu_affinity.push(parse_cpulist(cells[col_cpu + 1])?);
         // "CPU Affinity" is two header words but one cell, so the NUMA cell follows the CPU cell
-        numa_node.push(col_numa.and_then(|_| cells.get(col_cpu + 2)).and_then(|s| s.parse().ok()));
+        numa_node.push(
+            col_numa
+                .and_then(|_| cells.get(col_cpu + 2))
+                .and_then(|s| s.parse().ok()),
+        );
     }
-    Some(GpuTopology { gpus, links, cpu_affinity, numa_node })
+    Some(GpuTopology {
+        gpus,
+        links,
+        cpu_affinity,
+        numa_node,
+    })
 }
 
 impl GpuTopology {
@@ -148,7 +160,10 @@ impl NumaTopology {
     }
 
     pub fn node_of_cpu(&self, cpu: usize) -> Option<usize> {
-        self.nodes.iter().find(|(_, cpus)| cpus.contains(&cpu)).map(|(n, _)| *n)
+        self.nodes
+            .iter()
+            .find(|(_, cpus)| cpus.contains(&cpu))
+            .map(|(n, _)| *n)
     }
 
     /// CPUs to pin loader threads to for a device attached to `node`.
@@ -160,11 +175,21 @@ impl NumaTopology {
 /// Reads the live NUMA layout (empty on systems without sysfs NUMA info).
 pub fn probe_numa() -> NumaTopology {
     let mut t = NumaTopology::default();
-    let Ok(rd) = std::fs::read_dir("/sys/devices/system/node") else { return t };
+    let Ok(rd) = std::fs::read_dir("/sys/devices/system/node") else {
+        return t;
+    };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(n) = name.strip_prefix("node").and_then(|s| s.parse::<usize>().ok()) else { continue };
-        if let Some(cpus) = std::fs::read_to_string(e.path().join("cpulist")).ok().and_then(|s| parse_cpulist(&s)) {
+        let Some(n) = name
+            .strip_prefix("node")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if let Some(cpus) = std::fs::read_to_string(e.path().join("cpulist"))
+            .ok()
+            .and_then(|s| parse_cpulist(&s))
+        {
             t.nodes.insert(n, cpus);
         }
     }
@@ -187,9 +212,16 @@ Legend:
 
     #[test]
     fn cpulists_parse_and_reject_garbage() {
-        assert_eq!(parse_cpulist("0-3,8,10-11\n").unwrap(), vec![0, 1, 2, 3, 8, 10, 11]);
+        assert_eq!(
+            parse_cpulist("0-3,8,10-11\n").unwrap(),
+            vec![0, 1, 2, 3, 8, 10, 11]
+        );
         assert_eq!(parse_cpulist("").unwrap(), Vec::<usize>::new());
-        assert!(parse_cpulist("3-1").is_none() && parse_cpulist("a-b").is_none() && parse_cpulist("0-99999999").is_none());
+        assert!(
+            parse_cpulist("3-1").is_none()
+                && parse_cpulist("a-b").is_none()
+                && parse_cpulist("0-99999999").is_none()
+        );
     }
 
     #[test]

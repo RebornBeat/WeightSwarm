@@ -19,11 +19,34 @@ fn c_program_reads_a_tensor() {
     let src = tempfile::tempdir().unwrap();
     let data = random_bytes(700_000, 9);
     let sum: u64 = data.iter().map(|b| *b as u64).sum();
-    std::fs::write(src.path().join("m.safetensors"), safetensors(&[StTensor { name: "wt", dtype: "U8", shape: vec![700_000], data }], &[])).unwrap();
+    std::fs::write(
+        src.path().join("m.safetensors"),
+        safetensors(
+            &[StTensor {
+                name: "wt",
+                dtype: "U8",
+                shape: vec![700_000],
+                data,
+            }],
+            &[],
+        ),
+    )
+    .unwrap();
     let store = ObjectStore::open(home.path()).unwrap();
-    let opts = ImportOptions { name: "c".into(), revision: "1".into(), license: None, source: None, created_unix: 1, base: None };
-    let m = import_path(src.path(), &opts, &mut StoreSink(&store)).unwrap().manifest;
-    store.save_envelope(&ws_core::Envelope::unsigned(m)).unwrap();
+    let opts = ImportOptions {
+        name: "c".into(),
+        revision: "1".into(),
+        license: None,
+        source: None,
+        created_unix: 1,
+        base: None,
+    };
+    let m = import_path(src.path(), &opts, &mut StoreSink(&store))
+        .unwrap()
+        .manifest;
+    store
+        .save_envelope(&ws_core::Envelope::unsigned(m))
+        .unwrap();
 
     let lib_dir = cdylib_dir();
     // Cargo does not build cdylib artifacts for test runs; build it here with
@@ -33,20 +56,34 @@ fn c_program_reads_a_tensor() {
     if lib_dir.file_name().is_some_and(|n| n == "release") {
         build.arg("--release");
     }
-    assert!(build.status().unwrap().success(), "building the cdylib failed");
-    assert!(lib_dir.join("libweightswarm.so").exists() || lib_dir.join("libweightswarm.dylib").exists(), "cdylib not built in {lib_dir:?}");
+    assert!(
+        build.status().unwrap().success(),
+        "building the cdylib failed"
+    );
+    assert!(
+        lib_dir.join("libweightswarm.so").exists() || lib_dir.join("libweightswarm.dylib").exists(),
+        "cdylib not built in {lib_dir:?}"
+    );
     let work = tempfile::tempdir().unwrap();
     let bin = work.path().join("c_test");
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cc = Command::new("cc")
         .args(["-Wall", "-Werror", "-std=c11"])
-        .arg("-I").arg(manifest_dir.join("include"))
+        .arg("-I")
+        .arg(manifest_dir.join("include"))
         .arg(manifest_dir.join("tests/c_header.c"))
-        .arg("-L").arg(&lib_dir).arg("-lweightswarm")
-        .arg("-o").arg(&bin)
+        .arg("-L")
+        .arg(&lib_dir)
+        .arg("-lweightswarm")
+        .arg("-o")
+        .arg(&bin)
         .output()
         .unwrap();
-    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
     let run = Command::new(&bin)
         .arg(home.path())
         .arg("c")
@@ -54,6 +91,14 @@ fn c_program_reads_a_tensor() {
         .env("DYLD_LIBRARY_PATH", &lib_dir)
         .output()
         .unwrap();
-    assert!(run.status.success(), "exit {:?}: {}", run.status.code(), String::from_utf8_lossy(&run.stderr));
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), format!("wt U8 700000 {sum}"));
+    assert!(
+        run.status.success(),
+        "exit {:?}: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        format!("wt U8 700000 {sum}")
+    );
 }

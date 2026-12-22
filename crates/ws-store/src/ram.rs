@@ -41,7 +41,10 @@ pub struct RamStats {
 
 impl RamCache {
     pub fn new(budget: u64) -> Self {
-        RamCache { budget, inner: Mutex::new(Inner::default()) }
+        RamCache {
+            budget,
+            inner: Mutex::new(Inner::default()),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -82,7 +85,14 @@ impl RamCache {
             return; // can never fit; do not flush the cache for it
         }
         g.bytes += data.len() as u64;
-        g.map.insert(id, Entry { data, tick, pins: 0 });
+        g.map.insert(
+            id,
+            Entry {
+                data,
+                tick,
+                pins: 0,
+            },
+        );
         g.lru.insert(tick, id);
         self.evict(&mut g);
     }
@@ -173,7 +183,10 @@ mod tests {
         assert!(c.pin(&a));
         c.insert(b, bd);
         assert!(c.contains(&a));
-        assert!(!c.contains(&b), "unpinned newcomer is the only evictable entry");
+        assert!(
+            !c.contains(&b),
+            "unpinned newcomer is the only evictable entry"
+        );
         c.unpin(&a);
         let (e, ed) = obj(5, 100);
         c.insert(e, ed);

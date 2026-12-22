@@ -41,16 +41,36 @@ fn permutation(n: usize, rng: &mut Rng) -> Vec<usize> {
 }
 
 impl RouterModel {
-    pub fn new(layers: usize, experts: usize, top_k: usize, zipf_s: f64, corr: f64, seed: u64) -> Self {
+    pub fn new(
+        layers: usize,
+        experts: usize,
+        top_k: usize,
+        zipf_s: f64,
+        corr: f64,
+        seed: u64,
+    ) -> Self {
         let mut rng = Rng::new(seed ^ 0xABCD);
         let popularity_order = permutation(experts, &mut rng);
-        let follow = (0..layers).map(|_| permutation(experts, &mut rng)).collect();
-        RouterModel { layers, experts, top_k, zipf_s, corr, seed, popularity_order, follow }
+        let follow = (0..layers)
+            .map(|_| permutation(experts, &mut rng))
+            .collect();
+        RouterModel {
+            layers,
+            experts,
+            top_k,
+            zipf_s,
+            corr,
+            seed,
+            popularity_order,
+            follow,
+        }
     }
 
     fn zipf(&self, rng: &mut Rng) -> usize {
         // inverse-CDF over ranks with weight 1/rank^s
-        let total: f64 = (1..=self.experts).map(|r| 1.0 / (r as f64).powf(self.zipf_s)).sum();
+        let total: f64 = (1..=self.experts)
+            .map(|r| 1.0 / (r as f64).powf(self.zipf_s))
+            .sum();
         let mut u = rng.unit() * total;
         for r in 1..=self.experts {
             u -= 1.0 / (r as f64).powf(self.zipf_s);
@@ -90,7 +110,9 @@ pub enum Policy {
     Lru,
     Gdsf,
     /// GDSF plus predictor-driven prefetch of the top `top_n` candidates.
-    GdsfPrefetch { top_n: usize },
+    GdsfPrefetch {
+        top_n: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -126,7 +148,12 @@ struct Lru {
 
 impl Lru {
     fn new(cap: usize) -> Self {
-        Lru { cap, tick: 0, map: HashMap::new(), order: BTreeMap::new() }
+        Lru {
+            cap,
+            tick: 0,
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+        }
     }
     fn contains(&self, k: &ExpertKey) -> bool {
         self.map.contains_key(k)
@@ -187,7 +214,9 @@ pub fn simulate(router: &RouterModel, cfg: &SimConfig) -> SimResult {
     let mut rng = Rng::new(router.seed ^ 0x5151);
     let mut store = match cfg.policy {
         Policy::Lru => Store::Lru(Lru::new(cfg.cache_experts)),
-        _ => Store::Gdsf(ExpertCache::new(cfg.cache_experts as u64 * cfg.expert_bytes)),
+        _ => Store::Gdsf(ExpertCache::new(
+            cfg.cache_experts as u64 * cfg.expert_bytes,
+        )),
     };
     let mut ens = Ensemble::new(router.layers, router.experts);
     let transfer = cfg.tier.transfer_s(cfg.expert_bytes);
@@ -250,23 +279,39 @@ pub fn simulate(router: &RouterModel, cfg: &SimConfig) -> SimResult {
             if let Policy::GdsfPrefetch { top_n } = cfg.policy
                 && l + 1 < router.layers
             {
-                let prev: Vec<(usize, f32)> = needed.iter().map(|e| (*e, 1.0 / needed.len() as f32)).collect();
+                let prev: Vec<(usize, f32)> = needed
+                    .iter()
+                    .map(|e| (*e, 1.0 / needed.len() as f32))
+                    .collect();
                 let preds = ens.top_k(l + 1, Some(&prev), top_n);
                 let cands: Vec<Candidate> = preds
                     .iter()
                     .filter(|p| !store.contains(&ExpertKey::new(l + 1, p.expert)))
-                    .map(|p| Candidate { key: ExpertKey::new(l + 1, p.expert), prob: p.prob, bytes: cfg.expert_bytes, deadline_s: cfg.compute_s_per_layer, tier: cfg.tier })
+                    .map(|p| Candidate {
+                        key: ExpertKey::new(l + 1, p.expert),
+                        prob: p.prob,
+                        bytes: cfg.expert_bytes,
+                        deadline_s: cfg.compute_s_per_layer,
+                        tier: cfg.tier,
+                    })
                     .collect();
                 // link time not already committed to queued transfers, over a short horizon
                 let backlog = (link_free - t).max(0.0);
-                let params = Params { link_budget_s: (cfg.compute_s_per_layer * 4.0 - backlog).max(0.0), ..Default::default() };
+                let params = Params {
+                    link_budget_s: (cfg.compute_s_per_layer * 4.0 - backlog).max(0.0),
+                    ..Default::default()
+                };
                 for d in plan(&cands, &params) {
                     let start = t.max(link_free);
                     let done = start + cfg.tier.latency_s + link_s;
                     link_free = start + link_s;
                     r.prefetch_bytes += cfg.expert_bytes;
-                    let prob = cands.iter().find(|c| c.key == d.key).map_or(0.0, |c| c.prob);
-                    for victim in store.insert(d.key, cfg.expert_bytes, transfer, 1.0 + prob * 2.0) {
+                    let prob = cands
+                        .iter()
+                        .find(|c| c.key == d.key)
+                        .map_or(0.0, |c| c.prob);
+                    for victim in store.insert(d.key, cfg.expert_bytes, transfer, 1.0 + prob * 2.0)
+                    {
                         ready_at.remove(&victim);
                         if prefetched.remove(&victim) {
                             r.prefetch_wasted += 1;
@@ -279,7 +324,12 @@ pub fn simulate(router: &RouterModel, cfg: &SimConfig) -> SimResult {
                 }
             }
             t += cfg.compute_s_per_layer;
-            let prev_obs: Option<Vec<(usize, f32)>> = (l > 0).then(|| route[l - 1].iter().map(|e| (*e, 1.0 / route[l - 1].len() as f32)).collect());
+            let prev_obs: Option<Vec<(usize, f32)>> = (l > 0).then(|| {
+                route[l - 1]
+                    .iter()
+                    .map(|e| (*e, 1.0 / route[l - 1].len() as f32))
+                    .collect()
+            });
             ens.observe(l, needed, prev_obs.as_deref());
         }
     }
@@ -288,7 +338,11 @@ pub fn simulate(router: &RouterModel, cfg: &SimConfig) -> SimResult {
     r.total_s = t - measured_from;
     r.stall_s -= stall_before;
     r.tokens_per_s = cfg.tokens as f64 / r.total_s.max(1e-12);
-    r.hit_rate = if needs == 0 { 0.0 } else { hits as f64 / needs as f64 };
+    r.hit_rate = if needs == 0 {
+        0.0
+    } else {
+        hits as f64 / needs as f64
+    };
     r
 }
 
@@ -300,7 +354,10 @@ mod tests {
         SimConfig {
             cache_experts: 160, // of 12 × 64 = 768
             expert_bytes: 30 << 20,
-            tier: Tier { bytes_per_s: 3.0e9, latency_s: 100e-6 },
+            tier: Tier {
+                bytes_per_s: 3.0e9,
+                latency_s: 100e-6,
+            },
             compute_s_per_layer: 0.003,
             tokens: 1500,
             warmup_tokens: 300,
@@ -331,13 +388,26 @@ mod tests {
         let r = RouterModel::new(12, 64, 2, 1.1, 0.8, 7);
         let lru = simulate(&r, &cfg(Policy::Lru));
         let gdsf = simulate(&r, &cfg(Policy::Gdsf));
-        assert!(gdsf.hit_rate > lru.hit_rate + 0.02, "GDSF {:.3} vs LRU {:.3}", gdsf.hit_rate, lru.hit_rate);
-        assert!(gdsf.tokens_per_s > lru.tokens_per_s, "{:.1} vs {:.1} tok/s", gdsf.tokens_per_s, lru.tokens_per_s);
+        assert!(
+            gdsf.hit_rate > lru.hit_rate + 0.02,
+            "GDSF {:.3} vs LRU {:.3}",
+            gdsf.hit_rate,
+            lru.hit_rate
+        );
+        assert!(
+            gdsf.tokens_per_s > lru.tokens_per_s,
+            "{:.1} vs {:.1} tok/s",
+            gdsf.tokens_per_s,
+            lru.tokens_per_s
+        );
     }
 
     /// Experts small enough that the link has slack between demand misses.
     fn slack_cfg(policy: Policy) -> SimConfig {
-        SimConfig { expert_bytes: 4 << 20, ..cfg(policy) }
+        SimConfig {
+            expert_bytes: 4 << 20,
+            ..cfg(policy)
+        }
     }
 
     #[test]
@@ -347,8 +417,16 @@ mod tests {
         let r = RouterModel::new(12, 64, 2, 1.1, 0.9, 7);
         let base = simulate(&r, &cfg(Policy::Gdsf));
         let pf = simulate(&r, &cfg(Policy::GdsfPrefetch { top_n: 3 }));
-        assert!(base.stall_s > base.total_s * 0.7, "scenario should be link-bound: {base:?}");
-        assert!(pf.stall_s > base.stall_s * 0.9, "no free lunch on a saturated link: {} vs {}", pf.stall_s, base.stall_s);
+        assert!(
+            base.stall_s > base.total_s * 0.7,
+            "scenario should be link-bound: {base:?}"
+        );
+        assert!(
+            pf.stall_s > base.stall_s * 0.9,
+            "no free lunch on a saturated link: {} vs {}",
+            pf.stall_s,
+            base.stall_s
+        );
     }
 
     #[test]
@@ -356,9 +434,15 @@ mod tests {
         let r = RouterModel::new(12, 64, 2, 1.1, 0.9, 7);
         let base = simulate(&r, &slack_cfg(Policy::Gdsf));
         let pf = simulate(&r, &slack_cfg(Policy::GdsfPrefetch { top_n: 3 }));
-        assert!(pf.stall_s < base.stall_s * 0.95, "prefetch stall {:.3}s vs {:.3}s", pf.stall_s, base.stall_s);
+        assert!(
+            pf.stall_s < base.stall_s * 0.95,
+            "prefetch stall {:.3}s vs {:.3}s",
+            pf.stall_s,
+            base.stall_s
+        );
         assert!(pf.prefetch_used > 0 && pf.prefetch_bytes > 0);
-        let precision = pf.prefetch_used as f64 / (pf.prefetch_used + pf.prefetch_wasted).max(1) as f64;
+        let precision =
+            pf.prefetch_used as f64 / (pf.prefetch_used + pf.prefetch_wasted).max(1) as f64;
         assert!(precision > 0.25, "prefetch precision {precision:.2}");
     }
 
@@ -368,8 +452,18 @@ mod tests {
         let base = simulate(&r, &cfg(Policy::Gdsf));
         let pf = simulate(&r, &cfg(Policy::GdsfPrefetch { top_n: 3 }));
         // no free lunch: with nothing to predict, prefetch must not be a big win…
-        assert!(pf.stall_s > base.stall_s * 0.85, "{} vs {}", pf.stall_s, base.stall_s);
+        assert!(
+            pf.stall_s > base.stall_s * 0.85,
+            "{} vs {}",
+            pf.stall_s,
+            base.stall_s
+        );
         // …and calibrated probabilities must keep it from being a disaster
-        assert!(pf.stall_s < base.stall_s * 1.35, "prefetch made things much worse: {} vs {}", pf.stall_s, base.stall_s);
+        assert!(
+            pf.stall_s < base.stall_s * 1.35,
+            "prefetch made things much worse: {} vs {}",
+            pf.stall_s,
+            base.stall_s
+        );
     }
 }

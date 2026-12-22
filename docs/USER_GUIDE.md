@@ -42,7 +42,7 @@ Useful options (same for run, chat, serve, check):
 | option | effect |
 |---|---|
 | `--quantize q8_0\|q4_0\|q4_1…` | quantize while loading (16-bit checkpoints stay 16-bit otherwise) |
-| `--kv f32\|q8_0` | KV-cache format; q8_0 halves cache memory |
+| `--kv f32\|q8_0\|q4_0` | KV-cache format; q8_0 is about 3.8× smaller than f32 with negligible error, q4_0 about 7× smaller at a visible but small quality cost (needs a head size divisible by 32; otherwise f32 is used) |
 | `--ctx N` | context window to allocate (default: the model's, at most 8192) |
 | `--threads N` | worker threads (default: all cores) |
 | `--stream-budget 2GiB --prefetch 2` | keep only that much of the model resident; layers stream from the store with read-ahead |

@@ -27,7 +27,9 @@ impl ChunkHealth {
         self.live.len() as i64 - self.k as i64
     }
     pub fn missing(&self) -> Vec<u16> {
-        (0..self.n as u16).filter(|i| !self.live.contains(i)).collect()
+        (0..self.n as u16)
+            .filter(|i| !self.live.contains(i))
+            .collect()
     }
 }
 
@@ -42,39 +44,78 @@ pub struct RepairReport {
 
 impl Swarm {
     pub async fn audit_chunk(&self, chunk: &ObjectId) -> Result<ChunkHealth> {
-        let c = self.commitments.get(chunk).ok_or_else(|| Error::NotFound(format!("no trusted plan covers chunk {chunk}")))?;
-        let recs = self.dht.find_providers(&self.node, chunk, &LookupOptions { paths: 2 }).await;
+        let c = self
+            .commitments
+            .get(chunk)
+            .ok_or_else(|| Error::NotFound(format!("no trusted plan covers chunk {chunk}")))?;
+        let recs = self
+            .dht
+            .find_providers(&self.node, chunk, &LookupOptions { paths: 2 })
+            .await;
         let mut live = BTreeSet::new();
         let mut whole = 0;
         let now = now_unix();
         // Provider records outlive their nodes until the TTL lapses, so only
         // count providers that answer right now.
-        let candidates: Vec<_> = recs.iter().filter(|r| r.expires_unix > now && r.node != self.node.id()).collect();
-        let alive: std::collections::HashSet<ws_net::NodeId> = futures::future::join_all(candidates.iter().map(|r| async move {
-            let c = Contact { id: r.node, addr: r.addr };
-            matches!(self.node.request(&c, &Request::Ping { nonce: 1 }).await, Ok(Response::Pong { .. })).then_some(r.node)
-        }))
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+        let candidates: Vec<_> = recs
+            .iter()
+            .filter(|r| r.expires_unix > now && r.node != self.node.id())
+            .collect();
+        let alive: std::collections::HashSet<ws_net::NodeId> =
+            futures::future::join_all(candidates.iter().map(|r| async move {
+                let c = Contact {
+                    id: r.node,
+                    addr: r.addr,
+                };
+                matches!(
+                    self.node.request(&c, &Request::Ping { nonce: 1 }).await,
+                    Ok(Response::Pong { .. })
+                )
+                .then_some(r.node)
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         for r in candidates.into_iter().filter(|r| alive.contains(&r.node)) {
             match &r.kind {
                 ProviderKind::Whole => whole += 1,
-                ProviderKind::Fragments(idx) => live.extend(idx.iter().copied().filter(|i| *i < c.params.n)),
+                ProviderKind::Fragments(idx) => {
+                    live.extend(idx.iter().copied().filter(|i| *i < c.params.n))
+                }
             }
         }
         // our own fragments count too
         live.extend(self.frags.indexes(chunk)?);
-        Ok(ChunkHealth { chunk: *chunk, k: c.params.k as usize, n: c.params.n as usize, live, whole_providers: whole })
+        Ok(ChunkHealth {
+            chunk: *chunk,
+            k: c.params.k as usize,
+            n: c.params.n as usize,
+            live,
+            whole_providers: whole,
+        })
     }
 
     /// Proof-of-storage: asks `holder` for fragment `index` and checks the
     /// answer against the plan's commitment. The result feeds the ledger.
     pub async fn challenge(&self, holder: &Contact, commitment: &Commitment, index: u16) -> bool {
         let nonce: [u8; 16] = rand_nonce();
-        let ok = match self.node.request(holder, &Request::Challenge { chunk: commitment.chunk, index, nonce }).await {
-            Ok(Response::Proof { fragment, nonce: echoed }) => echoed == nonce && fragment.index == index && fragment.verify(commitment),
+        let ok = match self
+            .node
+            .request(
+                holder,
+                &Request::Challenge {
+                    chunk: commitment.chunk,
+                    index,
+                    nonce,
+                },
+            )
+            .await
+        {
+            Ok(Response::Proof {
+                fragment,
+                nonce: echoed,
+            }) => echoed == nonce && fragment.index == index && fragment.verify(commitment),
             _ => false,
         };
         self.ledger.record_challenge(holder.id, ok, now_unix());
@@ -85,11 +126,22 @@ impl Swarm {
     /// `None` when there is nobody to challenge.
     pub async fn challenge_a_provider(&self, chunk: &ObjectId) -> Option<(Contact, bool)> {
         let c = self.commitments.get(chunk)?;
-        let recs = self.dht.find_providers(&self.node, chunk, &LookupOptions::default()).await;
-        let pick = recs.iter().find(|r| r.node != self.node.id() && matches!(&r.kind, ProviderKind::Fragments(i) if !i.is_empty()))?;
-        let ProviderKind::Fragments(idx) = &pick.kind else { return None };
+        let recs = self
+            .dht
+            .find_providers(&self.node, chunk, &LookupOptions::default())
+            .await;
+        let pick = recs.iter().find(|r| {
+            r.node != self.node.id()
+                && matches!(&r.kind, ProviderKind::Fragments(i) if !i.is_empty())
+        })?;
+        let ProviderKind::Fragments(idx) = &pick.kind else {
+            return None;
+        };
         let index = idx[(rand_nonce()[0] as usize) % idx.len()];
-        let contact = Contact { id: pick.node, addr: pick.addr };
+        let contact = Contact {
+            id: pick.node,
+            addr: pick.addr,
+        };
         Some((contact, self.challenge(&contact, &c, index).await))
     }
 
@@ -100,14 +152,30 @@ impl Swarm {
         if health.margin() >= target_margin {
             return Ok(0);
         }
-        let commitment = self.commitments.get(chunk).expect("audited chunk has a commitment");
-        let data = self.fetch_chunk_bytes(chunk).await?.ok_or(Error::Unavailable(*chunk))?;
-        let (frags, c) = ws_erasure::encode(chunk, &data, commitment.params).map_err(|e| Error::Store(e.to_string()))?;
+        let commitment = self
+            .commitments
+            .get(chunk)
+            .expect("audited chunk has a commitment");
+        let data = self
+            .fetch_chunk_bytes(chunk)
+            .await?
+            .ok_or(Error::Unavailable(*chunk))?;
+        let (frags, c) = ws_erasure::encode(chunk, &data, commitment.params)
+            .map_err(|e| Error::Store(e.to_string()))?;
         if c.root != commitment.root {
-            return Err(Error::Integrity { id: *chunk, reason: "re-encoded fragments do not match the plan commitment".into() });
+            return Err(Error::Integrity {
+                id: *chunk,
+                reason: "re-encoded fragments do not match the plan commitment".into(),
+            });
         }
         let candidates = self.neighbourhood(chunk).await;
-        let assignment = assign_fragments(chunk, commitment.params, &candidates, 1, (commitment.params.k as usize).saturating_sub(1));
+        let assignment = assign_fragments(
+            chunk,
+            commitment.params,
+            &candidates,
+            1,
+            (commitment.params.k as usize).saturating_sub(1),
+        );
         let mut placed = 0;
         for i in health.missing() {
             for h in &assignment[i as usize] {
@@ -122,7 +190,9 @@ impl Swarm {
     pub async fn repair(&self, chunks: &[ObjectId], target_margin: i64) -> RepairReport {
         let mut rep = RepairReport::default();
         for chunk in chunks {
-            let Ok(health) = self.audit_chunk(chunk).await else { continue };
+            let Ok(health) = self.audit_chunk(chunk).await else {
+                continue;
+            };
             rep.audited += 1;
             if health.margin() >= target_margin {
                 rep.healthy += 1;
@@ -146,10 +216,16 @@ impl Swarm {
             .lookup_nodes(&self.node, *chunk.as_bytes(), &LookupOptions { paths: 1 })
             .await
             .into_iter()
-            .map(|c| Candidate { id: c.id, weight: 1.0 })
+            .map(|c| Candidate {
+                id: c.id,
+                weight: 1.0,
+            })
             .collect();
         if !c.iter().any(|x| x.id == self.node.id()) {
-            c.push(Candidate { id: self.node.id(), weight: 1.0 });
+            c.push(Candidate {
+                id: self.node.id(),
+                weight: 1.0,
+            });
         }
         c
     }

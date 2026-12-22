@@ -34,7 +34,8 @@ impl ObjectId {
     }
 
     pub fn from_hex(s: &str) -> Result<Self, Error> {
-        let raw = hex::decode(s).map_err(|e| Error::InvalidManifest(format!("bad object id '{s}': {e}")))?;
+        let raw = hex::decode(s)
+            .map_err(|e| Error::InvalidManifest(format!("bad object id '{s}': {e}")))?;
         let arr: [u8; 32] = raw
             .try_into()
             .map_err(|_| Error::InvalidManifest(format!("object id '{s}' is not 32 bytes")))?;

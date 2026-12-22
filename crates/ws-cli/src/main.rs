@@ -17,14 +17,18 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use ws_core::builder::{ImportOptions, NullSink, import_path};
 use ws_core::signing::{Envelope, Keypair, PublicKey};
-use ws_foundry::capsule::{Capsule, SignedCapsule};
-use ws_quant::formats::Format;
 use ws_core::{Error, ObjectId, Result};
+use ws_foundry::capsule::{Capsule, SignedCapsule};
 use ws_provider::{Lane, ProviderConfig, ReadOptions, WeightProvider};
+use ws_quant::formats::Format;
 use ws_store::{LinkFile, LinkRecord, ObjectStore, StoreSink};
 
 #[derive(Parser)]
-#[command(name = "weightswarm", version, about = "Content-addressed model weight store and streaming provider")]
+#[command(
+    name = "weightswarm",
+    version,
+    about = "Content-addressed model weight store and streaming provider"
+)]
 struct Cli {
     /// Store directory (default: $WEIGHTSWARM_HOME or the XDG data dir).
     #[arg(long, global = true, env = "WEIGHTSWARM_HOME")]
@@ -41,6 +45,80 @@ struct Cli {
     /// Fold --adapter into the weights at load time instead of applying it on every token.
     #[arg(long, global = true)]
     merge_adapter: bool,
+    /// Run matrix products on the GPU (CUDA, ROCm, or Vulkan/Metal/DX12 through wgpu): weights go to the device as the model loads.
+    #[arg(long, global = true, env = "WEIGHTSWARM_GPU")]
+    gpu: bool,
+    /// With --gpu: accept a software-emulated device (slower than the CPU kernels; for testing).
+    #[arg(long, global = true)]
+    gpu_software: bool,
+    /// With --gpu: which backend. `auto` tries CUDA, then ROCm, then wgpu (Vulkan/Metal/DX12) and uses the first that opens and passes its on-device self-test.
+    #[arg(
+        long,
+        global = true,
+        env = "WEIGHTSWARM_GPU_BACKEND",
+        default_value = "auto"
+    )]
+    gpu_backend: ws_gpu::BackendChoice,
+    /// Where new memory is allocated: `local` (kernel default), `expansion` (prefer CXL/persistent-memory nodes, the ones with memory and no CPUs), or `interleave` (spread pages over every node). Linux only; a machine without the tier stays local and says so.
+    #[arg(long, global = true, env = "WEIGHTSWARM_MEM_POLICY")]
+    mem_policy: Option<ws_core::memtier::Policy>,
+    /// With --stream-budget: write the layer load/compute timeline (JSON) here after `run`.
+    #[arg(long, global = true)]
+    stream_trace: Option<PathBuf>,
+    /// Log format: `text` (default) or `json` (one object per line, for log collectors).
+    #[arg(long, global = true, value_enum, default_value_t = LogFormat::Text, env = "WEIGHTSWARM_LOG_FORMAT")]
+    log_format: LogFormat,
+    /// Append logs to this file instead of standard error (created with owner-only permissions where the platform has them).
+    #[arg(long, global = true, env = "WEIGHTSWARM_LOG_FILE")]
+    log_file: Option<PathBuf>,
+    /// Multiply Q8_0 and Q4_0 weights with activations quantized to int8 (AVX2 integer dot products): faster, but
+    /// the activations are rounded to 8 bits, so results differ slightly from the default float path.
+    #[arg(long, global = true, env = "WEIGHTSWARM_INT8_ACT")]
+    int8_act: bool,
+    /// Keep float activations for Q8_0/Q4_0 weights. `run`, `chat` and `serve` otherwise quantize activations to int8
+    /// (as llama.cpp does): the float path decodes every weight row to f32 first and measured about half the
+    /// weight-streaming rate of the int8 path on the benchmark machine.
+    #[arg(long, global = true, env = "WEIGHTSWARM_FLOAT_ACT")]
+    float_act: bool,
+    /// Connections kept per peer (default 1). More than one gives parallel transfers independent congestion
+    /// windows on lossy or long paths; extra connections open only while the existing ones are busy.
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 1,
+        env = "WEIGHTSWARM_CONNECTIONS_PER_PEER"
+    )]
+    connections_per_peer: usize,
+    /// Serve at the `--quantize` precision (say q4_0, which loads fast and fits in little memory), then replace each
+    /// layer with a copy in this format (say q8_0) in the background while requests are being answered.
+    /// Tokens generated before a layer is replaced used the old weights; the embedding stays as loaded.
+    #[arg(long, global = true, env = "WEIGHTSWARM_UPGRADE_PRECISION")]
+    upgrade_precision: Option<String>,
+    /// Draft with Medusa heads from this file (see `train-heads`) during `run`: output is unchanged, passes are fewer
+    /// when the heads guess well.
+    #[arg(long, global = true, env = "WEIGHTSWARM_MEDUSA")]
+    medusa: Option<PathBuf>,
+    /// Tokens the Medusa heads draft per pass (at most the number of heads in the file).
+    #[arg(long, global = true, default_value_t = 3)]
+    medusa_gamma: usize,
+    /// Draft with the checkpoint's own multi-token-prediction head (MiMo-style `model.mtp_layers`) during `run`. Output is
+    /// unchanged; passes are fewer when the head guesses well. Fails if the checkpoint has no such head.
+    #[arg(long, global = true, env = "WEIGHTSWARM_MTP")]
+    mtp: bool,
+    /// Draft with an EAGLE-1 head stored under this reference (convert with `scripts/convert_eagle.py`, then `import`).
+    /// Output is unchanged; passes are fewer when the head guesses well. Uses --mtp-gamma.
+    #[arg(long, global = true, env = "WEIGHTSWARM_EAGLE")]
+    eagle: Option<String>,
+    /// Draft with a DFlash block-diffusion drafter stored under this reference (a `z-lab/*-DFlash-*` checkpoint
+    /// imported with `import`). Output is unchanged; passes are fewer when the drafter guesses well.
+    #[arg(long, global = true, env = "WEIGHTSWARM_DFLASH")]
+    dflash: Option<String>,
+    /// Tokens the MTP head drafts per pass.
+    #[arg(long, global = true, default_value_t = 3)]
+    mtp_gamma: usize,
+    /// With --gpu: smallest matrix (in weights) worth offloading.
+    #[arg(long, global = true, default_value_t = 65536)]
+    gpu_min: usize,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -115,7 +193,11 @@ enum Cmd {
     /// Generate an Ed25519 signing key.
     Keygen { out: PathBuf },
     /// Add a signature to a stored manifest.
-    Sign { reference: String, #[arg(long)] key: PathBuf },
+    Sign {
+        reference: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Protect a manifest's objects from eviction.
     Pin { reference: String },
     /// Allow a manifest's objects to be evicted.
@@ -197,6 +279,9 @@ enum Cmd {
         /// Speculative decoding with an n-gram drafter proposing this many tokens.
         #[arg(long)]
         speculative: Option<usize>,
+        /// Lookahead (Jacobi) decoding, exact like plain decoding: `WINDOW,NGRAM,CANDIDATES` (any suffix may be omitted; default 0,4,2: n-gram continuations only).
+        #[arg(long, value_name = "W,N,G", num_args = 0..=1, default_missing_value = "0,4,2")]
+        lookahead: Option<String>,
         /// A stored LoRA adapter (a PEFT directory imported as its own model) to apply.
         #[arg(long)]
         adapter: Option<String>,
@@ -219,6 +304,41 @@ enum Cmd {
         bos: bool,
         #[arg(long)]
         tokenizer: Option<PathBuf>,
+    },
+    /// Train Medusa draft heads for a stored model (self-distillation: the model's own greedy text), write them to a file for `--medusa`.
+    TrainHeads {
+        reference: String,
+        /// Where to write the heads file.
+        #[arg(long)]
+        out: PathBuf,
+        /// How many heads (tokens drafted beyond the model's own next one).
+        #[arg(long, default_value_t = 3)]
+        num_heads: usize,
+        /// Sequences to generate and train on.
+        #[arg(long, default_value_t = 64)]
+        samples: usize,
+        /// Tokens per training sequence.
+        #[arg(long, default_value_t = 64)]
+        length: usize,
+        #[arg(long, default_value_t = 10)]
+        epochs: usize,
+        #[arg(long, default_value_t = 0.01)]
+        lr: f32,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// A text file whose passages seed the generated sequences (default: pseudo-random token prompts).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        #[arg(long)]
+        heads: Option<usize>,
+        #[arg(long)]
+        quantize: Option<String>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Compare a model's logits on fixed token ids with another implementation's.
     Check {
@@ -300,6 +420,9 @@ enum Cmd {
         kv: String,
         #[arg(long)]
         speculative: Option<usize>,
+        /// Lookahead (Jacobi) decoding, exact like plain decoding: `WINDOW,NGRAM,CANDIDATES`.
+        #[arg(long, value_name = "W,N,G", num_args = 0..=1, default_missing_value = "0,4,2")]
+        lookahead: Option<String>,
         #[arg(long)]
         heads: Option<usize>,
         #[arg(long)]
@@ -422,6 +545,9 @@ enum Cmd {
         /// Upload cap, e.g. 20MB (per second). Default: unlimited.
         #[arg(long, value_parser = parse_size)]
         upload_limit: Option<u64>,
+        /// Serve Prometheus metrics at `GET /metrics` on this TCP address (e.g. 127.0.0.1:9477). Off by default.
+        #[arg(long)]
+        metrics_addr: Option<std::net::SocketAddr>,
         /// Trusted plan-signing key (hex public key); repeatable. Without
         /// any, plans from anyone are accepted (private swarms only).
         #[arg(long = "trust")]
@@ -468,7 +594,12 @@ enum Cmd {
 #[derive(Subcommand)]
 enum DeltaCmd {
     /// Write the compressed difference of `target` from `base`.
-    Create { base: String, target: String, #[arg(long)] out: PathBuf },
+    Create {
+        base: String,
+        target: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Rebuild the target model's files from a delta and its base.
     Apply {
         base: String,
@@ -581,7 +712,10 @@ fn parse_size(s: &str) -> std::result::Result<u64, String> {
         Some('t') => (&t[..t.len() - 1], 1 << 40),
         _ => (t, 1),
     };
-    let n: f64 = num.trim().parse().map_err(|_| format!("invalid size '{s}'"))?;
+    let n: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size '{s}'"))?;
     if n < 0.0 || !n.is_finite() {
         return Err(format!("invalid size '{s}'"));
     }
@@ -596,11 +730,18 @@ fn human(bytes: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{bytes} B") } else { format!("{v:.2} {}", U[i]) }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.2} {}", U[i])
+    }
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn load_key(path: &Path) -> Result<Keypair> {
@@ -620,7 +761,10 @@ fn write_secret(path: &Path, contents: &str) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::Store(format!("{} already exists; refusing to overwrite a key", path.display()))
+            Error::Store(format!(
+                "{} already exists; refusing to overwrite a key",
+                path.display()
+            ))
         } else {
             e.into()
         }
@@ -644,14 +788,21 @@ struct ListRow {
 }
 
 fn parse_contact(s: &str) -> Result<ws_net::Contact> {
-    let (id, addr) = s.split_once('@').ok_or_else(|| Error::Store(format!("seed '{s}' must look like <node-id>@<host:port>")))?;
+    let (id, addr) = s
+        .split_once('@')
+        .ok_or_else(|| Error::Store(format!("seed '{s}' must look like <node-id>@<host:port>")))?;
     let raw = hex::decode(id).map_err(|e| Error::Store(format!("bad node id in '{s}': {e}")))?;
-    let id: [u8; 32] = raw.try_into().map_err(|_| Error::Store(format!("node id in '{s}' must be 32 bytes")))?;
+    let id: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| Error::Store(format!("node id in '{s}' must be 32 bytes")))?;
     let addr = std::net::ToSocketAddrs::to_socket_addrs(addr)
         .map_err(|e| Error::Store(format!("bad address in '{s}': {e}")))?
         .next()
         .ok_or_else(|| Error::Store(format!("'{s}' does not resolve")))?;
-    Ok(ws_net::Contact { id: ws_net::NodeId(id), addr })
+    Ok(ws_net::Contact {
+        id: ws_net::NodeId(id),
+        addr,
+    })
 }
 
 fn load_identity(home: &Path) -> Result<ws_net::Identity> {
@@ -671,14 +822,30 @@ fn trust_policy(keys: &[String], threshold: usize) -> Result<ws_swarm::TrustPoli
     if keys.is_empty() {
         return Ok(ws_swarm::TrustPolicy::Anyone);
     }
-    let keys: Vec<PublicKey> = keys.iter().map(|k| PublicKey::from_hex(k)).collect::<Result<_>>()?;
-    Ok(ws_swarm::TrustPolicy::Keys { keys, threshold: threshold.max(1) })
+    let keys: Vec<PublicKey> = keys
+        .iter()
+        .map(|k| PublicKey::from_hex(k))
+        .collect::<Result<_>>()?;
+    Ok(ws_swarm::TrustPolicy::Keys {
+        keys,
+        threshold: threshold.max(1),
+    })
 }
 
-async fn start_swarm(home: &Path, listen: std::net::SocketAddr, trust: ws_swarm::TrustPolicy, lan: bool, upload: Option<u64>) -> Result<std::sync::Arc<ws_swarm::Swarm>> {
+static CONNECTIONS_PER_PEER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+
+async fn start_swarm(
+    home: &Path,
+    listen: std::net::SocketAddr,
+    trust: ws_swarm::TrustPolicy,
+    lan: bool,
+    upload: Option<u64>,
+) -> Result<std::sync::Arc<ws_swarm::Swarm>> {
     let identity = load_identity(home)?;
     let mut cfg = ws_swarm::SwarmConfig::new(home.to_path_buf(), trust);
     cfg.listen = listen;
+    cfg.node.connections_per_peer = CONNECTIONS_PER_PEER.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(u) = upload {
         cfg.upload_bps = u;
     }
@@ -708,7 +875,9 @@ async fn quantize_model(
     let env = store.load_envelope(source)?;
     let src = &env.manifest;
     let fixed = match format {
-        Some(f) => Some(Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")))?),
+        Some(f) => {
+            Some(Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")))?)
+        }
         None if budget.is_none() => return Err(Error::Store("give --format or --budget".into())),
         None => None,
     };
@@ -729,15 +898,22 @@ async fn quantize_model(
             name: t.name.clone(),
             shape: t.shape.clone(),
             dtype: t.dtype.clone(),
-            quantizable: t.shape.len() == 2 && t.shape[1] % 32 == 0 && matches!(t.dtype.as_str(), "F32" | "F16" | "BF16"),
+            quantizable: t.shape.len() == 2
+                && t.shape[1] % 32 == 0
+                && matches!(t.dtype.as_str(), "F32" | "F16" | "BF16"),
         })
         .collect();
     if plans.is_empty() {
-        return Err(Error::Store("source model has no safetensors tensors to quantize".into()));
+        return Err(Error::Store(
+            "source model has no safetensors tensors to quantize".into(),
+        ));
     }
     for p in plans.iter().filter(|p| !p.quantizable) {
         if !matches!(p.dtype.as_str(), "F32" | "F16" | "BF16") {
-            return Err(Error::Store(format!("tensor '{}' has unsupported dtype {}", p.name, p.dtype)));
+            return Err(Error::Store(format!(
+                "tensor '{}' has unsupported dtype {}",
+                p.name, p.dtype
+            )));
         }
     }
 
@@ -756,24 +932,50 @@ async fn quantize_model(
                 fixed_bytes += elems * 4;
                 continue;
             }
-            let view = provider.read_tensor(&p.name, ReadOptions::lane(Lane::Background)).await?;
-            let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes()).ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
+            let view = provider
+                .read_tensor(&p.name, ReadOptions::lane(Lane::Background))
+                .await?;
+            let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes())
+                .ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
             let cols = p.shape[1] as usize;
             // estimate error on a row sample to keep planning cheap
             let rows = data.len() / cols;
             let step = (rows / 64).max(1);
-            let sample: Vec<f32> = (0..rows).step_by(step).flat_map(|r| data[r * cols..(r + 1) * cols].iter().copied()).collect();
-            let options = [Format::Q4_0, Format::Q4_1, Format::Q5_0, Format::Q5_1, Format::Q8_0, Format::F16]
-                .into_iter()
-                .map(|f| {
-                    let q = QuantMatrix::quantize(f, &sample, cols, None);
-                    let err = ws_quant::metrics::tensor_error(&sample, &q.dequantize()).mse * elems as f64;
-                    TensorOption { format: f, bytes: (elems / f.block_elems() as u64) * f.block_bytes() as u64, error: err }
-                })
+            let sample: Vec<f32> = (0..rows)
+                .step_by(step)
+                .flat_map(|r| data[r * cols..(r + 1) * cols].iter().copied())
                 .collect();
-            specs.push(TensorSpec { name: p.name.clone(), options });
+            let options = [
+                Format::Q4_0,
+                Format::Q4_1,
+                Format::Q5_0,
+                Format::Q5_1,
+                Format::Q8_0,
+                Format::F16,
+            ]
+            .into_iter()
+            .map(|f| {
+                let q = QuantMatrix::quantize(f, &sample, cols, None);
+                let err =
+                    ws_quant::metrics::tensor_error(&sample, &q.dequantize()).mse * elems as f64;
+                TensorOption {
+                    format: f,
+                    bytes: (elems / f.block_elems() as u64) * f.block_bytes() as u64,
+                    error: err,
+                }
+            })
+            .collect();
+            specs.push(TensorSpec {
+                name: p.name.clone(),
+                options,
+            });
         }
-        let avail = budget.checked_sub(fixed_bytes).ok_or_else(|| Error::Store(format!("budget is below the {} of non-quantizable tensors", human(fixed_bytes))))?;
+        let avail = budget.checked_sub(fixed_bytes).ok_or_else(|| {
+            Error::Store(format!(
+                "budget is below the {} of non-quantizable tensors",
+                human(fixed_bytes)
+            ))
+        })?;
         let alloc = allocate(&specs, avail).map_err(|e| Error::Store(e.to_string()))?;
         for (s, c) in specs.iter().zip(&alloc.choice) {
             chosen.insert(s.name.clone(), s.options[*c].format);
@@ -784,25 +986,53 @@ async fn quantize_model(
     let mut outs = Vec::new();
     let mut tally: std::collections::BTreeMap<&'static str, usize> = Default::default();
     for p in &plans {
-        let view = provider.read_tensor(&p.name, ReadOptions::lane(Lane::Background)).await?;
-        let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes()).ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
+        let view = provider
+            .read_tensor(&p.name, ReadOptions::lane(Lane::Background))
+            .await?;
+        let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes())
+            .ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
         let (fmt, bytes) = if p.quantizable {
             let f = chosen[&p.name];
-            (f, QuantMatrix::quantize(f, &data, p.shape[1] as usize, None).data)
+            (
+                f,
+                QuantMatrix::quantize(f, &data, p.shape[1] as usize, None).data,
+            )
         } else {
-            (Format::F32, data.iter().flat_map(|x| x.to_le_bytes()).collect())
+            (
+                Format::F32,
+                data.iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            )
         };
         *tally.entry(fmt.name()).or_default() += 1;
-        outs.push(OutTensor { name: p.name.clone(), shape: p.shape.clone(), format: fmt, data: bytes });
+        outs.push(OutTensor {
+            name: p.name.clone(),
+            shape: p.shape.clone(),
+            format: fmt,
+            data: bytes.to_vec(),
+        });
     }
     let total: u64 = outs.iter().map(|t| t.data.len() as u64).sum();
     let weights: u64 = outs.iter().map(|t| t.shape.iter().product::<u64>()).sum();
     let model_name = name.unwrap_or_else(|| format!("{}-quant", src.name));
     let meta = vec![
-        ("general.architecture".to_string(), Meta::Str(src.architecture.family.clone().unwrap_or_else(|| "unknown".into()))),
+        (
+            "general.architecture".to_string(),
+            Meta::Str(
+                src.architecture
+                    .family
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
+        ),
         ("general.name".to_string(), Meta::Str(model_name.clone())),
         ("general.quantization_version".to_string(), Meta::U32(2)),
-        ("general.source_manifest".to_string(), Meta::Str(source.to_hex())),
+        (
+            "general.source_manifest".to_string(),
+            Meta::Str(source.to_hex()),
+        ),
     ];
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
@@ -822,7 +1052,10 @@ async fn quantize_model(
         license: src.license.clone(),
         source: Some(format!("quantized from {source}")),
         created_unix: now_unix(),
-        base: Some(ws_core::manifest::BaseRef { manifest: *source, relation: ws_core::manifest::Relation::Variant }),
+        base: Some(ws_core::manifest::BaseRef {
+            manifest: *source,
+            relation: ws_core::manifest::Relation::Variant,
+        }),
     };
     let abs = out.canonicalize()?;
     let result = import_path(&abs, &opts, &mut NullSink)?;
@@ -830,7 +1063,15 @@ async fn quantize_model(
     store.save_link(&LinkRecord {
         manifest: root,
         base: abs.parent().map(Path::to_path_buf).unwrap_or_default(),
-        files: result.files.iter().map(|f| LinkFile { path: f.rel.clone(), size: f.size, mtime_ns: f.mtime_ns }).collect(),
+        files: result
+            .files
+            .iter()
+            .map(|f| LinkFile {
+                path: f.rel.clone(),
+                size: f.size,
+                mtime_ns: f.mtime_ns,
+            })
+            .collect(),
     })?;
     let mix: Vec<String> = tally.iter().map(|(k, v)| format!("{v}×{k}")).collect();
     Ok(format!(
@@ -844,13 +1085,30 @@ async fn quantize_model(
 
 /// Free bytes on the filesystem holding `path` (POSIX `df`), if it can be read.
 fn free_bytes(path: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
-    text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
+    text.lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(3)?
+        .parse::<u64>()
+        .ok()
+        .map(|k| k * 1024)
 }
 
 fn meminfo_kib(key: &str) -> Option<u64> {
-    std::fs::read_to_string("/proc/meminfo").ok()?.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find(|l| l.starts_with(key))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 fn gib(b: u64) -> String {
@@ -860,20 +1118,48 @@ fn gib(b: u64) -> String {
 fn doctor_report(home: &Path, store: &ObjectStore) -> Result<String> {
     use std::fmt::Write;
     let mut o = String::new();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     writeln!(o, "weightswarm {} — doctor", env!("CARGO_PKG_VERSION")).ok();
     writeln!(o, "home        {}", home.display()).ok();
     writeln!(o, "threads     {threads}").ok();
     let simd = ws_quant::simd::simd_active();
     #[cfg(target_arch = "x86_64")]
-    let cpu = format!("avx2 {} · fma {} · f16c {}", is_x86_feature_detected!("avx2"), is_x86_feature_detected!("fma"), is_x86_feature_detected!("f16c"));
+    let cpu = format!(
+        "avx2 {} · fma {} · f16c {}",
+        is_x86_feature_detected!("avx2"),
+        is_x86_feature_detected!("fma"),
+        is_x86_feature_detected!("f16c")
+    );
     #[cfg(not(target_arch = "x86_64"))]
     let cpu = std::env::consts::ARCH.to_string();
-    writeln!(o, "kernels     {} ({cpu})", if simd { "AVX2+FMA" } else { "portable (results are identical, only slower)" }).ok();
+    writeln!(
+        o,
+        "kernels     {} ({cpu})",
+        if simd {
+            "AVX2+FMA"
+        } else {
+            "portable (results are identical, only slower)"
+        }
+    )
+    .ok();
     match (meminfo_kib("MemTotal:"), meminfo_kib("MemAvailable:")) {
-        (Some(t), Some(a)) => writeln!(o, "memory      {} total, {} available", gib(t * 1024), gib(a * 1024)).ok(),
+        (Some(t), Some(a)) => writeln!(
+            o,
+            "memory      {} total, {} available",
+            gib(t * 1024),
+            gib(a * 1024)
+        )
+        .ok(),
         _ => writeln!(o, "memory      unknown on this platform").ok(),
     };
+    writeln!(
+        o,
+        "memory tiers {}",
+        ws_core::memtier::Topology::detect().summary()
+    )
+    .ok();
     match free_bytes(home) {
         Some(f) => writeln!(o, "disk        {} free where the store lives", gib(f)).ok(),
         None => writeln!(o, "disk        free space unknown").ok(),
@@ -881,10 +1167,25 @@ fn doctor_report(home: &Path, store: &ObjectStore) -> Result<String> {
     let objects = store.list_objects()?;
     let stored: u64 = objects.iter().map(|(_, n, _)| *n).sum();
     let manifests = store.list_manifests()?;
-    writeln!(o, "store       {} objects, {} on disk, {} manifests", objects.len(), gib(stored), manifests.len()).ok();
+    writeln!(
+        o,
+        "store       {} objects, {} on disk, {} manifests",
+        objects.len(),
+        gib(stored),
+        manifests.len()
+    )
+    .ok();
     for (_, env) in &manifests {
         let m = &env.manifest;
-        writeln!(o, "  model     {} {}  {} · {} files", m.name, m.revision, gib(m.total_size()), m.files.len()).ok();
+        writeln!(
+            o,
+            "  model     {} {}  {} · {} files",
+            m.name,
+            m.revision,
+            gib(m.total_size()),
+            m.files.len()
+        )
+        .ok();
     }
     if let (Some(a), true) = (meminfo_kib("MemAvailable:"), !manifests.is_empty()) {
         writeln!(o, "advice      models larger than {} available memory need `--stream-budget` (layer streaming) or `--quantize q4_0`/`q8_0`", gib(a * 1024)).ok();
@@ -893,19 +1194,57 @@ fn doctor_report(home: &Path, store: &ObjectStore) -> Result<String> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let home = cli.home.clone().unwrap_or_else(ws_store::fsutil::default_home);
+    let home = cli
+        .home
+        .clone()
+        .unwrap_or_else(ws_store::fsutil::default_home);
     let store = ObjectStore::open(&home)?;
 
     let ctx = cli.ctx;
     let expert_budget = cli.expert_budget;
     let merge_adapter = cli.merge_adapter;
+    let dflash = match &cli.dflash {
+        Some(r) => Some(WeightProvider::open_local(
+            &store,
+            &store.resolve(r)?,
+            ProviderConfig::default(),
+        )?),
+        None => None,
+    };
+    let eagle = match &cli.eagle {
+        Some(r) => Some(WeightProvider::open_local(
+            &store,
+            &store.resolve(r)?,
+            ProviderConfig::default(),
+        )?),
+        None => None,
+    };
     match cli.cmd {
-        Cmd::Import { path, name, revision, license, source, copy, sign, no_pin } => {
+        Cmd::Import {
+            path,
+            name,
+            revision,
+            license,
+            source,
+            copy,
+            sign,
+            no_pin,
+        } => {
             let path = path.canonicalize()?;
             let name = name.unwrap_or_else(|| {
-                path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model")
+                    .to_string()
             });
-            let opts = ImportOptions { name, revision, license, source, created_unix: now_unix(), base: None };
+            let opts = ImportOptions {
+                name,
+                revision,
+                license,
+                source,
+                created_unix: now_unix(),
+                base: None,
+            };
             let before = store.stats()?;
             let started = Instant::now();
             let result = if copy {
@@ -923,11 +1262,23 @@ async fn run(cli: Cli) -> Result<()> {
                     store.pin(&root)?;
                 }
             } else {
-                let base = if path.is_dir() { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
+                let base = if path.is_dir() {
+                    path.clone()
+                } else {
+                    path.parent().map(Path::to_path_buf).unwrap_or_default()
+                };
                 store.save_link(&LinkRecord {
                     manifest: root,
                     base,
-                    files: result.files.iter().map(|f| LinkFile { path: f.rel.clone(), size: f.size, mtime_ns: f.mtime_ns }).collect(),
+                    files: result
+                        .files
+                        .iter()
+                        .map(|f| LinkFile {
+                            path: f.rel.clone(),
+                            size: f.size,
+                            mtime_ns: f.mtime_ns,
+                        })
+                        .collect(),
                 })?;
             }
             let m = &env.manifest;
@@ -938,37 +1289,90 @@ async fn run(cli: Cli) -> Result<()> {
             println!("model       {}@{}", m.name, m.revision);
             println!("files       {} ({})", m.files.len(), human(m.total_size()));
             println!("tensors     {}", m.tensors.len());
-            println!("chunks      {total_chunks} ({unique} unique, {} deduplicated)", total_chunks - unique);
+            println!(
+                "chunks      {total_chunks} ({unique} unique, {} deduplicated)",
+                total_chunks - unique
+            );
             if let Some(f) = &m.architecture.family {
                 println!("family      {f}");
             }
             println!(
                 "mode        {}",
-                if copy { format!("copied ({} new)", human(after.bytes - before.bytes)) } else { "linked (zero-copy, served from original files)".into() }
+                if copy {
+                    format!("copied ({} new)", human(after.bytes - before.bytes))
+                } else {
+                    "linked (zero-copy, served from original files)".into()
+                }
             );
             println!("signatures  {}", env.signatures.len());
             println!("time        {:.2}s", started.elapsed().as_secs_f64());
         }
 
-        Cmd::ImportUrl { files, name, revision, license, token_env, copy } => {
-            let files = files.iter().map(|f| web_cmd::parse_file_arg(f)).collect::<Result<Vec<_>>>()?;
+        Cmd::ImportUrl {
+            files,
+            name,
+            revision,
+            license,
+            token_env,
+            copy,
+        } => {
+            let files = files
+                .iter()
+                .map(|f| web_cmd::parse_file_arg(f))
+                .collect::<Result<Vec<_>>>()?;
             let started = Instant::now();
-            let r = web_cmd::import(&store, web_cmd::WebImport { files, name, revision, license, token_env, copy, created_unix: now_unix() })?;
+            let r = web_cmd::import(
+                &store,
+                web_cmd::WebImport {
+                    files,
+                    name,
+                    revision,
+                    license,
+                    token_env,
+                    copy,
+                    created_unix: now_unix(),
+                },
+            )?;
             let m = &r.manifest;
             println!("root        {}", r.root);
             println!("model       {}@{}", m.name, m.revision);
             println!("files       {} ({})", m.files.len(), human(m.total_size()));
             println!("tensors     {}", m.tensors.len());
-            println!("mode        web seed ({})", if copy { "chunks kept on disk" } else { "nothing stored but the manifest" });
+            println!(
+                "mode        web seed ({})",
+                if copy {
+                    "chunks kept on disk"
+                } else {
+                    "nothing stored but the manifest"
+                }
+            );
             println!("time        {:.2}s", started.elapsed().as_secs_f64());
         }
 
-        Cmd::ImportHf { repo, include, revision, name, token_env, copy } => {
+        Cmd::ImportHf {
+            repo,
+            include,
+            revision,
+            name,
+            token_env,
+            copy,
+        } => {
             let files = web_cmd::hf_files(&repo, &revision, &include, Some(&token_env))?;
             println!("files       {} from {repo}@{revision}", files.len());
             let name = name.unwrap_or_else(|| repo.rsplit('/').next().unwrap_or(&repo).to_string());
             let started = Instant::now();
-            let r = web_cmd::import(&store, web_cmd::WebImport { files, name, revision: revision.clone(), license: None, token_env: Some(token_env), copy, created_unix: now_unix() })?;
+            let r = web_cmd::import(
+                &store,
+                web_cmd::WebImport {
+                    files,
+                    name,
+                    revision: revision.clone(),
+                    license: None,
+                    token_env: Some(token_env),
+                    copy,
+                    created_unix: now_unix(),
+                },
+            )?;
             println!("root        {}", r.root);
             println!("size        {}", human(r.manifest.total_size()));
             println!("tensors     {}", r.manifest.tensors.len());
@@ -996,7 +1400,10 @@ async fn run(cli: Cli) -> Result<()> {
             } else if rows.is_empty() {
                 println!("no models stored in {}", home.display());
             } else {
-                println!("{:<14} {:<32} {:>11} {:>8} {:>4} {:>6} {:>8}", "ROOT", "MODEL", "SIZE", "TENSORS", "SIG", "PINNED", "MISSING");
+                println!(
+                    "{:<14} {:<32} {:>11} {:>8} {:>4} {:>6} {:>8}",
+                    "ROOT", "MODEL", "SIZE", "TENSORS", "SIG", "PINNED", "MISSING"
+                );
                 for r in rows {
                     println!(
                         "{:<14} {:<32} {:>11} {:>8} {:>4} {:>6} {:>8}",
@@ -1012,7 +1419,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Show { reference, tensors, json } => {
+        Cmd::Show {
+            reference,
+            tensors,
+            json,
+        } => {
             let root = store.resolve(&reference)?;
             let env = store.load_envelope(&root)?;
             if json {
@@ -1022,7 +1433,10 @@ async fn run(cli: Cli) -> Result<()> {
             println!("root        {root}");
             println!("model       {}@{}", m.name, m.revision);
             println!("license     {}", m.license.as_deref().unwrap_or("-"));
-            println!("family      {}", m.architecture.family.as_deref().unwrap_or("-"));
+            println!(
+                "family      {}",
+                m.architecture.family.as_deref().unwrap_or("-")
+            );
             println!("created     {}", m.provenance.created_unix);
             println!("tool        {}", m.provenance.tool);
             if let Some(s) = &m.provenance.source {
@@ -1034,7 +1448,13 @@ async fn run(cli: Cli) -> Result<()> {
             }
             println!("files:");
             for f in &m.files {
-                println!("  {:<48} {:>11}  {:?}  {} chunks", f.path, human(f.size), f.kind, f.chunks.len());
+                println!(
+                    "  {:<48} {:>11}  {:?}  {} chunks",
+                    f.path,
+                    human(f.size),
+                    f.kind,
+                    f.chunks.len()
+                );
             }
             if tensors {
                 println!("tensors:");
@@ -1045,7 +1465,10 @@ async fn run(cli: Cli) -> Result<()> {
                         t.dtype,
                         format!("{:?}", t.shape),
                         human(t.len),
-                        t.quant.as_ref().map(|q| format!("  [{q}]")).unwrap_or_default()
+                        t.quant
+                            .as_ref()
+                            .map(|q| format!("  [{q}]"))
+                            .unwrap_or_default()
                     );
                 }
             } else {
@@ -1053,11 +1476,18 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Verify { reference, trust, threshold } => {
+        Cmd::Verify {
+            reference,
+            trust,
+            threshold,
+        } => {
             let root = store.resolve(&reference)?;
             let env = store.load_envelope(&root)?;
             if !trust.is_empty() {
-                let keys: Vec<PublicKey> = trust.iter().map(|k| PublicKey::from_hex(k)).collect::<Result<_>>()?;
+                let keys: Vec<PublicKey> = trust
+                    .iter()
+                    .map(|k| PublicKey::from_hex(k))
+                    .collect::<Result<_>>()?;
                 let good = env.verify_trusted(&keys, threshold)?;
                 println!("signatures  ok ({} trusted)", good.len());
             } else {
@@ -1065,9 +1495,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             let rep = provider.verify(Lane::Background).await?;
-            println!("chunks      {} checked, {}", rep.chunks_checked, human(rep.bytes_checked));
+            println!(
+                "chunks      {} checked, {}",
+                rep.chunks_checked,
+                human(rep.bytes_checked)
+            );
             if rep.corrupt_replaced > 0 {
-                println!("corrupt     {} bad copies were discarded and replaced from another source", rep.corrupt_replaced);
+                println!(
+                    "corrupt     {} bad copies were discarded and replaced from another source",
+                    rep.corrupt_replaced
+                );
             }
             if !rep.unavailable.is_empty() {
                 for id in rep.unavailable.iter().take(10) {
@@ -1082,12 +1519,24 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             let started = Instant::now();
-            let rep = provider.export(&dest, ReadOptions::lane(Lane::Background)).await?;
+            let rep = provider
+                .export(&dest, ReadOptions::lane(Lane::Background))
+                .await?;
             let secs = started.elapsed().as_secs_f64().max(1e-9);
-            println!("exported {} file(s), {} to {} ({:.0} MB/s)", rep.files, human(rep.bytes), dest.display(), rep.bytes as f64 / 1e6 / secs);
+            println!(
+                "exported {} file(s), {} to {} ({:.0} MB/s)",
+                rep.files,
+                human(rep.bytes),
+                dest.display(),
+                rep.bytes as f64 / 1e6 / secs
+            );
         }
 
-        Cmd::Tensor { reference, name, out } => {
+        Cmd::Tensor {
+            reference,
+            name,
+            out,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             let before = provider.residency(&name)?;
@@ -1095,22 +1544,54 @@ async fn run(cli: Cli) -> Result<()> {
             let view = provider.read_tensor(&name, ReadOptions::default()).await?;
             let took = started.elapsed();
             let data = view.data.to_bytes();
-            println!("tensor      {name}  {} {:?}", view.info.dtype, view.info.shape);
-            println!("bytes       {} ({} segment(s))", data.len(), view.data.parts().len());
+            println!(
+                "tensor      {name}  {} {:?}",
+                view.info.dtype, view.info.shape
+            );
+            println!(
+                "bytes       {} ({} segment(s))",
+                data.len(),
+                view.data.parts().len()
+            );
             println!("blake3      {}", ObjectId::of(&data));
-            println!("residency   {:?} -> read in {:.1} ms", before.state, took.as_secs_f64() * 1e3);
+            println!(
+                "residency   {:?} -> read in {:.1} ms",
+                before.state,
+                took.as_secs_f64() * 1e3
+            );
             if let Some(out) = out {
                 std::fs::write(&out, &data)?;
                 println!("written     {}", out.display());
             }
         }
 
-        Cmd::Bench { reference, passes, ram } => {
+        Cmd::Bench {
+            reference,
+            passes,
+            ram,
+        } => {
             let root = store.resolve(&reference)?;
-            let provider = WeightProvider::open_local(&store, &root, ProviderConfig { ram_budget: ram, ..Default::default() })?;
-            let names: Vec<String> = provider.manifest().tensors.iter().map(|t| t.name.clone()).collect();
+            let provider = WeightProvider::open_local(
+                &store,
+                &root,
+                ProviderConfig {
+                    ram_budget: ram,
+                    ..Default::default()
+                },
+            )?;
+            let names: Vec<String> = provider
+                .manifest()
+                .tensors
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
             let total: u64 = provider.manifest().tensors.iter().map(|t| t.len).sum();
-            println!("{} tensors, {} total, RAM budget {}", names.len(), human(total), human(ram));
+            println!(
+                "{} tensors, {} total, RAM budget {}",
+                names.len(),
+                human(total),
+                human(ram)
+            );
             for pass in 1..=passes.max(1) {
                 let started = Instant::now();
                 for n in &names {
@@ -1159,45 +1640,270 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Rm { reference } => {
             let root = store.resolve(&reference)?;
             store.remove_manifest(&root)?;
-            println!("removed manifest {root}; run `weightswarm gc` to reclaim unreferenced objects");
+            println!(
+                "removed manifest {root}; run `weightswarm gc` to reclaim unreferenced objects"
+            );
         }
 
         Cmd::Gc { budget } => {
             let r = store.gc(budget)?;
-            println!("orphans removed  {} ({})", r.orphans_removed, human(r.orphan_bytes));
-            println!("evicted          {} ({})", r.evicted, human(r.evicted_bytes));
+            println!(
+                "orphans removed  {} ({})",
+                r.orphans_removed,
+                human(r.orphan_bytes)
+            );
+            println!(
+                "evicted          {} ({})",
+                r.evicted,
+                human(r.evicted_bytes)
+            );
             println!("remaining        {}", human(r.remaining_bytes));
         }
 
-        Cmd::Run { reference, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, adapter, stream_budget, prefetch } => {
+        Cmd::Run {
+            reference,
+            prompt,
+            max_new,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            heads,
+            quantize,
+            kv,
+            tokenizer,
+            config,
+            speculative,
+            lookahead,
+            threads,
+            adapter,
+            stream_budget,
+            prefetch,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::run(&provider, run_cmd::RunArgs { ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await?, prompt, max_new, temperature, top_k, top_p, seed, heads, quantize, kv, tokenizer, config, speculative, threads, stream_budget, prefetch }).await?;
+            run_cmd::run(
+                &provider,
+                run_cmd::RunArgs {
+                    dflash,
+                    eagle,
+                    ctx,
+                    expert_budget,
+                    adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter)
+                        .await?,
+                    prompt,
+                    max_new,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    heads,
+                    quantize,
+                    kv,
+                    tokenizer,
+                    config,
+                    speculative,
+                    lookahead: run_cmd::parse_lookahead(lookahead.as_deref())?,
+                    threads,
+                    stream_budget,
+                    prefetch,
+                },
+            )
+            .await?;
         }
 
-        Cmd::Tokenize { reference, text, bos, tokenizer } => {
+        Cmd::Tokenize {
+            reference,
+            text,
+            bos,
+            tokenizer,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::tokenize(&provider, &text, tokenizer.as_ref(), bos).await?;
         }
 
-        Cmd::Check { reference, tokens, expect, top, tolerance, heads, quantize, tokenizer, config, threads, adapter } => {
+        Cmd::TrainHeads {
+            reference,
+            out,
+            num_heads,
+            samples,
+            length,
+            epochs,
+            lr,
+            seed,
+            corpus,
+            heads,
+            quantize,
+            tokenizer,
+            config,
+            threads,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::check(&provider, run_cmd::CheckArgs { tokens, expect, top, tolerance, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget: None, prefetch: 0, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await? } }).await?;
+            run_cmd::train_heads(
+                &provider,
+                run_cmd::TrainHeadsArgs {
+                    out,
+                    num_heads,
+                    samples,
+                    length,
+                    epochs,
+                    lr,
+                    seed,
+                    corpus,
+                    load: run_cmd::LoadArgs {
+                        heads,
+                        quantize,
+                        tokenizer,
+                        config,
+                        threads,
+                        stream_budget: None,
+                        prefetch: 0,
+                        ctx,
+                        expert_budget,
+                        adapter: None,
+                    },
+                },
+            )
+            .await?;
         }
 
-        Cmd::Chat { reference, system, max_new, temperature, top_k, top_p, seed, kv, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
+        Cmd::Check {
+            reference,
+            tokens,
+            expect,
+            top,
+            tolerance,
+            heads,
+            quantize,
+            tokenizer,
+            config,
+            threads,
+            adapter,
+        } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            run_cmd::check(
+                &provider,
+                run_cmd::CheckArgs {
+                    tokens,
+                    expect,
+                    top,
+                    tolerance,
+                    load: run_cmd::LoadArgs {
+                        heads,
+                        quantize,
+                        tokenizer,
+                        config,
+                        threads,
+                        stream_budget: None,
+                        prefetch: 0,
+                        ctx,
+                        expert_budget,
+                        adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter)
+                            .await?,
+                    },
+                },
+            )
+            .await?;
+        }
+
+        Cmd::Chat {
+            reference,
+            system,
+            max_new,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            kv,
+            heads,
+            quantize,
+            tokenizer,
+            config,
+            threads,
+            adapter,
+            stream_budget,
+            prefetch,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             let adapter = run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await?;
-            run_cmd::chat(&provider, run_cmd::ChatArgs { system, max_new, temperature, top_k, top_p, seed, kv, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, ctx, expert_budget, adapter } }).await?;
+            run_cmd::chat(
+                &provider,
+                run_cmd::ChatArgs {
+                    system,
+                    max_new,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    kv,
+                    load: run_cmd::LoadArgs {
+                        heads,
+                        quantize,
+                        tokenizer,
+                        config,
+                        threads,
+                        stream_budget,
+                        prefetch,
+                        ctx,
+                        expert_budget,
+                        adapter,
+                    },
+                },
+            )
+            .await?;
         }
 
-        Cmd::Serve { reference, addr, api_key, name, max_concurrent, kv, speculative, heads, quantize, tokenizer, config, threads, adapter, stream_budget, prefetch } => {
+        Cmd::Serve {
+            reference,
+            addr,
+            api_key,
+            name,
+            max_concurrent,
+            kv,
+            speculative,
+            lookahead,
+            heads,
+            quantize,
+            tokenizer,
+            config,
+            threads,
+            adapter,
+            stream_budget,
+            prefetch,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            run_cmd::serve(&provider, &reference, run_cmd::ServeArgs { addr, api_key, name, max_concurrent, kv, speculative, load: run_cmd::LoadArgs { heads, quantize, tokenizer, config, threads, stream_budget, prefetch, ctx, expert_budget, adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await? } }).await?;
+            run_cmd::serve(
+                &provider,
+                &reference,
+                run_cmd::ServeArgs {
+                    addr,
+                    api_key,
+                    name,
+                    max_concurrent,
+                    kv,
+                    speculative,
+                    lookahead: run_cmd::parse_lookahead(lookahead.as_deref())?,
+                    load: run_cmd::LoadArgs {
+                        heads,
+                        quantize,
+                        tokenizer,
+                        config,
+                        threads,
+                        stream_budget,
+                        prefetch,
+                        ctx,
+                        expert_budget,
+                        adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter)
+                            .await?,
+                    },
+                },
+            )
+            .await?;
         }
 
         Cmd::Delta { cmd } => match cmd {
@@ -1207,26 +1913,72 @@ async fn run(cli: Cli) -> Result<()> {
                 let tp = WeightProvider::open_local(&store, &tr, ProviderConfig::default())?;
                 let started = Instant::now();
                 let c = delta_cmd::create(&bp, &br, &tp, &store.load_envelope(&tr)?, &out).await?;
-                println!("delta       {} ({:.1}% of the target's {})", human(c.delta_bytes), 100.0 * c.delta_bytes as f64 / c.target_bytes.max(1) as f64, human(c.target_bytes));
-                println!("tensors     {} as deltas, {} stored whole", c.delta_tensors, c.full_tensors);
+                println!(
+                    "delta       {} ({:.1}% of the target's {})",
+                    human(c.delta_bytes),
+                    100.0 * c.delta_bytes as f64 / c.target_bytes.max(1) as f64,
+                    human(c.target_bytes)
+                );
+                println!(
+                    "tensors     {} as deltas, {} stored whole",
+                    c.delta_tensors, c.full_tensors
+                );
                 println!("time        {:.2}s", started.elapsed().as_secs_f64());
             }
-            DeltaCmd::Apply { base, delta, out, register } => {
+            DeltaCmd::Apply {
+                base,
+                delta,
+                out,
+                register,
+            } => {
                 let br = store.resolve(&base)?;
                 let bp = WeightProvider::open_local(&store, &br, ProviderConfig::default())?;
                 let (env, expected_base) = delta_cmd::apply(&bp, &delta, &out).await?;
                 if expected_base != br {
-                    eprintln!("warning: this delta was made against base {expected_base}, not {br}");
+                    eprintln!(
+                        "warning: this delta was made against base {expected_base}, not {br}"
+                    );
                 }
-                println!("rebuilt     {}@{} into {}", env.manifest.name, env.manifest.revision, out.display());
+                println!(
+                    "rebuilt     {}@{} into {}",
+                    env.manifest.name,
+                    env.manifest.revision,
+                    out.display()
+                );
                 if register {
                     let root = store.save_envelope(&env)?;
                     let abs = out.canonicalize()?;
-                    let r = import_path(&abs, &ImportOptions { name: env.manifest.name.clone(), revision: env.manifest.revision.clone(), license: env.manifest.license.clone(), source: env.manifest.provenance.source.clone(), created_unix: env.manifest.provenance.created_unix, base: env.manifest.base.clone() }, &mut NullSink)?;
+                    let r = import_path(
+                        &abs,
+                        &ImportOptions {
+                            name: env.manifest.name.clone(),
+                            revision: env.manifest.revision.clone(),
+                            license: env.manifest.license.clone(),
+                            source: env.manifest.provenance.source.clone(),
+                            created_unix: env.manifest.provenance.created_unix,
+                            base: env.manifest.base.clone(),
+                        },
+                        &mut NullSink,
+                    )?;
                     if r.manifest.root_id()? != root {
-                        return Err(Error::Integrity { id: root, reason: "rebuilt files do not re-import to the target manifest".into() });
+                        return Err(Error::Integrity {
+                            id: root,
+                            reason: "rebuilt files do not re-import to the target manifest".into(),
+                        });
                     }
-                    store.save_link(&LinkRecord { manifest: root, base: abs, files: r.files.iter().map(|f| LinkFile { path: f.rel.clone(), size: f.size, mtime_ns: f.mtime_ns }).collect() })?;
+                    store.save_link(&LinkRecord {
+                        manifest: root,
+                        base: abs,
+                        files: r
+                            .files
+                            .iter()
+                            .map(|f| LinkFile {
+                                path: f.rel.clone(),
+                                size: f.size,
+                                mtime_ns: f.mtime_ns,
+                            })
+                            .collect(),
+                    })?;
                     println!("registered  {root}");
                 }
             }
@@ -1236,7 +1988,11 @@ async fn run(cli: Cli) -> Result<()> {
             print!("{}", doctor_report(&home, &store)?);
         }
 
-        Cmd::Levers { filter, for_model, json } => {
+        Cmd::Levers {
+            filter,
+            for_model,
+            json,
+        } => {
             let text = match for_model {
                 Some(r) => {
                     let root = store.resolve(&r)?;
@@ -1252,12 +2008,33 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Foundry { cmd } => match cmd {
             FoundryCmd::Analyze { reference } => {
                 let root = store.resolve(&reference)?;
-                print!("{}", foundry_cmd::describe(&foundry_cmd::blueprint(&store, &root)?));
+                print!(
+                    "{}",
+                    foundry_cmd::describe(&foundry_cmd::blueprint(&store, &root)?)
+                );
             }
-            FoundryCmd::Tune { reference, format, also, rows, cols, rounds, max_error, publish_with } => {
+            FoundryCmd::Tune {
+                reference,
+                format,
+                also,
+                rows,
+                cols,
+                rounds,
+                max_error,
+                publish_with,
+            } => {
                 let root = store.resolve(&reference)?;
-                let parse = |f: &str| Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")));
-                let opts = foundry_cmd::TuneOptions { rows, cols, format: parse(&format)?, rounds, also: also.iter().map(|f| parse(f)).collect::<Result<_>>()?, max_output_error: max_error };
+                let parse = |f: &str| {
+                    Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")))
+                };
+                let opts = foundry_cmd::TuneOptions {
+                    rows,
+                    cols,
+                    format: parse(&format)?,
+                    rounds,
+                    also: also.iter().map(|f| parse(f)).collect::<Result<_>>()?,
+                    max_output_error: max_error,
+                };
                 let hw = ws_infer::hardware::probe();
                 let key = publish_with.as_deref().map(load_key).transpose()?;
                 let t = foundry_cmd::tune(&store, &root, &hw, &opts, key.as_ref(), now_unix())?;
@@ -1279,17 +2056,37 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     for s in all {
                         let id = s.id()?;
-                        let sp = s.capsule.evidence.speedup.map_or("-".into(), |c| format!("{:.2}× (CI {:.2}–{:.2})", c.ratio, c.ci_low, c.ci_high));
-                        let rev = reg.revocation(&id).map_or(String::new(), |r| format!("  REVOKED: {r}"));
-                        println!("{}  {}/{}  {}  {}  {}{}", &id.to_hex()[..12], s.capsule.family, s.capsule.target, s.capsule.weight_repr, sp, s.capsule.evidence.hardware_label, rev);
+                        let sp = s.capsule.evidence.speedup.map_or("-".into(), |c| {
+                            format!("{:.2}× (CI {:.2}–{:.2})", c.ratio, c.ci_low, c.ci_high)
+                        });
+                        let rev = reg
+                            .revocation(&id)
+                            .map_or(String::new(), |r| format!("  REVOKED: {r}"));
+                        println!(
+                            "{}  {}/{}  {}  {}  {}{}",
+                            &id.to_hex()[..12],
+                            s.capsule.family,
+                            s.capsule.target,
+                            s.capsule.weight_repr,
+                            sp,
+                            s.capsule.evidence.hardware_label,
+                            rev
+                        );
                     }
                 }
                 CapsuleCmd::Show { id } => {
-                    let found = reg.list()?.into_iter().find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
+                    let found = reg
+                        .list()?
+                        .into_iter()
+                        .find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
                     let s = found.ok_or_else(|| Error::NotFound(format!("capsule '{id}'")))?;
                     print_json(&s)?;
                 }
-                CapsuleCmd::Publish { file, trust, threshold } => {
+                CapsuleCmd::Publish {
+                    file,
+                    trust,
+                    threshold,
+                } => {
                     let s: SignedCapsule = serde_json::from_slice(&std::fs::read(&file)?)?;
                     let id = reg.publish(&s, &foundry_cmd::parse_keys(&trust)?, threshold)?;
                     println!("registered  {id}");
@@ -1300,11 +2097,23 @@ async fn run(cli: Cli) -> Result<()> {
                     std::fs::write(&out, serde_json::to_vec_pretty(&signed)?)?;
                     println!("signed      {} → {}", signed.id()?, out.display());
                 }
-                CapsuleCmd::Select { reference, target, trust, threshold, hardware } => {
+                CapsuleCmd::Select {
+                    reference,
+                    target,
+                    trust,
+                    threshold,
+                    hardware,
+                } => {
                     let root = store.resolve(&reference)?;
                     let hw = plan_cmd::load_hardware(hardware.as_deref())?;
                     let env = foundry_cmd::environment(&hw);
-                    match reg.select(&root, &target, &env, &foundry_cmd::parse_keys(&trust)?, threshold)? {
+                    match reg.select(
+                        &root,
+                        &target,
+                        &env,
+                        &foundry_cmd::parse_keys(&trust)?,
+                        threshold,
+                    )? {
                         Some(s) => {
                             println!("selected    {}", s.id()?);
                             println!("recipe      {}", s.capsule.config);
@@ -1313,7 +2122,10 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 CapsuleCmd::Revoke { id, reason } => {
-                    let found = reg.list()?.into_iter().find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
+                    let found = reg
+                        .list()?
+                        .into_iter()
+                        .find(|s| s.id().is_ok_and(|i| i.to_hex().starts_with(&id)));
                     let s = found.ok_or_else(|| Error::NotFound(format!("capsule '{id}'")))?;
                     reg.revoke(&s.id()?, &reason)?;
                     println!("revoked     {}", s.id()?);
@@ -1327,41 +2139,104 @@ async fn run(cli: Cli) -> Result<()> {
                 print_json(&hw)?;
             } else {
                 println!("label       {}", hw.label());
-                println!("cpu         {} cores, ~{:.0} GFLOP/s", hw.cpu_cores, hw.cpu_flops / 1e9);
-                println!("ram         {} free of {} ({:.0} GB/s measured)", human(hw.ram_free_bytes), human(hw.ram_bytes), hw.ram_bw / 1e9);
+                println!(
+                    "cpu         {} cores, ~{:.0} GFLOP/s",
+                    hw.cpu_cores,
+                    hw.cpu_flops / 1e9
+                );
+                println!(
+                    "ram         {} free of {} ({:.0} GB/s measured)",
+                    human(hw.ram_free_bytes),
+                    human(hw.ram_bytes),
+                    hw.ram_bw / 1e9
+                );
                 if hw.devices.is_empty() {
                     println!("accelerator none detected");
                 }
                 for d in &hw.devices {
-                    println!("accelerator {} · {} ({} free) · {:.0} GB/s · {:?} specs", d.name, human(d.vram_bytes), human(d.vram_free_bytes), d.mem_bw / 1e9, d.spec_source);
+                    println!(
+                        "accelerator {} · {} ({} free) · {:.0} GB/s · {:?} specs",
+                        d.name,
+                        human(d.vram_bytes),
+                        human(d.vram_free_bytes),
+                        d.mem_bw / 1e9,
+                        d.spec_source
+                    );
                 }
             }
         }
 
-        Cmd::Plan { reference, profile, prompt_tokens, output_tokens, concurrency, context, quality_floor, hardware, quality, layers, kv_heads, head_dim, json } => {
+        Cmd::Plan {
+            reference,
+            profile,
+            prompt_tokens,
+            output_tokens,
+            concurrency,
+            context,
+            quality_floor,
+            hardware,
+            quality,
+            layers,
+            kv_heads,
+            head_dim,
+            json,
+        } => {
             let root = store.resolve(&reference)?;
-            let profile = ws_infer::Profile::parse(&profile).ok_or_else(|| Error::Store(format!("unknown profile '{profile}'")))?;
+            let profile = ws_infer::Profile::parse(&profile)
+                .ok_or_else(|| Error::Store(format!("unknown profile '{profile}'")))?;
             let q: Vec<(String, f64)> = quality
                 .iter()
                 .map(|s| {
-                    let (n, v) = s.rsplit_once('=').ok_or_else(|| Error::Store(format!("--quality '{s}' must be name=value")))?;
-                    Ok((n.to_string(), v.parse::<f64>().map_err(|_| Error::Store(format!("bad quality value in '{s}'")))?))
+                    let (n, v) = s.rsplit_once('=').ok_or_else(|| {
+                        Error::Store(format!("--quality '{s}' must be name=value"))
+                    })?;
+                    Ok((
+                        n.to_string(),
+                        v.parse::<f64>()
+                            .map_err(|_| Error::Store(format!("bad quality value in '{s}'")))?,
+                    ))
                 })
                 .collect::<Result<_>>()?;
-            let spec = plan_cmd::spec_from_store(&store, &root, plan_cmd::Overrides { layers, kv_heads, head_dim }, &q)?;
+            let spec = plan_cmd::spec_from_store(
+                &store,
+                &root,
+                plan_cmd::Overrides {
+                    layers,
+                    kv_heads,
+                    head_dim,
+                },
+                &q,
+            )?;
             let hw = plan_cmd::load_hardware(hardware.as_deref())?;
-            let opts = plan_cmd::Options { profile, prompt_tokens, output_tokens, concurrency, context, quality_floor, backends: plan_cmd::installed_backends() };
+            let opts = plan_cmd::Options {
+                profile,
+                prompt_tokens,
+                output_tokens,
+                concurrency,
+                context,
+                quality_floor,
+                backends: plan_cmd::installed_backends(),
+            };
             println!("{}", plan_cmd::run(&spec, &hw, &opts, json)?);
         }
 
         Cmd::Expertpack { cmd } => match cmd {
-            PackCmd::Build { reference, out, align } => {
+            PackCmd::Build {
+                reference,
+                out,
+                align,
+            } => {
                 let root = store.resolve(&reference)?;
-                let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+                let provider =
+                    WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
                 let started = Instant::now();
                 let (n, bytes) = expertpack::build(&provider, &out, align).await?;
                 println!("experts     {n}");
-                println!("pack        {} ({} incl. {align}-byte alignment padding)", out.display(), human(bytes));
+                println!(
+                    "pack        {} ({} incl. {align}-byte alignment padding)",
+                    out.display(),
+                    human(bytes)
+                );
                 println!("time        {:.2}s", started.elapsed().as_secs_f64());
             }
             PackCmd::Verify { pack } => {
@@ -1370,51 +2245,125 @@ async fn run(cli: Cli) -> Result<()> {
             }
             PackCmd::Bench { pack, rounds } => {
                 for r in expertpack::bench(&pack, rounds)? {
-                    println!("{:<9} {:>8.3}s  {:>9.0} MB/s", r.mode, r.seconds, r.mb_per_s);
+                    println!(
+                        "{:<9} {:>8.3}s  {:>9.0} MB/s",
+                        r.mode, r.seconds, r.mb_per_s
+                    );
                 }
             }
         },
 
-        Cmd::Quantize { reference, format, budget, out, name, revision } => {
+        Cmd::Quantize {
+            reference,
+            format,
+            budget,
+            out,
+            name,
+            revision,
+        } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
-            let rep = quantize_model(&store, &provider, &root, format.as_deref(), budget, &out, name, revision).await?;
+            let rep = quantize_model(
+                &store,
+                &provider,
+                &root,
+                format.as_deref(),
+                budget,
+                &out,
+                name,
+                revision,
+            )
+            .await?;
             println!("{rep}");
         }
 
-        Cmd::Node { listen, seeds, lan, upload_limit, trust } => {
-            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
-            let swarm = start_swarm(&home, listen, trust_policy(&trust, 1)?, lan, upload_limit).await?;
+        Cmd::Node {
+            listen,
+            seeds,
+            lan,
+            upload_limit,
+            metrics_addr,
+            trust,
+        } => {
+            let seeds: Vec<_> = seeds
+                .iter()
+                .map(|s| parse_contact(s))
+                .collect::<Result<_>>()?;
+            let swarm =
+                start_swarm(&home, listen, trust_policy(&trust, 1)?, lan, upload_limit).await?;
             let me = swarm.contact();
             println!("listening {}@{}", me.id, me.addr);
             let known = swarm.join(&seeds).await;
             let announced = swarm.announce_all().await?;
             println!("joined: {known} peers known, {announced} announcements");
             let _maintenance = swarm.start_maintenance();
-            tokio::signal::ctrl_c().await.map_err(Error::Io)?;
+            let _metrics = match metrics_addr {
+                Some(a) => {
+                    let (bound, task) = swarm.serve_metrics(a).await.map_err(Error::Io)?;
+                    println!("metrics     http://{bound}/metrics");
+                    Some(task)
+                }
+                None => None,
+            };
+            run_cmd::shutdown_signal().await;
             println!("shutting down");
             swarm.shutdown().await;
         }
 
-        Cmd::Pull { root, seeds, plan, trust, threshold, manifest_only } => {
+        Cmd::Pull {
+            root,
+            seeds,
+            plan,
+            trust,
+            threshold,
+            manifest_only,
+        } => {
             let root = ObjectId::from_hex(&root)?;
-            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
-            let swarm = start_swarm(&home, "0.0.0.0:0".parse().expect("valid"), trust_policy(&[], 0)?, false, None).await?;
+            let seeds: Vec<_> = seeds
+                .iter()
+                .map(|s| parse_contact(s))
+                .collect::<Result<_>>()?;
+            let swarm = start_swarm(
+                &home,
+                "0.0.0.0:0".parse().expect("valid"),
+                trust_policy(&[], 0)?,
+                false,
+                None,
+            )
+            .await?;
             swarm.join(&seeds).await;
-            let keys: Vec<PublicKey> = trust.iter().map(|k| PublicKey::from_hex(k)).collect::<Result<_>>()?;
+            let keys: Vec<PublicKey> = trust
+                .iter()
+                .map(|k| PublicKey::from_hex(k))
+                .collect::<Result<_>>()?;
             let signers = (threshold > 0).then_some((keys.as_slice(), threshold));
             let env = swarm.pull_manifest(&root, signers).await?;
-            println!("manifest    {}@{} ({})", env.manifest.name, env.manifest.revision, human(env.manifest.total_size()));
+            println!(
+                "manifest    {}@{} ({})",
+                env.manifest.name,
+                env.manifest.revision,
+                human(env.manifest.total_size())
+            );
             if plan {
                 let n = swarm.pull_plan(&root).await?;
                 println!("plan        {n} chunk commitments accepted");
             }
             if !manifest_only {
-                let provider = WeightProvider::new(env.manifest.clone(), swarm.all_sources()?, Some(swarm.store.clone()), ProviderConfig::default())?;
+                let provider = WeightProvider::new(
+                    env.manifest.clone(),
+                    swarm.all_sources()?,
+                    Some(swarm.store.clone()),
+                    ProviderConfig::default(),
+                )?;
                 let started = Instant::now();
                 let rep = provider.verify(Lane::Background).await?;
                 let secs = started.elapsed().as_secs_f64().max(1e-9);
-                println!("downloaded  {} in {:.1}s ({:.0} MB/s)", human(rep.bytes_checked), secs, rep.bytes_checked as f64 / 1e6 / secs);
+                println!(
+                    "downloaded  {} in {:.1}s ({:.0} MB/s)",
+                    human(rep.bytes_checked),
+                    secs,
+                    rep.bytes_checked as f64 / 1e6 / secs
+                );
                 if !rep.unavailable.is_empty() {
                     return Err(Error::Unavailable(rep.unavailable[0]));
                 }
@@ -1426,17 +2375,41 @@ async fn run(cli: Cli) -> Result<()> {
             swarm.shutdown().await;
         }
 
-        Cmd::Publish { reference, seeds, k, n, replication, sign } => {
+        Cmd::Publish {
+            reference,
+            seeds,
+            k,
+            n,
+            replication,
+            sign,
+        } => {
             let root = store.resolve(&reference)?;
             let env = store.load_envelope(&root)?;
-            let seeds: Vec<_> = seeds.iter().map(|s| parse_contact(s)).collect::<Result<_>>()?;
-            let swarm = start_swarm(&home, "0.0.0.0:0".parse().expect("valid"), trust_policy(&[], 0)?, false, None).await?;
+            let seeds: Vec<_> = seeds
+                .iter()
+                .map(|s| parse_contact(s))
+                .collect::<Result<_>>()?;
+            let swarm = start_swarm(
+                &home,
+                "0.0.0.0:0".parse().expect("valid"),
+                trust_policy(&[], 0)?,
+                false,
+                None,
+            )
+            .await?;
             swarm.join(&seeds).await;
             let params = ws_erasure::Params::new(k, n).map_err(|e| Error::Store(e.to_string()))?;
             let key = sign.as_deref().map(load_key).transpose()?;
             let started = Instant::now();
-            let plan = swarm.diffuse(&env.manifest, params, replication, key.as_ref()).await?;
-            println!("plan        {} ({} chunks, k={k} n={n}, overhead {:.2}x)", plan.plan.digest()?, plan.plan.entries.len(), params.overhead());
+            let plan = swarm
+                .diffuse(&env.manifest, params, replication, key.as_ref())
+                .await?;
+            println!(
+                "plan        {} ({} chunks, k={k} n={n}, overhead {:.2}x)",
+                plan.plan.digest()?,
+                plan.plan.entries.len(),
+                params.overhead()
+            );
             println!("signers     {}", plan.valid_signers()?.len());
             println!("time        {:.1}s", started.elapsed().as_secs_f64());
             tokio::time::sleep(std::time::Duration::from_secs(1)).await; // let holders announce
@@ -1453,6 +2426,55 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Installs the global tracing subscriber: `RUST_LOG` (or the `-v` level) filters, `--log-format` shapes each
+/// record and `--log-file` redirects them. A log file that cannot be opened is reported and logging falls back to
+/// standard error rather than stopping the command.
+fn init_logging(level: &str, format: LogFormat, file: Option<&std::path::Path>) {
+    use tracing_subscriber::fmt;
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into());
+    let file = file.and_then(|p| {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        match o.open(p) {
+            Ok(f) => Some(std::sync::Arc::new(f)),
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot open log file {}: {e}; logging to standard error",
+                    p.display()
+                );
+                None
+            }
+        }
+    });
+    match (format, file) {
+        (LogFormat::Text, None) => fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init(),
+        (LogFormat::Json, None) => fmt()
+            .json()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init(),
+        (LogFormat::Text, Some(f)) => fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(f)
+            .init(),
+        (LogFormat::Json, Some(f)) => fmt().json().with_env_filter(filter).with_writer(f).init(),
+    }
+    tracing::debug!(format = ?format, "logging initialised");
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -1461,14 +2483,57 @@ async fn main() -> ExitCode {
         1 => "info",
         _ => "debug",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
-        .with_writer(std::io::stderr)
-        .init();
+    init_logging(level, cli.log_format, cli.log_file.as_deref());
+    if let Some(p) = &cli.stream_trace {
+        run_cmd::set_stream_trace(p.clone());
+    }
+    if cli.int8_act
+        || (!cli.float_act
+            && matches!(
+                cli.cmd,
+                Cmd::Run { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }
+            ))
+    {
+        ws_quant::int8::set_enabled(true);
+    }
+    if let Some(p) = cli.mem_policy {
+        match ws_core::memtier::apply(&ws_core::memtier::Topology::detect(), p) {
+            Ok(msg) => eprintln!("{msg}"),
+            Err(e) => {
+                eprintln!("error: --mem-policy: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    run_cmd::set_upgrade_precision(cli.upgrade_precision.clone());
+    run_cmd::set_medusa(cli.medusa.clone(), cli.medusa_gamma);
+    run_cmd::set_mtp(cli.mtp, cli.mtp_gamma);
+    CONNECTIONS_PER_PEER.store(
+        cli.connections_per_peer.clamp(1, 16),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if cli.gpu {
+        match ws_gpu::Gpu::new_with(cli.gpu_backend, cli.gpu_software) {
+            Ok(g) => {
+                let i = g.info();
+                eprintln!("gpu: {} ({}, {})", i.name, i.backend, i.kind);
+                ws_runtime::matrix::enable_gpu(g, cli.gpu_min);
+            }
+            Err(e) => {
+                eprintln!("error: --gpu: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
+            if e.is_storage_full() {
+                eprintln!(
+                    "hint: the disk holding the store is full. Nothing already stored was damaged. Free space, or make room with `weightswarm gc --budget <size>` (unpinned models are evicted least recently used first; pinned ones never are), or point --home at a larger disk."
+                );
+            }
             ExitCode::FAILURE
         }
     }

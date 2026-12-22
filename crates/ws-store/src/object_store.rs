@@ -59,22 +59,102 @@ pub struct LinkFile {
     pub mtime_ns: Option<u128>,
 }
 
+/// The on-disk layout this build reads and writes. Raise it when the layout changes and add the
+/// step that converts the previous layout to [`migrate`].
+pub const STORE_FORMAT: u32 = 1;
+
+const FORMAT_FILE: &str = "FORMAT";
+
+fn check_format(root: &Path) -> Result<()> {
+    let path = root.join(FORMAT_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), // a new store, or one from before the marker (format 1)
+        Err(e) => return Err(e.into()),
+    };
+    let found: u32 = text.trim().parse().map_err(|_| {
+        Error::Store(format!(
+            "{} is not a valid store format marker",
+            path.display()
+        ))
+    })?;
+    if found > STORE_FORMAT {
+        return Err(Error::Store(format!(
+            "the store at {} has format {found}, but this WeightSwarm understands up to {STORE_FORMAT}; it was written by a newer release and is left untouched. Upgrade WeightSwarm or use another --home",
+            root.display()
+        )));
+    }
+    migrate(root, found)
+}
+
+/// Brings a store of an older format up to [`STORE_FORMAT`], one version at a time. Format 1 is the
+/// first and only one so far, so there is nothing to convert yet; the loop is where each future step
+/// goes (and must be crash-safe: the marker is rewritten only after a step completes).
+fn migrate(root: &Path, from: u32) -> Result<()> {
+    let mut at = from;
+    while at < STORE_FORMAT {
+        match at {
+            0 => {} // before the marker existed the layout was already format 1's
+            n => return Err(Error::Store(format!("no migration from store format {n}"))),
+        }
+        at += 1;
+        fsutil::write_atomic(
+            &root.join("tmp"),
+            &root.join(FORMAT_FILE),
+            at.to_string().as_bytes(),
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_format(root: &Path) -> Result<()> {
+    let path = root.join(FORMAT_FILE);
+    if !path.exists() {
+        fsutil::write_atomic(
+            &root.join("tmp"),
+            &path,
+            STORE_FORMAT.to_string().as_bytes(),
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 impl ObjectStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root: PathBuf = root.into();
+        // The format marker is checked before anything is created or changed, so a store written by a
+        // newer release is refused untouched rather than half-converted.
+        check_format(&root)?;
         for d in ["objects", "manifests", "links", "pins", "tmp"] {
             std::fs::create_dir_all(root.join(d))?;
         }
+        write_format(&root)?;
         // Writes interrupted by a crash leave only tmp files; reclaim them.
         if let Ok(rd) = std::fs::read_dir(root.join("tmp")) {
             let cutoff = SystemTime::now() - Duration::from_secs(3600);
             for e in rd.flatten() {
-                if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff) {
+                if e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < cutoff)
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
-        Ok(ObjectStore { root: Arc::new(root) })
+        Ok(ObjectStore {
+            root: Arc::new(root),
+        })
+    }
+
+    /// Frees at least `need` bytes (when that much can be freed) by removing objects no manifest
+    /// references and then the least recently used objects of unpinned manifests; pinned models are
+    /// never touched. Returns the bytes actually freed. Used when a write hit a full disk.
+    pub fn make_room(&self, need: u64) -> Result<u64> {
+        let before = self.stats()?.bytes;
+        let report = self.gc(Some(before.saturating_sub(need)))?;
+        Ok(before.saturating_sub(report.remaining_bytes))
     }
 
     pub fn root(&self) -> &Path {
@@ -96,7 +176,10 @@ impl ObjectStore {
     /// object was newly written.
     pub fn put(&self, id: &ObjectId, data: &[u8]) -> Result<bool> {
         if ObjectId::of(data) != *id {
-            return Err(Error::Integrity { id: *id, reason: "data does not hash to the claimed id".into() });
+            return Err(Error::Integrity {
+                id: *id,
+                reason: "data does not hash to the claimed id".into(),
+            });
         }
         self.put_trusted(id, data)
     }
@@ -126,7 +209,9 @@ impl ObjectStore {
 
     /// Verified read. A corrupt object is deleted and reported as absent.
     pub fn get(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        let Some(data) = self.get_unverified(id)? else { return Ok(None) };
+        let Some(data) = self.get_unverified(id)? else {
+            return Ok(None);
+        };
         if ObjectId::of(&data) != *id {
             tracing::warn!(object = %id, "corrupt object in store; discarding");
             self.remove(id)?;
@@ -167,7 +252,13 @@ impl ObjectStore {
             }
             for e in std::fs::read_dir(shard.path())? {
                 let e = e?;
-                let Some(id) = e.file_name().to_str().and_then(|n| ObjectId::from_hex(n).ok()) else { continue };
+                let Some(id) = e
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| ObjectId::from_hex(n).ok())
+                else {
+                    continue;
+                };
                 let m = e.metadata()?;
                 out.push((id, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
             }
@@ -177,7 +268,10 @@ impl ObjectStore {
 
     pub fn stats(&self) -> Result<StoreStats> {
         let list = self.list_objects()?;
-        Ok(StoreStats { objects: list.len() as u64, bytes: list.iter().map(|o| o.1).sum() })
+        Ok(StoreStats {
+            objects: list.len() as u64,
+            bytes: list.iter().map(|o| o.1).sum(),
+        })
     }
 
     // ───────────── manifests ─────────────
@@ -198,7 +292,12 @@ impl ObjectStore {
                 }
             }
         }
-        fsutil::write_atomic(&self.tmp(), &self.manifest_path(&root), &merged.to_json()?, true)?;
+        fsutil::write_atomic(
+            &self.tmp(),
+            &self.manifest_path(&root),
+            &merged.to_json()?,
+            true,
+        )?;
         Ok(root)
     }
 
@@ -212,7 +311,9 @@ impl ObjectStore {
         };
         let env = Envelope::from_json(&bytes)?;
         if env.root_id()? != *root {
-            return Err(Error::InvalidManifest(format!("stored manifest {root} does not match its content hash")));
+            return Err(Error::InvalidManifest(format!(
+                "stored manifest {root} does not match its content hash"
+            )));
         }
         Ok(env)
     }
@@ -222,21 +323,32 @@ impl ObjectStore {
         for e in std::fs::read_dir(self.root.join("manifests"))? {
             let e = e?;
             let name = e.file_name();
-            let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
-            let Ok(id) = ObjectId::from_hex(stem) else { continue };
+            let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            let Ok(id) = ObjectId::from_hex(stem) else {
+                continue;
+            };
             match self.load_envelope(&id) {
                 Ok(env) => out.push((id, env)),
-                Err(err) => tracing::warn!(manifest = %id, error = %err, "skipping unreadable manifest"),
+                Err(err) => {
+                    tracing::warn!(manifest = %id, error = %err, "skipping unreadable manifest")
+                }
             }
         }
         out.sort_by(|a, b| {
-            (&a.1.manifest.name, &a.1.manifest.revision).cmp(&(&b.1.manifest.name, &b.1.manifest.revision))
+            (&a.1.manifest.name, &a.1.manifest.revision)
+                .cmp(&(&b.1.manifest.name, &b.1.manifest.revision))
         });
         Ok(out)
     }
 
     pub fn remove_manifest(&self, root: &ObjectId) -> Result<()> {
-        for p in [self.manifest_path(root), self.root.join("links").join(format!("{root}.json")), self.root.join("pins").join(root.to_hex())] {
+        for p in [
+            self.manifest_path(root),
+            self.root.join("links").join(format!("{root}.json")),
+            self.root.join("pins").join(root.to_hex()),
+        ] {
             match std::fs::remove_file(p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -250,9 +362,15 @@ impl ObjectStore {
     /// (latest revision) or `name@revision`.
     pub fn resolve(&self, reference: &str) -> Result<ObjectId> {
         let all = self.list_manifests()?;
-        if reference.len() >= 4 && reference.len() <= 64 && reference.chars().all(|c| c.is_ascii_hexdigit()) {
+        if reference.len() >= 4
+            && reference.len() <= 64
+            && reference.chars().all(|c| c.is_ascii_hexdigit())
+        {
             let lower = reference.to_ascii_lowercase();
-            let hits: Vec<_> = all.iter().filter(|(id, _)| id.to_hex().starts_with(&lower)).collect();
+            let hits: Vec<_> = all
+                .iter()
+                .filter(|(id, _)| id.to_hex().starts_with(&lower))
+                .collect();
             match hits.len() {
                 1 => return Ok(hits[0].0),
                 n if n > 1 => return Err(Error::Ambiguous(reference.into())),
@@ -265,16 +383,30 @@ impl ObjectStore {
         };
         let mut hits: Vec<_> = all
             .iter()
-            .filter(|(_, e)| e.manifest.name == name && rev.is_none_or(|r| e.manifest.revision == r))
+            .filter(|(_, e)| {
+                e.manifest.name == name && rev.is_none_or(|r| e.manifest.revision == r)
+            })
             .collect();
         hits.sort_by_key(|(_, e)| e.manifest.provenance.created_unix);
         match hits.as_slice() {
-            [] => Err(Error::NotFound(format!("no stored manifest matches '{reference}'"))),
+            [] => Err(Error::NotFound(format!(
+                "no stored manifest matches '{reference}'"
+            ))),
             [one] => Ok(one.0),
             many => {
                 let newest = many.last().unwrap();
-                let tied = many.iter().filter(|h| h.1.manifest.provenance.created_unix == newest.1.manifest.provenance.created_unix).count();
-                if tied > 1 { Err(Error::Ambiguous(reference.into())) } else { Ok(newest.0) }
+                let tied = many
+                    .iter()
+                    .filter(|h| {
+                        h.1.manifest.provenance.created_unix
+                            == newest.1.manifest.provenance.created_unix
+                    })
+                    .count();
+                if tied > 1 {
+                    Err(Error::Ambiguous(reference.into()))
+                } else {
+                    Ok(newest.0)
+                }
             }
         }
     }
@@ -304,7 +436,10 @@ impl ObjectStore {
     // ───────────── links ─────────────
 
     pub fn save_link(&self, rec: &LinkRecord) -> Result<()> {
-        let path = self.root.join("links").join(format!("{}.json", rec.manifest));
+        let path = self
+            .root
+            .join("links")
+            .join(format!("{}.json", rec.manifest));
         fsutil::write_atomic(&self.tmp(), &path, &serde_json::to_vec_pretty(rec)?, true)?;
         Ok(())
     }
@@ -316,9 +451,14 @@ impl ObjectStore {
             if e.path().extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            match std::fs::read(e.path()).map_err(Error::from).and_then(|b| Ok(serde_json::from_slice::<LinkRecord>(&b)?)) {
+            match std::fs::read(e.path())
+                .map_err(Error::from)
+                .and_then(|b| Ok(serde_json::from_slice::<LinkRecord>(&b)?))
+            {
                 Ok(r) => out.push(r),
-                Err(err) => tracing::warn!(path = %e.path().display(), error = %err, "skipping unreadable link record"),
+                Err(err) => {
+                    tracing::warn!(path = %e.path().display(), error = %err, "skipping unreadable link record")
+                }
             }
         }
         Ok(out)
@@ -435,11 +575,27 @@ mod tests {
         let (d, s) = store();
         let src = d.path().join("src");
         std::fs::create_dir(&src).unwrap();
-        let t = StTensor { name: "t", dtype: "U8", shape: vec![100], data: random_bytes(100, 1) };
+        let t = StTensor {
+            name: "t",
+            dtype: "U8",
+            shape: vec![100],
+            data: random_bytes(100, 1),
+        };
         std::fs::write(src.join("m.safetensors"), safetensors(&[t], &[])).unwrap();
-        let opts = |rev: &str, ts| ImportOptions { name: "demo".into(), revision: rev.into(), license: None, source: None, created_unix: ts, base: None };
-        let m1 = import_path(&src, &opts("a", 1), &mut StoreSink(&s)).unwrap().manifest;
-        let m2 = import_path(&src, &opts("b", 2), &mut StoreSink(&s)).unwrap().manifest;
+        let opts = |rev: &str, ts| ImportOptions {
+            name: "demo".into(),
+            revision: rev.into(),
+            license: None,
+            source: None,
+            created_unix: ts,
+            base: None,
+        };
+        let m1 = import_path(&src, &opts("a", 1), &mut StoreSink(&s))
+            .unwrap()
+            .manifest;
+        let m2 = import_path(&src, &opts("b", 2), &mut StoreSink(&s))
+            .unwrap()
+            .manifest;
         let r1 = s.save_envelope(&Envelope::unsigned(m1)).unwrap();
         let r2 = s.save_envelope(&Envelope::unsigned(m2)).unwrap();
         assert_eq!(s.resolve(&r1.to_hex()).unwrap(), r1);
@@ -459,7 +615,14 @@ mod tests {
         let (d, s) = store();
         let f = d.path().join("f.bin");
         std::fs::write(&f, b"hello").unwrap();
-        let opts = ImportOptions { name: "n".into(), revision: "1".into(), license: None, source: None, created_unix: 1, base: None };
+        let opts = ImportOptions {
+            name: "n".into(),
+            revision: "1".into(),
+            license: None,
+            source: None,
+            created_unix: 1,
+            base: None,
+        };
         let m = import_path(&f, &opts, &mut StoreSink(&s)).unwrap().manifest;
         let (a, b) = (ws_core::Keypair::generate(), ws_core::Keypair::generate());
         let mut e1 = Envelope::unsigned(m.clone());
@@ -468,7 +631,14 @@ mod tests {
         e2.sign(&b).unwrap();
         let root = s.save_envelope(&e1).unwrap();
         s.save_envelope(&e2).unwrap();
-        assert_eq!(s.load_envelope(&root).unwrap().valid_signers().unwrap().len(), 2);
+        assert_eq!(
+            s.load_envelope(&root)
+                .unwrap()
+                .valid_signers()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -478,8 +648,17 @@ mod tests {
             let dir = d.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("w.bin"), random_bytes(300_000, seed)).unwrap();
-            let opts = ImportOptions { name: name.into(), revision: "1".into(), license: None, source: None, created_unix: seed, base: None };
-            let m = import_path(&dir, &opts, &mut StoreSink(&s)).unwrap().manifest;
+            let opts = ImportOptions {
+                name: name.into(),
+                revision: "1".into(),
+                license: None,
+                source: None,
+                created_unix: seed,
+                base: None,
+            };
+            let m = import_path(&dir, &opts, &mut StoreSink(&s))
+                .unwrap()
+                .manifest;
             s.save_envelope(&Envelope::unsigned(m)).unwrap()
         };
         let keep = mk("keep", 1);
@@ -495,8 +674,125 @@ mod tests {
         let r = s.gc(Some(0)).unwrap();
         assert!(r.evicted > 0);
         let keep_ids = s.load_envelope(&keep).unwrap().manifest.unique_chunk_ids();
-        assert!(keep_ids.iter().all(|i| s.contains(i)), "pinned objects must survive eviction");
+        assert!(
+            keep_ids.iter().all(|i| s.contains(i)),
+            "pinned objects must survive eviction"
+        );
         let cache_ids = s.load_envelope(&cache).unwrap().manifest.unique_chunk_ids();
         assert!(cache_ids.iter().all(|i| !s.contains(i)));
+    }
+
+    #[test]
+    fn make_room_frees_orphans_then_unpinned_and_never_pinned() {
+        let (d, s) = store();
+        let mk = |name: &str, seed: u64| {
+            let dir = d.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("w.bin"), random_bytes(200_000, seed)).unwrap();
+            let opts = ImportOptions {
+                name: name.into(),
+                revision: "1".into(),
+                license: None,
+                source: None,
+                created_unix: seed,
+                base: None,
+            };
+            let m = import_path(&dir, &opts, &mut StoreSink(&s))
+                .unwrap()
+                .manifest;
+            s.save_envelope(&Envelope::unsigned(m)).unwrap()
+        };
+        let keep = mk("keep", 1);
+        let cache = mk("cache", 2);
+        s.pin(&keep).unwrap();
+        let orphan = random_bytes(5_000, 99);
+        s.put(&ObjectId::of(&orphan), &orphan).unwrap();
+        let total = s.stats().unwrap().bytes;
+        // asking for less than the orphan weighs removes only the orphan
+        let freed = s.make_room(1_000).unwrap();
+        assert!((5_000..100_000).contains(&freed), "freed {freed}");
+        assert!(!s.contains(&ObjectId::of(&orphan)));
+        // asking for more evicts the unpinned model's objects, least recently used first, and stops there
+        let freed = s.make_room(150_000).unwrap();
+        assert!(freed >= 150_000, "freed {freed}");
+        let keep_ids = s.load_envelope(&keep).unwrap().manifest.unique_chunk_ids();
+        assert!(
+            keep_ids.iter().all(|i| s.contains(i)),
+            "pinned objects survive"
+        );
+        let cache_ids: Vec<_> = s
+            .load_envelope(&cache)
+            .unwrap()
+            .manifest
+            .unique_chunk_ids()
+            .into_iter()
+            .collect();
+        assert!(
+            cache_ids.iter().any(|i| !s.contains(i)),
+            "the unpinned model gave up objects"
+        );
+        // asking for more than can be freed frees what is allowed and no more
+        let freed_all = s.make_room(u64::MAX / 2).unwrap();
+        assert!(freed_all < total);
+        let keep_bytes: u64 = keep_ids
+            .iter()
+            .map(|i| s.get(i).unwrap().unwrap().len() as u64)
+            .sum();
+        assert_eq!(
+            s.stats().unwrap().bytes,
+            keep_bytes,
+            "only the pinned model remains"
+        );
+    }
+
+    #[test]
+    fn the_format_marker_is_written_checked_and_never_downgrades_a_newer_store() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        // a new store gets the marker
+        ObjectStore::open(&home).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("FORMAT")).unwrap().trim(),
+            STORE_FORMAT.to_string()
+        );
+        // a store from before the marker (objects, no FORMAT file) is format 1 and is marked on open
+        let data = random_bytes(100, 3);
+        let id = ObjectId::of(&data);
+        let s = ObjectStore::open(&home).unwrap();
+        s.put(&id, &data).unwrap();
+        std::fs::remove_file(home.join("FORMAT")).unwrap();
+        let s = ObjectStore::open(&home).unwrap();
+        assert_eq!(s.get(&id).unwrap().unwrap(), data);
+        assert!(home.join("FORMAT").exists());
+        // marker 0 (hand-made or very old) migrates to the current one
+        std::fs::write(home.join("FORMAT"), "0").unwrap();
+        ObjectStore::open(&home).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("FORMAT")).unwrap().trim(),
+            STORE_FORMAT.to_string()
+        );
+        // a newer store is refused and left exactly as it was
+        std::fs::write(home.join("FORMAT"), "99\n").unwrap();
+        let before: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let err = ObjectStore::open(&home).unwrap_err().to_string();
+        assert!(err.contains("newer release") && err.contains("99"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("FORMAT")).unwrap(),
+            "99\n"
+        );
+        let mut after: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let mut before = before;
+        before.sort();
+        after.sort();
+        assert_eq!(before, after, "a refused store is not modified");
+        // a garbled marker is an error, not a guess
+        std::fs::write(home.join("FORMAT"), "banana").unwrap();
+        assert!(ObjectStore::open(&home).is_err());
     }
 }

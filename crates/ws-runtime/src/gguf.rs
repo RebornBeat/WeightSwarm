@@ -31,16 +31,24 @@ fn bad(m: impl Into<String>) -> Error {
 
 impl<'a> Cur<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).filter(|e| *e <= self.b.len()).ok_or_else(|| bad("header is truncated (more bytes are needed)"))?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|e| *e <= self.b.len())
+            .ok_or_else(|| bad("header is truncated (more bytes are needed)"))?;
         let s = &self.b[self.pos..end];
         self.pos = end;
         Ok(s)
     }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
     }
     fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
     }
     fn string(&mut self) -> Result<String> {
         let n = self.u64()? as usize;
@@ -141,13 +149,31 @@ impl Header {
     }
     pub fn strings(&self, k: &str) -> Option<Vec<String>> {
         match self.get(k)? {
-            Value::Array(a) => a.iter().map(|v| if let Value::Str(s) = v { Some(s.clone()) } else { None }).collect(),
+            Value::Array(a) => a
+                .iter()
+                .map(|v| {
+                    if let Value::Str(s) = v {
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             _ => None,
         }
     }
     pub fn floats(&self, k: &str) -> Option<Vec<f32>> {
         match self.get(k)? {
-            Value::Array(a) => a.iter().map(|v| if let Value::F64(f) = v { Some(*f as f32) } else { None }).collect(),
+            Value::Array(a) => a
+                .iter()
+                .map(|v| {
+                    if let Value::F64(f) = v {
+                        Some(*f as f32)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             _ => None,
         }
     }
@@ -172,9 +198,15 @@ impl Header {
     /// Hyper-parameters from the `<arch>.*` keys. Vocabulary size comes from
     /// the embedding tensor, so the caller supplies it.
     pub fn config(&self, vocab: usize) -> Result<Config> {
-        let arch_name = self.architecture().ok_or_else(|| bad("no general.architecture"))?;
+        let arch_name = self
+            .architecture()
+            .ok_or_else(|| bad("no general.architecture"))?;
         let key = |s: &str| format!("{arch_name}.{s}");
-        let need = |s: &str| self.u64(&key(s)).map(|v| v as usize).ok_or_else(|| Error::Config(format!("GGUF lacks '{}'", key(s))));
+        let need = |s: &str| {
+            self.u64(&key(s))
+                .map(|v| v as usize)
+                .ok_or_else(|| Error::Config(format!("GGUF lacks '{}'", key(s))))
+        };
         let dim = need("embedding_length")?;
         let heads = need("attention.head_count")?;
         let mut arch = crate::config::Arch::default();
@@ -182,8 +214,12 @@ impl Header {
             // GGUF conversion bakes the +1 into norm weights, so only the embedding scale remains
             arch.embed_scale = Some((dim as f32).sqrt());
             arch.activation = crate::config::Activation::GeluTanh;
-            arch.sliding_window = self.u64(&key("attention.sliding_window")).map(|v| v as usize);
-            let head_dim_for_scale = self.u64(&key("attention.key_length")).map_or(dim / heads.max(1), |v| v as usize);
+            arch.sliding_window = self
+                .u64(&key("attention.sliding_window"))
+                .map(|v| v as usize);
+            let head_dim_for_scale = self
+                .u64(&key("attention.key_length"))
+                .map_or(dim / heads.max(1), |v| v as usize);
             arch.attn_scale = Some(1.0 / (head_dim_for_scale as f32).sqrt());
             match arch_name {
                 "gemma3" => {
@@ -195,7 +231,8 @@ impl Header {
                 "gemma2" => {
                     arch.post_norms = true;
                     arch.attn_softcap = self.f64(&key("attn_logit_softcapping")).map(|x| x as f32);
-                    arch.logit_softcap = self.f64(&key("final_logit_softcapping")).map(|x| x as f32);
+                    arch.logit_softcap =
+                        self.f64(&key("final_logit_softcapping")).map(|x| x as f32);
                 }
                 _ => arch.sliding_window = None,
             }
@@ -209,9 +246,16 @@ impl Header {
             arch.post_norm_eps = Some(1e-8);
             arch.output_multiplier = self.f64(&key("logit_scale")).map(|x| x as f32);
             arch.logit_softcap = self.f64(&key("final_logit_softcapping")).map(|x| x as f32);
-            arch.sliding_window = self.u64(&key("attention.sliding_window")).map(|v| v as usize);
+            arch.sliding_window = self
+                .u64(&key("attention.sliding_window"))
+                .map(|v| v as usize);
             if let Some(Value::Array(p)) = self.get(&key("attention.sliding_window_pattern")) {
-                let local: Vec<bool> = p.iter().map(|v| matches!(v, Value::Bool(true)) || matches!(v, Value::U64(x) if *x != 0)).collect();
+                let local: Vec<bool> = p
+                    .iter()
+                    .map(|v| {
+                        matches!(v, Value::Bool(true)) || matches!(v, Value::U64(x) if *x != 0)
+                    })
+                    .collect();
                 // RoPE is applied on sliding-window layers only; global layers carry no positional rotation
                 arch.rope_layers = Some(local.clone());
                 arch.local_layers = crate::config::LocalLayers::List(local);
@@ -223,22 +267,37 @@ impl Header {
             arch.embed_scale = self.f64(&key("embedding_scale")).map(|x| x as f32);
             arch.residual_scale = self.f64(&key("residual_scale")).map(|x| x as f32);
             arch.attn_scale = self.f64(&key("attention.scale")).map(|x| x as f32);
-            arch.output_multiplier = self.f64(&key("logit_scale")).filter(|x| *x > 0.0).map(|x| (1.0 / x) as f32);
+            arch.output_multiplier = self
+                .f64(&key("logit_scale"))
+                .filter(|x| *x > 0.0)
+                .map(|x| (1.0 / x) as f32);
         } else if !matches!(arch_name, "llama" | "mistral" | "qwen2") {
-            return Err(Error::Config(format!("GGUF architecture '{arch_name}' is not supported")));
+            return Err(Error::Config(format!(
+                "GGUF architecture '{arch_name}' is not supported"
+            )));
         }
         // mixture of experts: llama.cpp stores Mixtral as `llama` with an expert count, Qwen MoE under its own name
         if let Some(experts) = self.u64(&key("expert_count")).filter(|n| *n > 0) {
             let layers_n = need("block_count")?;
-            let top_k = self.u64(&key("expert_used_count")).ok_or_else(|| Error::Config(format!("GGUF lacks '{}'", key("expert_used_count"))))? as usize;
-            let expert_ff = self.u64(&key("expert_feed_forward_length")).map(|v| v as usize).unwrap_or(need("feed_forward_length")?);
+            let top_k = self.u64(&key("expert_used_count")).ok_or_else(|| {
+                Error::Config(format!("GGUF lacks '{}'", key("expert_used_count")))
+            })? as usize;
+            let expert_ff = self
+                .u64(&key("expert_feed_forward_length"))
+                .map(|v| v as usize)
+                .unwrap_or(need("feed_forward_length")?);
             let dense_lead = self.u64(&key("leading_dense_block_count")).unwrap_or(0) as usize;
             arch.moe = Some(crate::config::Moe {
                 experts: experts as usize,
                 top_k,
-                norm_topk: self.bool(&key("expert_weights_norm")).unwrap_or(matches!(arch_name, "llama" | "mistral" | "qwen3moe")),
+                norm_topk: self
+                    .bool(&key("expert_weights_norm"))
+                    .unwrap_or(matches!(arch_name, "llama" | "mistral" | "qwen3moe")),
                 expert_ff,
-                shared_ff: self.u64(&key("expert_shared_feed_forward_length")).filter(|n| *n > 0).map(|v| v as usize),
+                shared_ff: self
+                    .u64(&key("expert_shared_feed_forward_length"))
+                    .filter(|n| *n > 0)
+                    .map(|v| v as usize),
                 shared_gated: arch_name == "qwen2moe",
                 layout: crate::config::MoeLayout::Gguf,
                 layers: (0..layers_n).map(|i| i >= dense_lead).collect(),
@@ -250,15 +309,25 @@ impl Header {
             dim,
             layers: need("block_count")?,
             heads,
-            kv_heads: self.u64(&key("attention.head_count_kv")).map_or(heads, |v| v as usize),
-            head_dim: self.u64(&key("attention.key_length")).map_or(dim / heads.max(1), |v| v as usize),
+            kv_heads: self
+                .u64(&key("attention.head_count_kv"))
+                .map_or(heads, |v| v as usize),
+            head_dim: self
+                .u64(&key("attention.key_length"))
+                .map_or(dim / heads.max(1), |v| v as usize),
             ffn: need("feed_forward_length")?,
-            norm_eps: self.f64(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
+            norm_eps: self
+                .f64(&key("attention.layer_norm_rms_epsilon"))
+                .unwrap_or(1e-5) as f32,
             rope_theta: self.f64(&key("rope.freq_base")).unwrap_or(10_000.0) as f32,
-            max_seq: self.u64(&key("context_length")).map_or(4096, |v| v as usize),
+            max_seq: self
+                .u64(&key("context_length"))
+                .map_or(4096, |v| v as usize),
             // llama.cpp rotates adjacent pairs for Llama-family models (whose q/k weights the converter
             // permutes to suit it) and split halves (NEOX style) for Gemma
-            rope_interleaved: !(arch_name.starts_with("gemma") || arch_name.starts_with("qwen") || arch_name == "muse-glimmer"),
+            rope_interleaved: !(arch_name.starts_with("gemma")
+                || arch_name.starts_with("qwen")
+                || arch_name == "muse-glimmer"),
             tie_embeddings: false,
         };
         cfg.validate()?;
@@ -377,9 +446,18 @@ mod tests {
                 ("llama.rope.freq_base", Value::F64(500000.0)),
                 ("llama.attention.layer_norm_rms_epsilon", Value::F64(1e-6)),
                 ("llama.context_length", Value::U64(2048)),
-                ("tokenizer.ggml.tokens", Value::Array(vec![Value::Str("a".into()), Value::Str("b".into())])),
-                ("tokenizer.ggml.scores", Value::Array(vec![Value::F64(-1.5), Value::F64(0.25)])),
-                ("tokenizer.ggml.token_type", Value::Array(vec![Value::I64(1), Value::I64(3)])),
+                (
+                    "tokenizer.ggml.tokens",
+                    Value::Array(vec![Value::Str("a".into()), Value::Str("b".into())]),
+                ),
+                (
+                    "tokenizer.ggml.scores",
+                    Value::Array(vec![Value::F64(-1.5), Value::F64(0.25)]),
+                ),
+                (
+                    "tokenizer.ggml.token_type",
+                    Value::Array(vec![Value::I64(1), Value::I64(3)]),
+                ),
                 ("tokenizer.ggml.add_bos_token", Value::Bool(true)),
             ],
             &[],
@@ -391,8 +469,17 @@ mod tests {
         assert_eq!(h.ints("tokenizer.ggml.token_type").unwrap(), vec![1, 3]);
         assert_eq!(h.bool("tokenizer.ggml.add_bos_token"), Some(true));
         let c = h.config(1000).unwrap();
-        assert_eq!((c.layers, c.dim, c.heads, c.kv_heads, c.head_dim, c.ffn, c.max_seq, c.vocab), (4, 64, 8, 2, 8, 128, 2048, 1000));
-        assert_eq!((c.rope_theta, c.rope_interleaved), (500000.0, true), "llama: adjacent pairs");
+        assert_eq!(
+            (
+                c.layers, c.dim, c.heads, c.kv_heads, c.head_dim, c.ffn, c.max_seq, c.vocab
+            ),
+            (4, 64, 8, 2, 8, 128, 2048, 1000)
+        );
+        assert_eq!(
+            (c.rope_theta, c.rope_interleaved),
+            (500000.0, true),
+            "llama: adjacent pairs"
+        );
         assert!((c.norm_eps - 1e-6).abs() < 1e-9);
     }
 
@@ -413,7 +500,10 @@ mod tests {
             &[],
         );
         let c = parse_header(&h).unwrap().config(100).unwrap();
-        assert_eq!((c.arch.embed_scale, c.arch.attn_scale), (Some(12.0), Some(0.0078125)));
+        assert_eq!(
+            (c.arch.embed_scale, c.arch.attn_scale),
+            (Some(12.0), Some(0.0078125))
+        );
         assert_eq!(c.arch.output_multiplier, Some(0.125));
         assert!((c.arch.residual_scale.unwrap() - 0.22).abs() < 1e-6);
     }
@@ -431,9 +521,15 @@ mod tests {
                 ("muse-glimmer.attention.key_length", Value::U64(128)),
                 ("muse-glimmer.feed_forward_length", Value::U64(19968)),
                 ("muse-glimmer.rope.freq_base", Value::F64(500000.0)),
-                ("muse-glimmer.attention.layer_norm_rms_epsilon", Value::F64(1e-5)),
+                (
+                    "muse-glimmer.attention.layer_norm_rms_epsilon",
+                    Value::F64(1e-5),
+                ),
                 ("muse-glimmer.attention.sliding_window", Value::U64(2048)),
-                ("muse-glimmer.attention.sliding_window_pattern", Value::Array(pattern)),
+                (
+                    "muse-glimmer.attention.sliding_window_pattern",
+                    Value::Array(pattern),
+                ),
                 ("muse-glimmer.final_logit_softcapping", Value::F64(20.0)),
                 ("muse-glimmer.logit_scale", Value::F64(0.19611613)),
                 ("muse-glimmer.context_length", Value::U64(1048576)),
@@ -442,10 +538,29 @@ mod tests {
         );
         let c = parse_header(&bytes).unwrap().config(202048).unwrap();
         let a = &c.arch;
-        assert!(a.gated_attention && a.qk_norm && a.post_norms && a.embed_norm && !a.norm_plus_one && !a.final_norm_plain);
-        assert_eq!((c.head_dim, c.kv_heads, c.rope_interleaved, a.sliding_window, a.logit_softcap), (128, 2, false, Some(2048), Some(20.0)));
+        assert!(
+            a.gated_attention
+                && a.qk_norm
+                && a.post_norms
+                && a.embed_norm
+                && !a.norm_plus_one
+                && !a.final_norm_plain
+        );
+        assert_eq!(
+            (
+                c.head_dim,
+                c.kv_heads,
+                c.rope_interleaved,
+                a.sliding_window,
+                a.logit_softcap
+            ),
+            (128, 2, false, Some(2048), Some(20.0))
+        );
         assert!(a.is_local(0) && a.is_local(2) && !a.is_local(3) && !a.is_local(7));
-        assert!(!a.rope_layers.as_ref().unwrap()[3], "global layers have no RoPE");
+        assert!(
+            !a.rope_layers.as_ref().unwrap()[3],
+            "global layers have no RoPE"
+        );
         assert!((a.output_multiplier.unwrap() - 0.196_116_13).abs() < 1e-6);
     }
 
@@ -469,11 +584,35 @@ mod tests {
         );
         let c = parse_header(&bytes).unwrap().config(100).unwrap();
         let m = c.arch.moe.as_ref().unwrap();
-        assert_eq!((m.experts, m.top_k, m.expert_ff, m.norm_topk, m.shared_ff), (8, 2, 32, true, None));
-        assert_eq!(m.layers, vec![false, true, true, true, true, true], "the first block stays dense");
+        assert_eq!(
+            (m.experts, m.top_k, m.expert_ff, m.norm_topk, m.shared_ff),
+            (8, 2, 32, true, None)
+        );
+        assert_eq!(
+            m.layers,
+            vec![false, true, true, true, true, true],
+            "the first block stays dense"
+        );
         assert!(c.arch.qk_norm && !c.rope_interleaved);
-        let plain = write(&[("general.architecture", Value::Str("llama".into())), ("llama.block_count", Value::U64(2)), ("llama.embedding_length", Value::U64(64)), ("llama.attention.head_count", Value::U64(4)), ("llama.feed_forward_length", Value::U64(128))], &[]);
-        assert!(parse_header(&plain).unwrap().config(10).unwrap().arch.moe.is_none());
+        let plain = write(
+            &[
+                ("general.architecture", Value::Str("llama".into())),
+                ("llama.block_count", Value::U64(2)),
+                ("llama.embedding_length", Value::U64(64)),
+                ("llama.attention.head_count", Value::U64(4)),
+                ("llama.feed_forward_length", Value::U64(128)),
+            ],
+            &[],
+        );
+        assert!(
+            parse_header(&plain)
+                .unwrap()
+                .config(10)
+                .unwrap()
+                .arch
+                .moe
+                .is_none()
+        );
     }
 
     #[test]
@@ -484,13 +623,22 @@ mod tests {
         for cut in 0..good.len() {
             let _ = parse_header(&good[..cut]); // every truncation errors cleanly
         }
-        assert!(parse_header(&good[..30]).is_err(), "cut inside the first key");
+        assert!(
+            parse_header(&good[..30]).is_err(),
+            "cut inside the first key"
+        );
         let mut huge = good.clone();
         huge[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(parse_header(&huge).is_err(), "absurd metadata count");
         let mut v9 = good;
         v9[4..8].copy_from_slice(&9u32.to_le_bytes());
         assert!(parse_header(&v9).is_err());
-        assert!(parse_header(&write(&[("x", Value::U64(1))], &[])).unwrap().config(10).is_err(), "no architecture");
+        assert!(
+            parse_header(&write(&[("x", Value::U64(1))], &[]))
+                .unwrap()
+                .config(10)
+                .is_err(),
+            "no architecture"
+        );
     }
 }

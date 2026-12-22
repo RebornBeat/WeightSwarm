@@ -24,8 +24,14 @@ impl Summary {
         let fpr = fpr.clamp(1e-9, 0.5);
         let m = (-(n * fpr.ln()) / (std::f64::consts::LN_2.powi(2))).ceil() as usize;
         let m = m.clamp(64, MAX_BITS).next_multiple_of(8);
-        let k = ((m as f64 / n) * std::f64::consts::LN_2).round().clamp(1.0, 16.0) as u8;
-        Summary { bits: vec![0; m / 8], hashes: k, items: 0 }
+        let k = ((m as f64 / n) * std::f64::consts::LN_2)
+            .round()
+            .clamp(1.0, 16.0) as u8;
+        Summary {
+            bits: vec![0; m / 8],
+            hashes: k,
+            items: 0,
+        }
     }
 
     pub fn from_ids<'a>(ids: impl ExactSizeIterator<Item = &'a ObjectId>, fpr: f64) -> Summary {
@@ -54,7 +60,8 @@ impl Summary {
     }
 
     pub fn may_contain(&self, id: &ObjectId) -> bool {
-        self.positions(id).all(|p| self.bits[p / 8] >> (p % 8) & 1 == 1)
+        self.positions(id)
+            .all(|p| self.bits[p / 8] >> (p % 8) & 1 == 1)
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -101,7 +108,10 @@ mod tests {
     fn there_are_no_false_negatives_and_false_positives_stay_near_the_target() {
         let held = ids(0..5000);
         let s = Summary::from_ids(held.iter(), 0.01);
-        assert!(held.iter().all(|i| s.may_contain(i)), "a held chunk must never be hidden");
+        assert!(
+            held.iter().all(|i| s.may_contain(i)),
+            "a held chunk must never be hidden"
+        );
         let absent = ids(1_000_000..1_020_000);
         let fp = absent.iter().filter(|i| s.may_contain(i)).count() as f64 / absent.len() as f64;
         assert!(fp < 0.02, "measured false-positive rate {fp}");
@@ -129,14 +139,21 @@ mod tests {
         y.iter().for_each(|i| b.insert(i));
         assert!(a.merge(&b));
         assert!(x.iter().chain(&y).all(|i| a.may_contain(i)));
-        assert!(!a.merge(&Summary::with_capacity(5000, 0.01)), "different shapes cannot merge");
+        assert!(
+            !a.merge(&Summary::with_capacity(5000, 0.01)),
+            "different shapes cannot merge"
+        );
         let bytes = postcard::to_allocvec(&a).unwrap();
         let back: Summary = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back, a);
         let mut evil = a.clone();
         evil.hashes = 200;
         assert!(!evil.validate());
-        let empty = Summary { bits: vec![], hashes: 3, items: 0 };
+        let empty = Summary {
+            bits: vec![],
+            hashes: 3,
+            items: 0,
+        };
         assert!(!empty.validate());
     }
 }

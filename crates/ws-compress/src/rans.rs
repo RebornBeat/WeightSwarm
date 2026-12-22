@@ -22,10 +22,15 @@ fn normalise(counts: &[u64; 256], total: u64) -> [u16; 256] {
     }
     // distribute the rounding error onto the most frequent symbols
     while sum != M {
-        let idx = (0..256).max_by_key(|i| (f[*i], std::cmp::Reverse(*i))).expect("non-empty");
+        let idx = (0..256)
+            .max_by_key(|i| (f[*i], std::cmp::Reverse(*i)))
+            .expect("non-empty");
         if sum > M {
             // never drop a present symbol below 1
-            let cand = (0..256).filter(|i| f[*i] > 1).max_by_key(|i| f[*i]).expect("some symbol can shrink");
+            let cand = (0..256)
+                .filter(|i| f[*i] > 1)
+                .max_by_key(|i| f[*i])
+                .expect("some symbol can shrink");
             f[cand] -= 1;
             sum -= 1;
         } else {
@@ -121,7 +126,9 @@ pub fn decode_limited(blob: &[u8], max_len: usize) -> Result<Vec<u8>> {
     let payload = &blob[4 + 512..];
     let mut pos = 0usize;
     let read = |pos: &mut usize| -> Result<u8> {
-        let b = *payload.get(*pos).ok_or(Error::Corrupt("payload ended early"))?;
+        let b = *payload
+            .get(*pos)
+            .ok_or(Error::Corrupt("payload ended early"))?;
         *pos += 1;
         Ok(b)
     };
@@ -152,7 +159,10 @@ pub fn entropy_bits_per_byte(data: &[u8]) -> f64 {
         c[*b as usize] += 1;
     }
     let n = data.len() as f64;
-    c.iter().filter(|x| **x > 0).map(|x| -(*x as f64 / n) * (*x as f64 / n).log2()).sum()
+    c.iter()
+        .filter(|x| **x > 0)
+        .map(|x| -(*x as f64 / n) * (*x as f64 / n).log2())
+        .sum()
 }
 
 #[cfg(test)]
@@ -162,7 +172,9 @@ mod tests {
     fn lcg(seed: u64) -> impl FnMut() -> u8 {
         let mut s = seed;
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 56) as u8
         }
     }
@@ -171,8 +183,18 @@ mod tests {
     fn roundtrips_every_kind_of_input() {
         let mut r = lcg(1);
         let random: Vec<u8> = (0..100_000).map(|_| r()).collect();
-        let skewed: Vec<u8> = (0..100_000).map(|_| if r() < 200 { 0x3C } else { r() }).collect();
-        for data in [vec![], vec![7], vec![1, 2, 3], vec![9; 50_000], random, skewed, (0..=255u8).cycle().take(70_000).collect()] {
+        let skewed: Vec<u8> = (0..100_000)
+            .map(|_| if r() < 200 { 0x3C } else { r() })
+            .collect();
+        for data in [
+            vec![],
+            vec![7],
+            vec![1, 2, 3],
+            vec![9; 50_000],
+            random,
+            skewed,
+            (0..=255u8).cycle().take(70_000).collect(),
+        ] {
             let enc = encode(&data);
             assert_eq!(decode(&enc).unwrap(), data, "len {}", data.len());
         }
@@ -203,7 +225,12 @@ mod tests {
         let mut r = lcg(3);
         let data: Vec<u8> = (0..65_536).map(|_| r()).collect();
         let enc = encode(&data);
-        assert!(enc.len() < data.len() + 1024, "{} vs {}", enc.len(), data.len());
+        assert!(
+            enc.len() < data.len() + 1024,
+            "{} vs {}",
+            enc.len(),
+            data.len()
+        );
     }
 
     #[test]
@@ -221,9 +248,15 @@ mod tests {
         huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         let t = std::time::Instant::now();
         assert!(matches!(decode(&huge), Err(Error::TooLarge(..))));
-        assert!(t.elapsed() < std::time::Duration::from_millis(50), "a decompression bomb must be refused up front");
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(50),
+            "a decompression bomb must be refused up front"
+        );
         // a caller that knows the real size can be stricter still
-        assert!(matches!(decode_limited(&enc, 5_000), Err(Error::TooLarge(10_000, 5_000))));
+        assert!(matches!(
+            decode_limited(&enc, 5_000),
+            Err(Error::TooLarge(10_000, 5_000))
+        ));
         assert_eq!(decode_limited(&enc, 10_000).unwrap(), vec![5u8; 10_000]);
     }
 }

@@ -20,6 +20,20 @@ pub enum Tier {
     Swarm,
 }
 
+/// A chunk's bytes in place inside a shared read-only file mapping. Unverified.
+#[derive(Clone)]
+pub struct MappedChunk {
+    pub map: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl MappedChunk {
+    pub fn bytes(&self) -> &[u8] {
+        &(*self.map).as_ref()[self.offset..self.offset + self.len]
+    }
+}
+
 #[async_trait]
 pub trait ObjectSource: Send + Sync {
     fn name(&self) -> &str;
@@ -27,6 +41,10 @@ pub trait ObjectSource: Send + Sync {
     /// Cheap, non-blocking hint that the object is likely available here.
     fn contains(&self, id: &ObjectId) -> bool;
     async fn fetch(&self, id: &ObjectId, len: u32) -> Result<Option<Bytes>>;
+    /// The chunk in place inside a file mapping, for sources that are local files. Unverified.
+    fn map_chunk(&self, _id: &ObjectId) -> Option<MappedChunk> {
+        None
+    }
     /// Called when this source returned bytes that failed verification.
     async fn report_corrupt(&self, _id: &ObjectId) {}
     /// Whether objects fetched from here should be written through to the
@@ -88,6 +106,9 @@ impl LinkSource {
 impl ObjectSource for LinkSource {
     fn name(&self) -> &str {
         "linked-files"
+    }
+    fn map_chunk(&self, id: &ObjectId) -> Option<MappedChunk> {
+        self.index.map_chunk(id)
     }
     fn tier(&self) -> Tier {
         Tier::LocalDisk

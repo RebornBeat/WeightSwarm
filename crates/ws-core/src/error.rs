@@ -35,7 +35,27 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn bad_file(path: impl Into<String>, reason: impl Into<String>) -> Self {
-        Error::BadModelFile { path: path.into(), reason: reason.into() }
+    /// True when the failure is a full disk or an exhausted quota, which callers can often recover
+    /// from (free space, then retry) instead of treating as fatal.
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Error::Io(e) => is_storage_full(e),
+            _ => false,
+        }
     }
+
+    pub fn bad_file(path: impl Into<String>, reason: impl Into<String>) -> Self {
+        Error::BadModelFile {
+            path: path.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// True for `ENOSPC` and quota errors.
+pub fn is_storage_full(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
 }

@@ -33,14 +33,29 @@ impl EnergyMeter {
             for e in entries {
                 let fname = e.file_name().to_string_lossy().into_owned();
                 // top-level domains look like "intel-rapl:0", sub-domains "intel-rapl:0:1"
-                let Some((_, rest)) = fname.split_once("rapl:") else { continue };
+                let Some((_, rest)) = fname.split_once("rapl:") else {
+                    continue;
+                };
                 if rest.contains(':') {
                     continue;
                 }
                 let p = e.path();
-                let read = |f: &str| std::fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_string());
-                let (Some(max), Some(_)) = (read("max_energy_range_uj").and_then(|s| s.parse::<u64>().ok()), read("energy_uj")) else { continue };
-                domains.push(Domain { name: read("name").unwrap_or(fname), energy_path: p.join("energy_uj"), max_range_uj: max });
+                let read = |f: &str| {
+                    std::fs::read_to_string(p.join(f))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                };
+                let (Some(max), Some(_)) = (
+                    read("max_energy_range_uj").and_then(|s| s.parse::<u64>().ok()),
+                    read("energy_uj"),
+                ) else {
+                    continue;
+                };
+                domains.push(Domain {
+                    name: read("name").unwrap_or(fname),
+                    energy_path: p.join("energy_uj"),
+                    max_range_uj: max,
+                });
             }
         }
         EnergyMeter { domains }
@@ -60,7 +75,17 @@ impl EnergyMeter {
 
     /// `None` if a counter cannot be read (e.g. no permission).
     pub fn read(&self) -> Option<Reading> {
-        let uj: Option<Vec<u64>> = self.domains.iter().map(|d| std::fs::read_to_string(&d.energy_path).ok()?.trim().parse().ok()).collect();
+        let uj: Option<Vec<u64>> = self
+            .domains
+            .iter()
+            .map(|d| {
+                std::fs::read_to_string(&d.energy_path)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .collect();
         uj.map(|uj| Reading { uj })
     }
 
@@ -71,7 +96,12 @@ impl EnergyMeter {
             .enumerate()
             .map(|(i, d)| {
                 let (x, y) = (a.uj[i], b.uj[i]);
-                (if y >= x { y - x } else { d.max_range_uj - x + y }) as f64 / 1e6
+                (if y >= x {
+                    y - x
+                } else {
+                    d.max_range_uj - x + y
+                }) as f64
+                    / 1e6
             })
             .sum()
     }

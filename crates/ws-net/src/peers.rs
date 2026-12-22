@@ -43,7 +43,16 @@ impl PeerBook {
     }
 
     fn entry(m: &mut HashMap<NodeId, PeerStats>, id: NodeId, addr: SocketAddr) -> &mut PeerStats {
-        let e = m.entry(id).or_insert_with(|| PeerStats { addr, rtt: None, goodput: None, successes: 0, failures: 0, bytes_in: 0, last_seen: Instant::now(), strikes: 0 });
+        let e = m.entry(id).or_insert_with(|| PeerStats {
+            addr,
+            rtt: None,
+            goodput: None,
+            successes: 0,
+            failures: 0,
+            bytes_in: 0,
+            last_seen: Instant::now(),
+            strikes: 0,
+        });
         e.addr = addr;
         e
     }
@@ -55,7 +64,10 @@ impl PeerBook {
             e.strikes = 0;
             e.bytes_in += bytes;
             e.last_seen = Instant::now();
-            e.rtt = Some(Duration::from_secs_f64(ewma(e.rtt.map(|d| d.as_secs_f64()), rtt.as_secs_f64())));
+            e.rtt = Some(Duration::from_secs_f64(ewma(
+                e.rtt.map(|d| d.as_secs_f64()),
+                rtt.as_secs_f64(),
+            )));
             // only large transfers say anything about bandwidth
             if bytes >= 16 * 1024 && rtt > Duration::ZERO {
                 e.goodput = Some(ewma(e.goodput, bytes as f64 / rtt.as_secs_f64()));
@@ -96,7 +108,11 @@ impl PeerBook {
             None => 1.0,
             Some(p) => {
                 let total = (p.successes + p.failures) as f64;
-                let reliability = if total == 0.0 { 0.7 } else { (p.successes as f64 + 1.0) / (total + 2.0) };
+                let reliability = if total == 0.0 {
+                    0.7
+                } else {
+                    (p.successes as f64 + 1.0) / (total + 2.0)
+                };
                 let rtt_ms = p.rtt.map_or(80.0, |d| d.as_secs_f64() * 1e3);
                 let speed = p.goodput.map_or(1.0, |g| (g / 1e6).max(0.05)); // MB/s
                 let strike_penalty = 0.5f64.powi(p.strikes.min(8) as i32);
@@ -118,7 +134,10 @@ impl PeerBook {
 
     /// Candidates ordered best-first, preferring nearby peers.
     pub fn rank_near(&self, ids: &[NodeId], local: IpAddr) -> Vec<NodeId> {
-        let mut v: Vec<(f64, NodeId)> = ids.iter().map(|i| (self.score_near(i, local), *i)).collect();
+        let mut v: Vec<(f64, NodeId)> = ids
+            .iter()
+            .map(|i| (self.score_near(i, local), *i))
+            .collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         v.into_iter().map(|x| x.1).collect()
     }
@@ -190,12 +209,21 @@ mod tests {
         for _ in 0..4 {
             b.record_success(near, "192.168.1.20:9".parse().unwrap(), rtt, 1_000_000);
             b.record_success(far, "8.8.8.8:9".parse().unwrap(), rtt, 1_000_000);
-            b.record_success(fast_far, "9.9.9.9:9".parse().unwrap(), Duration::from_millis(5), 40_000_000);
+            b.record_success(
+                fast_far,
+                "9.9.9.9:9".parse().unwrap(),
+                Duration::from_millis(5),
+                40_000_000,
+            );
         }
         let me: IpAddr = "192.168.1.10".parse().unwrap();
         let tie = b.rank_near(&[far, near], me);
         assert_eq!(tie[0], near, "equal measurements → the neighbour first");
-        assert_eq!(b.rank_near(&[near, fast_far], me)[0], fast_far, "locality is a nudge, not an override");
+        assert_eq!(
+            b.rank_near(&[near, fast_far], me)[0],
+            fast_far,
+            "locality is a nudge, not an override"
+        );
         assert_eq!(b.rank_near(&[], me), vec![]);
     }
 

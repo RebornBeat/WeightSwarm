@@ -41,7 +41,12 @@ pub fn quantize(data: &[f32], rows: usize, cols: usize) -> Option<Ternary> {
             packed[r * rb + c / 4] |= code << ((c % 4) * 2);
         }
     }
-    Some(Ternary { rows, cols, scales, packed })
+    Some(Ternary {
+        rows,
+        cols,
+        scales,
+        packed,
+    })
 }
 
 impl Ternary {
@@ -54,7 +59,9 @@ impl Ternary {
     }
 
     pub fn dequantize(&self) -> Vec<f32> {
-        (0..self.rows * self.cols).map(|i| self.weight(i / self.cols, i % self.cols) as f32 * self.scales[i / self.cols]).collect()
+        (0..self.rows * self.cols)
+            .map(|i| self.weight(i / self.cols, i % self.cols) as f32 * self.scales[i / self.cols])
+            .collect()
     }
 
     /// `y = W·x` with additions and subtractions only; the single multiply per row is the scale.
@@ -94,9 +101,13 @@ mod tests {
     use super::*;
 
     fn lcg(seed: u64) -> impl FnMut() -> f32 {
-        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut s = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         }
     }
@@ -126,7 +137,10 @@ mod tests {
             let want: f32 = (0..cols).map(|c| dense[r * cols + c] * x[c]).sum();
             assert!((y[r] - want).abs() < 1e-3, "row {r}: {} vs {want}", y[r]);
         }
-        assert!(t.bytes() * 10 < rows * cols * 4 * 2, "about 16× smaller than f32");
+        assert!(
+            t.bytes() * 10 < rows * cols * 4 * 2,
+            "about 16× smaller than f32"
+        );
     }
 
     #[test]
@@ -136,7 +150,10 @@ mod tests {
         let d = t.dequantize();
         // scale = mean |w| = 0.375; values land on ±0.375 / 0, i.e. the sign pattern is exact
         for (a, b) in w.iter().zip(&d) {
-            assert_eq!(a.signum() * (a.abs() > 0.0) as i32 as f32, b.signum() * (b.abs() > 0.0) as i32 as f32);
+            assert_eq!(
+                a.signum() * (a.abs() > 0.0) as i32 as f32,
+                b.signum() * (b.abs() > 0.0) as i32 as f32
+            );
         }
         let z = quantize(&[0.0; 8], 2, 4).unwrap();
         let mut y = vec![1.0; 2];

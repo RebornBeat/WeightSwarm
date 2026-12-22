@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use tokio::runtime::Runtime;
 use ws_core::Error;
-use ws_provider::{Lane, PrefetchHandle, ProviderConfig, ReadOptions, ResidencyState, WeightProvider};
+use ws_provider::{
+    Lane, PrefetchHandle, ProviderConfig, ReadOptions, ResidencyState, WeightProvider,
+};
 use ws_store::ObjectStore;
 
 #[repr(C)]
@@ -32,7 +34,13 @@ thread_local! {
 }
 
 fn set_error(msg: impl Into<Vec<u8>>) {
-    let c = CString::new(msg.into().into_iter().filter(|b| *b != 0).collect::<Vec<u8>>()).unwrap_or_default();
+    let c = CString::new(
+        msg.into()
+            .into_iter()
+            .filter(|b| *b != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_default();
     LAST_ERROR.with(|e| *e.borrow_mut() = c);
 }
 
@@ -72,7 +80,11 @@ fn guarded<T>(default: T, f: impl FnOnce() -> T) -> T {
 }
 
 unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
-    if p.is_null() { None } else { unsafe { CStr::from_ptr(p) }.to_str().ok() }
+    if p.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_str().ok()
+    }
 }
 
 fn lane_of(v: c_int) -> Option<Lane> {
@@ -163,7 +175,11 @@ pub unsafe extern "C" fn ws_store_free(s: *mut WsStore) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_provider_open(s: *const WsStore, reference: *const c_char, ram_budget: u64) -> *mut WsProvider {
+pub unsafe extern "C" fn ws_provider_open(
+    s: *const WsStore,
+    reference: *const c_char,
+    ram_budget: u64,
+) -> *mut WsProvider {
     guarded(std::ptr::null_mut(), || {
         let (Some(s), Some(reference)) = (unsafe { s.as_ref() }, unsafe { cstr(reference) }) else {
             invalid("null store or invalid reference");
@@ -180,7 +196,11 @@ pub unsafe extern "C" fn ws_provider_open(s: *const WsStore, reference: *const c
         if ram_budget > 0 {
             cfg.ram_budget = ram_budget;
         }
-        let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("ws-ffi").build() {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ws-ffi")
+            .build()
+        {
             Ok(rt) => Arc::new(rt),
             Err(e) => {
                 fail(e.into());
@@ -206,13 +226,22 @@ pub unsafe extern "C" fn ws_provider_free(p: *mut WsProvider) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ws_tensor_count(p: *const WsProvider) -> u64 {
-    guarded(0, || unsafe { p.as_ref() }.map_or(0, |p| p.provider.manifest().tensors.len() as u64))
+    guarded(0, || {
+        unsafe { p.as_ref() }.map_or(0, |p| p.provider.manifest().tensors.len() as u64)
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_tensor_name(p: *const WsProvider, index: u64, buf: *mut c_char, cap: usize) -> WsStatus {
+pub unsafe extern "C" fn ws_tensor_name(
+    p: *const WsProvider,
+    index: u64,
+    buf: *mut c_char,
+    cap: usize,
+) -> WsStatus {
     guarded(WsStatus::Internal, || {
-        let Some(p) = (unsafe { p.as_ref() }) else { return invalid("null provider") };
+        let Some(p) = (unsafe { p.as_ref() }) else {
+            return invalid("null provider");
+        };
         if buf.is_null() || cap == 0 {
             return invalid("null or empty buffer");
         }
@@ -230,15 +259,28 @@ pub unsafe extern "C" fn ws_tensor_name(p: *const WsProvider, index: u64, buf: *
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_tensor_info_get(p: *const WsProvider, name: *const c_char, out: *mut WsTensorInfo) -> WsStatus {
+pub unsafe extern "C" fn ws_tensor_info_get(
+    p: *const WsProvider,
+    name: *const c_char,
+    out: *mut WsTensorInfo,
+) -> WsStatus {
     guarded(WsStatus::Internal, || {
-        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else { return invalid("null provider or bad name") };
+        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else {
+            return invalid("null provider or bad name");
+        };
         if out.is_null() {
             return invalid("null out");
         }
         match p.provider.tensor_info(name) {
             Ok(t) => {
-                let mut info = WsTensorInfo { file_offset: t.offset, byte_len: t.len, file_index: t.file, n_dims: t.shape.len().min(8) as u32, shape: [0; 8], dtype: [0; 32] };
+                let mut info = WsTensorInfo {
+                    file_offset: t.offset,
+                    byte_len: t.len,
+                    file_index: t.file,
+                    n_dims: t.shape.len().min(8) as u32,
+                    shape: [0; 8],
+                    dtype: [0; 32],
+                };
                 for (i, d) in t.shape.iter().take(8).enumerate() {
                     info.shape[i] = *d;
                 }
@@ -254,17 +296,31 @@ pub unsafe extern "C" fn ws_tensor_info_get(p: *const WsProvider, name: *const c
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_tensor_read(p: *const WsProvider, name: *const c_char, dst: *mut c_void, dst_len: usize, lane: c_int, deadline_ms: u64) -> WsStatus {
+pub unsafe extern "C" fn ws_tensor_read(
+    p: *const WsProvider,
+    name: *const c_char,
+    dst: *mut c_void,
+    dst_len: usize,
+    lane: c_int,
+    deadline_ms: u64,
+) -> WsStatus {
     guarded(WsStatus::Internal, || {
-        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else { return invalid("null provider or bad name") };
-        let Some(o) = opts(lane, deadline_ms) else { return invalid("bad lane") };
+        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else {
+            return invalid("null provider or bad name");
+        };
+        let Some(o) = opts(lane, deadline_ms) else {
+            return invalid("bad lane");
+        };
         if dst.is_null() {
             return invalid("null destination");
         }
         match p.rt.block_on(p.provider.read_tensor(name, o)) {
             Ok(view) => {
                 if view.data.len() != dst_len {
-                    set_error(format!("destination is {dst_len} bytes, tensor is {}", view.data.len()));
+                    set_error(format!(
+                        "destination is {dst_len} bytes, tensor is {}",
+                        view.data.len()
+                    ));
                     return WsStatus::OutOfRange;
                 }
                 let slice = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, dst_len) };
@@ -279,10 +335,23 @@ pub unsafe extern "C" fn ws_tensor_read(p: *const WsProvider, name: *const c_cha
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_range_read(p: *const WsProvider, file: *const c_char, offset: u64, len: u64, dst: *mut c_void, dst_len: usize, lane: c_int, deadline_ms: u64) -> WsStatus {
+pub unsafe extern "C" fn ws_range_read(
+    p: *const WsProvider,
+    file: *const c_char,
+    offset: u64,
+    len: u64,
+    dst: *mut c_void,
+    dst_len: usize,
+    lane: c_int,
+    deadline_ms: u64,
+) -> WsStatus {
     guarded(WsStatus::Internal, || {
-        let (Some(p), Some(file)) = (unsafe { p.as_ref() }, unsafe { cstr(file) }) else { return invalid("null provider or bad file") };
-        let Some(o) = opts(lane, deadline_ms) else { return invalid("bad lane") };
+        let (Some(p), Some(file)) = (unsafe { p.as_ref() }, unsafe { cstr(file) }) else {
+            return invalid("null provider or bad file");
+        };
+        let Some(o) = opts(lane, deadline_ms) else {
+            return invalid("bad lane");
+        };
         if (dst.is_null() && len > 0) || dst_len as u64 != len {
             return invalid("destination must be non-null and exactly len bytes");
         }
@@ -303,9 +372,15 @@ pub unsafe extern "C" fn ws_range_read(p: *const WsProvider, file: *const c_char
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_tensor_residency(p: *const WsProvider, name: *const c_char, out: *mut WsResidency) -> WsStatus {
+pub unsafe extern "C" fn ws_tensor_residency(
+    p: *const WsProvider,
+    name: *const c_char,
+    out: *mut WsResidency,
+) -> WsStatus {
     guarded(WsStatus::Internal, || {
-        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else { return invalid("null provider or bad name") };
+        let (Some(p), Some(name)) = (unsafe { p.as_ref() }, unsafe { cstr(name) }) else {
+            return invalid("null provider or bad name");
+        };
         if out.is_null() {
             return invalid("null out");
         }
@@ -318,7 +393,13 @@ pub unsafe extern "C" fn ws_tensor_residency(p: *const WsProvider, name: *const 
                     ResidencyState::Resident => 3,
                 };
                 unsafe {
-                    out.write(WsResidency { state, total_chunks: r.total_chunks as u64, in_ram: r.in_ram as u64, on_local_disk: r.on_local_disk as u64, in_flight: r.in_flight as u64 })
+                    out.write(WsResidency {
+                        state,
+                        total_chunks: r.total_chunks as u64,
+                        in_ram: r.in_ram as u64,
+                        on_local_disk: r.on_local_disk as u64,
+                        in_flight: r.in_flight as u64,
+                    })
                 };
                 WsStatus::Ok
             }
@@ -328,7 +409,12 @@ pub unsafe extern "C" fn ws_tensor_residency(p: *const WsProvider, name: *const 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_prefetch_start(p: *const WsProvider, names: *const *const c_char, n: usize, lane: c_int) -> *mut WsPrefetch {
+pub unsafe extern "C" fn ws_prefetch_start(
+    p: *const WsProvider,
+    names: *const *const c_char,
+    n: usize,
+    lane: c_int,
+) -> *mut WsPrefetch {
     guarded(std::ptr::null_mut(), || {
         let Some(p) = (unsafe { p.as_ref() }) else {
             invalid("null provider");
@@ -354,7 +440,10 @@ pub unsafe extern "C" fn ws_prefetch_start(p: *const WsProvider, names: *const *
         }
         let _guard = p.rt.enter(); // prefetch spawns onto this provider's runtime
         match p.provider.prefetch_tensors(&list, lane) {
-            Ok(h) => Box::into_raw(Box::new(WsPrefetch { rt: p.rt.clone(), handle: Some(h) })),
+            Ok(h) => Box::into_raw(Box::new(WsPrefetch {
+                rt: p.rt.clone(),
+                handle: Some(h),
+            })),
             Err(e) => {
                 fail(e);
                 std::ptr::null_mut()
@@ -364,10 +453,19 @@ pub unsafe extern "C" fn ws_prefetch_start(p: *const WsProvider, names: *const *
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ws_prefetch_progress(h: *const WsPrefetch, requested: *mut u64, completed: *mut u64, failed: *mut u64) -> c_int {
+pub unsafe extern "C" fn ws_prefetch_progress(
+    h: *const WsPrefetch,
+    requested: *mut u64,
+    completed: *mut u64,
+    failed: *mut u64,
+) -> c_int {
     guarded(0, || {
-        let Some(h) = (unsafe { h.as_ref() }) else { return 0 };
-        let Some(handle) = h.handle.as_ref() else { return 1 };
+        let Some(h) = (unsafe { h.as_ref() }) else {
+            return 0;
+        };
+        let Some(handle) = h.handle.as_ref() else {
+            return 1;
+        };
         let r = handle.progress();
         unsafe {
             if !requested.is_null() {

@@ -12,8 +12,8 @@ pub mod model;
 pub mod multigpu;
 pub mod perf;
 pub mod planner;
-pub mod topology;
 pub mod profiles;
+pub mod topology;
 
 pub use hardware::{Device, DeviceKind, HardwareProfile};
 pub use model::{Backend, ModelSpec, MoeSpec, Variant};

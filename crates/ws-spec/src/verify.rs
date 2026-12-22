@@ -61,28 +61,48 @@ fn residual(p: &[f32], q: &[f32]) -> Dist {
 /// `target[i]` is the target's distribution at the position of `proposals[i]`;
 /// `target[proposals.len()]` is the distribution after the last proposal.
 pub fn verify_sampling(proposals: &[Proposal], target: &[Dist], rng: &mut Rng) -> Outcome {
-    assert_eq!(target.len(), proposals.len() + 1, "need one target distribution per position plus the bonus position");
+    assert_eq!(
+        target.len(),
+        proposals.len() + 1,
+        "need one target distribution per position plus the bonus position"
+    );
     let mut out = Vec::with_capacity(proposals.len() + 1);
     for (i, prop) in proposals.iter().enumerate() {
         let (p, q) = (&target[i], &prop.q);
         let (px, qx) = (p[prop.token as usize], q[prop.token as usize]);
-        let accept = if qx <= 0.0 { false } else { rng.unit() < (px / qx).min(1.0) as f64 };
+        let accept = if qx <= 0.0 {
+            false
+        } else {
+            rng.unit() < (px / qx).min(1.0) as f64
+        };
         if accept {
             out.push(prop.token);
         } else {
             out.push(sample(&residual(p, q), rng));
-            return Outcome { accepted: i, tokens: out };
+            return Outcome {
+                accepted: i,
+                tokens: out,
+            };
         }
     }
     out.push(sample(&target[proposals.len()], rng));
-    Outcome { accepted: proposals.len(), tokens: out }
+    Outcome {
+        accepted: proposals.len(),
+        tokens: out,
+    }
 }
 
 /// Greedy (temperature 0) verification: a draft token is accepted iff it is
 /// the target's argmax; the first disagreement emits the target's argmax.
 pub fn verify_greedy(proposals: &[Proposal], target: &[Dist]) -> Outcome {
     assert_eq!(target.len(), proposals.len() + 1);
-    let argmax = |d: &Dist| d.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0))).map(|x| x.0 as u32).unwrap_or(0);
+    let argmax = |d: &Dist| {
+        d.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            .map(|x| x.0 as u32)
+            .unwrap_or(0)
+    };
     let mut out = Vec::new();
     for (i, prop) in proposals.iter().enumerate() {
         let best = argmax(&target[i]);
@@ -90,11 +110,17 @@ pub fn verify_greedy(proposals: &[Proposal], target: &[Dist]) -> Outcome {
             out.push(best);
         } else {
             out.push(best);
-            return Outcome { accepted: i, tokens: out };
+            return Outcome {
+                accepted: i,
+                tokens: out,
+            };
         }
     }
     out.push(argmax(&target[proposals.len()]));
-    Outcome { accepted: proposals.len(), tokens: out }
+    Outcome {
+        accepted: proposals.len(),
+        tokens: out,
+    }
 }
 
 #[cfg(test)]
@@ -111,18 +137,34 @@ mod tests {
     #[test]
     fn output_distribution_equals_the_target_for_any_draft() {
         let p = normalised(&[0.50, 0.25, 0.15, 0.07, 0.03]);
-        for q in [normalised(&[0.2; 5]), normalised(&[0.01, 0.01, 0.01, 0.01, 0.96]), p.clone(), normalised(&[0.9, 0.05, 0.02, 0.02, 0.01])] {
+        for q in [
+            normalised(&[0.2; 5]),
+            normalised(&[0.01, 0.01, 0.01, 0.01, 0.96]),
+            p.clone(),
+            normalised(&[0.9, 0.05, 0.02, 0.02, 0.01]),
+        ] {
             let mut rng = Rng::new(42);
             let n = 300_000;
             let mut counts = [0f64; 5];
             for _ in 0..n {
                 let tok = sample(&q, &mut rng);
-                let out = verify_sampling(&[Proposal { token: tok, q: q.clone() }], &[p.clone(), p.clone()], &mut rng);
+                let out = verify_sampling(
+                    &[Proposal {
+                        token: tok,
+                        q: q.clone(),
+                    }],
+                    &[p.clone(), p.clone()],
+                    &mut rng,
+                );
                 counts[out.tokens[0] as usize] += 1.0;
             }
             for (i, c) in counts.iter().enumerate() {
                 let freq = c / n as f64;
-                assert!((freq - p[i] as f64).abs() < 0.006, "draft {q:?}: token {i} freq {freq:.4} vs target {:.4}", p[i]);
+                assert!(
+                    (freq - p[i] as f64).abs() < 0.006,
+                    "draft {q:?}: token {i} freq {freq:.4} vs target {:.4}",
+                    p[i]
+                );
             }
         }
     }
@@ -133,7 +175,12 @@ mod tests {
         let mut rng = Rng::new(1);
         let mut total_accepted = 0;
         for _ in 0..2000 {
-            let props: Vec<Proposal> = (0..4).map(|_| Proposal { token: sample(&p, &mut rng), q: p.clone() }).collect();
+            let props: Vec<Proposal> = (0..4)
+                .map(|_| Proposal {
+                    token: sample(&p, &mut rng),
+                    q: p.clone(),
+                })
+                .collect();
             let target = vec![p.clone(); 5];
             let o = verify_sampling(&props, &target, &mut rng);
             assert_eq!(o.accepted, 4);
@@ -149,7 +196,11 @@ mod tests {
         let p = normalised(&[0.5, 0.5, 0.0]);
         let mut rng = Rng::new(2);
         for _ in 0..500 {
-            let o = verify_sampling(&[Proposal::deterministic(2, 3), Proposal::deterministic(2, 3)], &[p.clone(), p.clone(), p.clone()], &mut rng);
+            let o = verify_sampling(
+                &[Proposal::deterministic(2, 3), Proposal::deterministic(2, 3)],
+                &[p.clone(), p.clone(), p.clone()],
+                &mut rng,
+            );
             assert_eq!(o.accepted, 0);
             assert_eq!(o.tokens.len(), 1);
             assert!(o.tokens[0] < 2, "must never emit a zero-probability token");
@@ -164,7 +215,11 @@ mod tests {
         let n = 200_000;
         let mut counts = [0f64; 3];
         for _ in 0..n {
-            let o = verify_sampling(&[Proposal::deterministic(1, 3)], &[p.clone(), p.clone()], &mut rng);
+            let o = verify_sampling(
+                &[Proposal::deterministic(1, 3)],
+                &[p.clone(), p.clone()],
+                &mut rng,
+            );
             counts[o.tokens[0] as usize] += 1.0;
         }
         for i in 0..3 {
@@ -185,8 +240,25 @@ mod tests {
             let t0 = sample(&draft_q, &mut rng);
             let t1 = sample(&draft_q, &mut rng);
             // target distributions along the drafted path
-            let target = vec![first.clone(), second[t0 as usize].clone(), second[t1 as usize].clone()];
-            let o = verify_sampling(&[Proposal { token: t0, q: draft_q.clone() }, Proposal { token: t1, q: draft_q.clone() }], &target, &mut rng);
+            let target = vec![
+                first.clone(),
+                second[t0 as usize].clone(),
+                second[t1 as usize].clone(),
+            ];
+            let o = verify_sampling(
+                &[
+                    Proposal {
+                        token: t0,
+                        q: draft_q.clone(),
+                    },
+                    Proposal {
+                        token: t1,
+                        q: draft_q.clone(),
+                    },
+                ],
+                &target,
+                &mut rng,
+            );
             if o.tokens.len() >= 2 {
                 joint[o.tokens[0] as usize][o.tokens[1] as usize] += 1.0;
             } else {
@@ -200,7 +272,11 @@ mod tests {
         for a in 0..2 {
             for b in 0..2 {
                 let expect = first[a] as f64 * second[a][b] as f64;
-                assert!((joint[a][b] / n as f64 - expect).abs() < 0.006, "({a},{b}): {:.4} vs {expect:.4}", joint[a][b] / n as f64);
+                assert!(
+                    (joint[a][b] / n as f64 - expect).abs() < 0.006,
+                    "({a},{b}): {:.4} vs {expect:.4}",
+                    joint[a][b] / n as f64
+                );
             }
         }
     }
@@ -208,13 +284,30 @@ mod tests {
     #[test]
     fn greedy_verification_matches_plain_argmax_decoding() {
         let d = |v: &[f32]| v.to_vec();
-        let target = vec![d(&[0.1, 0.8, 0.1]), d(&[0.7, 0.2, 0.1]), d(&[0.2, 0.2, 0.6]), d(&[0.3, 0.3, 0.4])];
-        let all_good = [Proposal::deterministic(1, 3), Proposal::deterministic(0, 3), Proposal::deterministic(2, 3)];
+        let target = vec![
+            d(&[0.1, 0.8, 0.1]),
+            d(&[0.7, 0.2, 0.1]),
+            d(&[0.2, 0.2, 0.6]),
+            d(&[0.3, 0.3, 0.4]),
+        ];
+        let all_good = [
+            Proposal::deterministic(1, 3),
+            Proposal::deterministic(0, 3),
+            Proposal::deterministic(2, 3),
+        ];
         let o = verify_greedy(&all_good, &target);
         assert_eq!((o.accepted, o.tokens), (3, vec![1, 0, 2, 2]));
-        let diverges = [Proposal::deterministic(1, 3), Proposal::deterministic(2, 3), Proposal::deterministic(2, 3)];
+        let diverges = [
+            Proposal::deterministic(1, 3),
+            Proposal::deterministic(2, 3),
+            Proposal::deterministic(2, 3),
+        ];
         let o = verify_greedy(&diverges, &target);
-        assert_eq!((o.accepted, o.tokens), (1, vec![1, 0]), "emits the target's token at the first mismatch");
+        assert_eq!(
+            (o.accepted, o.tokens),
+            (1, vec![1, 0]),
+            "emits the target's token at the first mismatch"
+        );
         assert_eq!(verify_greedy(&[], &target[..1]).tokens, vec![1]);
     }
 

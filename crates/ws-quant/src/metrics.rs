@@ -31,8 +31,16 @@ pub fn tensor_error(orig: &[f32], deq: &[f32]) -> ErrorReport {
     ErrorReport {
         mse,
         rmse: mse.sqrt(),
-        snr_db: if se == 0.0 { f64::INFINITY } else { 10.0 * (sig / se).log10() },
-        cosine: if sig == 0.0 || nb == 0.0 { 1.0 } else { dot / (sig.sqrt() * nb.sqrt()) },
+        snr_db: if se == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (sig / se).log10()
+        },
+        cosine: if sig == 0.0 || nb == 0.0 {
+            1.0
+        } else {
+            dot / (sig.sqrt() * nb.sqrt())
+        },
         max_abs: max,
     }
 }
@@ -49,7 +57,11 @@ pub fn output_error(orig: &[f32], q: &QuantMatrix, activations: &[Vec<f32>]) -> 
         let mut den = 0f64;
         q.matvec(x, &mut yq);
         for r in 0..rows {
-            let exact: f32 = orig[r * cols..(r + 1) * cols].iter().zip(x).map(|(a, b)| a * b).sum();
+            let exact: f32 = orig[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(x)
+                .map(|(a, b)| a * b)
+                .sum();
             num += ((exact - yq[r]) as f64).powi(2);
             den += (exact as f64).powi(2);
         }
@@ -58,7 +70,11 @@ pub fn output_error(orig: &[f32], q: &QuantMatrix, activations: &[Vec<f32>]) -> 
             count += 1;
         }
     }
-    if count == 0 { 0.0 } else { total / count as f64 }
+    if count == 0 {
+        0.0
+    } else {
+        total / count as f64
+    }
 }
 
 /// Per-input-channel importance from sample activations (mean square), the
@@ -90,7 +106,11 @@ mod tests {
     #[test]
     fn known_error_values() {
         let r = tensor_error(&[1.0, 1.0], &[1.5, 0.5]);
-        assert!((r.mse - 0.25).abs() < 1e-12 && (r.rmse - 0.5).abs() < 1e-12 && (r.max_abs - 0.5).abs() < 1e-12);
+        assert!(
+            (r.mse - 0.25).abs() < 1e-12
+                && (r.rmse - 0.5).abs() < 1e-12
+                && (r.max_abs - 0.5).abs() < 1e-12
+        );
         assert!((r.snr_db - 10.0 * (2.0f64 / 0.5).log10()).abs() < 1e-9);
     }
 
@@ -98,8 +118,12 @@ mod tests {
     fn output_error_shrinks_with_precision() {
         let (rows, cols) = (16, 64);
         let mut rng = ws_telemetry::stats::Rng::new(3);
-        let w: Vec<f32> = (0..rows * cols).map(|_| (rng.unit() as f32 - 0.5) * 0.1).collect();
-        let xs: Vec<Vec<f32>> = (0..8).map(|_| (0..cols).map(|_| rng.unit() as f32 - 0.5).collect()).collect();
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|_| (rng.unit() as f32 - 0.5) * 0.1)
+            .collect();
+        let xs: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..cols).map(|_| rng.unit() as f32 - 0.5).collect())
+            .collect();
         let e = |f| output_error(&w, &QuantMatrix::quantize(f, &w, cols, None), &xs);
         assert!(e(Format::Q8_0) < e(Format::Q5_0) && e(Format::Q5_0) < e(Format::Q4_0));
         assert!(e(Format::F32) < 1e-6);

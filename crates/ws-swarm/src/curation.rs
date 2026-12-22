@@ -37,7 +37,11 @@ pub fn value_score(v: &ValueInputs) -> f64 {
     let ecosystem = (1.0 + v.derivatives as f64).ln();
     let momentum = v.like_growth.clamp(-1.0, 5.0);
     let board = if v.on_leaderboards { 1.0 } else { 0.0 };
-    1.0 * downloads + 0.8 * ecosystem + 0.5 * momentum + 1.5 * board + 1.0 * v.quant_share.clamp(0.0, 1.0)
+    1.0 * downloads
+        + 0.8 * ecosystem
+        + 0.5 * momentum
+        + 1.5 * board
+        + 1.0 * v.quant_share.clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,7 +55,12 @@ pub struct Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds { tier_a: 18.0, tier_b: 12.0, tier_c: 7.0, hysteresis: 0.10 }
+        Thresholds {
+            tier_a: 18.0,
+            tier_b: 12.0,
+            tier_c: 7.0,
+            hysteresis: 0.10,
+        }
     }
 }
 
@@ -91,7 +100,11 @@ pub fn tier_for(score: f64, th: &Thresholds, previous: Option<Tier>) -> Option<T
             Tier::B => th.tier_a,
             Tier::A => return Some(Tier::A),
         };
-        if score >= bar * (1.0 + m) { fresh } else { Some(prev) }
+        if score >= bar * (1.0 + m) {
+            fresh
+        } else {
+            Some(prev)
+        }
     } else {
         // demotion: must fall below the tier's own threshold by the margin
         let floor = match prev {
@@ -99,7 +112,11 @@ pub fn tier_for(score: f64, th: &Thresholds, previous: Option<Tier>) -> Option<T
             Tier::B => th.tier_b,
             Tier::C => th.tier_c,
         };
-        if score < floor * (1.0 - m) { fresh } else { Some(prev) }
+        if score < floor * (1.0 - m) {
+            fresh
+        } else {
+            Some(prev)
+        }
     }
 }
 
@@ -151,7 +168,10 @@ pub fn select(cands: &[Candidate], th: &Thresholds, budget_bytes: u64) -> Select
     let mut scored: Vec<(&Candidate, f64)> = Vec::new();
     for c in cands {
         if !c.license_ok {
-            sel.excluded.push((c.name.clone(), "license does not permit redistribution".into()));
+            sel.excluded.push((
+                c.name.clone(),
+                "license does not permit redistribution".into(),
+            ));
             continue;
         }
         scored.push((c, value_score(&c.inputs)));
@@ -159,7 +179,13 @@ pub fn select(cands: &[Candidate], th: &Thresholds, budget_bytes: u64) -> Select
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.name.cmp(&b.0.name)));
     for (c, score) in scored {
         let Some(mut tier) = tier_for(score, th, c.previous) else {
-            sel.excluded.push((c.name.clone(), format!("score {score:.1} is below the tier-C bar of {:.1}", th.tier_c)));
+            sel.excluded.push((
+                c.name.clone(),
+                format!(
+                    "score {score:.1} is below the tier-C bar of {:.1}",
+                    th.tier_c
+                ),
+            ));
             continue;
         };
         let earned = tier;
@@ -167,7 +193,13 @@ pub fn select(cands: &[Candidate], th: &Thresholds, budget_bytes: u64) -> Select
             let cost = stored(c.size_bytes, tier);
             if sel.stored_bytes + cost <= budget_bytes {
                 sel.stored_bytes += cost;
-                sel.included.push(Entry { name: c.name.clone(), manifest: c.manifest, tier, score, stored_bytes: cost });
+                sel.included.push(Entry {
+                    name: c.name.clone(),
+                    manifest: c.manifest,
+                    tier,
+                    score,
+                    stored_bytes: cost,
+                });
                 break;
             }
             match lower(tier) {
@@ -192,10 +224,23 @@ pub struct Change {
 /// What changed between two weekly lists.
 pub fn diff(old: &Selection, new: &Selection) -> Vec<Change> {
     let tier = |s: &Selection, n: &str| s.included.iter().find(|e| e.name == n).map(|e| e.tier);
-    let mut names: Vec<&str> = old.included.iter().chain(&new.included).map(|e| e.name.as_str()).collect();
+    let mut names: Vec<&str> = old
+        .included
+        .iter()
+        .chain(&new.included)
+        .map(|e| e.name.as_str())
+        .collect();
     names.sort();
     names.dedup();
-    names.into_iter().filter(|n| tier(old, n) != tier(new, n)).map(|n| Change { name: n.to_string(), from: tier(old, n), to: tier(new, n) }).collect()
+    names
+        .into_iter()
+        .filter(|n| tier(old, n) != tier(new, n))
+        .map(|n| Change {
+            name: n.to_string(),
+            from: tier(old, n),
+            to: tier(new, n),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,14 +262,23 @@ impl SignedList {
 
     pub fn sign(list: CurationList, committee: &[&Keypair]) -> Result<SignedList> {
         let d = Self::digest(&list)?;
-        Ok(SignedList { signatures: committee.iter().map(|k| sign_digest(k, DOMAIN, &d)).collect(), list })
+        Ok(SignedList {
+            signatures: committee
+                .iter()
+                .map(|k| sign_digest(k, DOMAIN, &d))
+                .collect(),
+            list,
+        })
     }
 
     pub fn verify(&self, trusted: &[PublicKey], threshold: usize) -> Result<()> {
         let signers = valid_signers_of(DOMAIN, &Self::digest(&self.list)?, &self.signatures);
         let good = signers.iter().filter(|k| trusted.contains(k)).count();
         if threshold == 0 || good < threshold {
-            return Err(Error::Signature(format!("curation list has {good} committee signature(s), {} required", threshold.max(1))));
+            return Err(Error::Signature(format!(
+                "curation list has {good} committee signature(s), {} required",
+                threshold.max(1)
+            )));
         }
         Ok(())
     }
@@ -235,11 +289,24 @@ mod tests {
     use super::*;
 
     fn inputs(downloads: u64, derivs: u32) -> ValueInputs {
-        ValueInputs { downloads_30d: downloads, derivatives: derivs, like_growth: 0.0, on_leaderboards: false, quant_share: 0.0 }
+        ValueInputs {
+            downloads_30d: downloads,
+            derivatives: derivs,
+            like_growth: 0.0,
+            on_leaderboards: false,
+            quant_share: 0.0,
+        }
     }
 
     fn cand(name: &str, gb: u64, i: ValueInputs, prev: Option<Tier>) -> Candidate {
-        Candidate { name: name.into(), manifest: None, size_bytes: gb << 30, inputs: i, license_ok: true, previous: prev }
+        Candidate {
+            name: name.into(),
+            manifest: None,
+            size_bytes: gb << 30,
+            inputs: i,
+            license_ok: true,
+            previous: prev,
+        }
     }
 
     #[test]
@@ -247,11 +314,22 @@ mod tests {
         let base = value_score(&inputs(1000, 5));
         assert!(value_score(&inputs(10_000, 5)) > base);
         assert!(value_score(&inputs(1000, 500)) > base);
-        let boosted = ValueInputs { on_leaderboards: true, quant_share: 0.8, like_growth: 0.5, ..inputs(1000, 5) };
+        let boosted = ValueInputs {
+            on_leaderboards: true,
+            quant_share: 0.8,
+            like_growth: 0.5,
+            ..inputs(1000, 5)
+        };
         assert!(value_score(&boosted) > base + 2.0);
         // logarithmic: 100× the downloads is worth far less than 100× the score
         assert!(value_score(&inputs(100_000, 5)) < base * 2.5);
-        assert!(value_score(&ValueInputs { like_growth: -9.0, ..inputs(1000, 5) }) < base, "momentum is clamped, not unbounded");
+        assert!(
+            value_score(&ValueInputs {
+                like_growth: -9.0,
+                ..inputs(1000, 5)
+            }) < base,
+            "momentum is clamped, not unbounded"
+        );
         assert!(value_score(&inputs(0, 0)) >= 0.0);
     }
 
@@ -269,7 +347,11 @@ mod tests {
         let th = Thresholds::default(); // A at 18, ±10%
         // a B model scoring 18.5 has crossed the line but not by the margin
         assert_eq!(tier_for(18.5, &th, Some(Tier::B)), Some(Tier::B));
-        assert_eq!(tier_for(20.5, &th, Some(Tier::B)), Some(Tier::A), "clear of the band: promoted");
+        assert_eq!(
+            tier_for(20.5, &th, Some(Tier::B)),
+            Some(Tier::A),
+            "clear of the band: promoted"
+        );
         // an A model dipping to 17 stays A; 15 demotes
         assert_eq!(tier_for(17.0, &th, Some(Tier::A)), Some(Tier::A));
         assert_eq!(tier_for(15.0, &th, Some(Tier::A)), Some(Tier::B));
@@ -281,20 +363,47 @@ mod tests {
         }
         // a C model that surges can skip straight to the tier it earned
         assert_eq!(tier_for(25.0, &th, Some(Tier::C)), Some(Tier::A));
-        assert_eq!(tier_for(2.0, &th, Some(Tier::C)), None, "falling out entirely");
+        assert_eq!(
+            tier_for(2.0, &th, Some(Tier::C)),
+            None,
+            "falling out entirely"
+        );
     }
 
     #[test]
     fn the_budget_is_filled_best_first_and_demotes_before_excluding() {
         let th = Thresholds::default();
-        let popular = ValueInputs { on_leaderboards: true, quant_share: 0.9, ..inputs(5_000_000, 4000) };
-        let cands = [cand("giant", 100, popular, None), cand("mid", 40, inputs(60_000, 80), None), cand("niche", 30, inputs(2_000, 3), None), cand("junk", 10, inputs(5, 0), None)];
+        let popular = ValueInputs {
+            on_leaderboards: true,
+            quant_share: 0.9,
+            ..inputs(5_000_000, 4000)
+        };
+        let cands = [
+            cand("giant", 100, popular, None),
+            cand("mid", 40, inputs(60_000, 80), None),
+            cand("niche", 30, inputs(2_000, 3), None),
+            cand("junk", 10, inputs(5, 0), None),
+        ];
         // generous budget: everything that clears the bar is included at its tier
         let all = select(&cands, &th, 10 << 40);
-        assert_eq!(all.included.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["giant", "mid", "niche"]);
-        assert!(all.excluded.iter().any(|(n, why)| n == "junk" && why.contains("below")));
+        assert_eq!(
+            all.included
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["giant", "mid", "niche"]
+        );
+        assert!(
+            all.excluded
+                .iter()
+                .any(|(n, why)| n == "junk" && why.contains("below"))
+        );
         assert_eq!(all.included[0].tier, Tier::A);
-        assert_eq!(all.included[0].stored_bytes, 200 << 30, "tier A doubles the bytes");
+        assert_eq!(
+            all.included[0].stored_bytes,
+            200 << 30,
+            "tier A doubles the bytes"
+        );
 
         // a tight budget: the giant keeps priority but is demoted to fit before anything is dropped
         let tight = select(&cands, &th, 150 << 30);
@@ -309,7 +418,15 @@ mod tests {
 
     #[test]
     fn licences_gate_everything() {
-        let mut c = cand("closed", 1, ValueInputs { on_leaderboards: true, ..inputs(10_000_000, 9000) }, None);
+        let mut c = cand(
+            "closed",
+            1,
+            ValueInputs {
+                on_leaderboards: true,
+                ..inputs(10_000_000, 9000)
+            },
+            None,
+        );
         c.license_ok = false;
         let s = select(&[c], &Thresholds::default(), 1 << 40);
         assert!(s.included.is_empty());
@@ -319,18 +436,54 @@ mod tests {
     #[test]
     fn weekly_diffs_and_committee_signatures() {
         let th = Thresholds::default();
-        let week1 = select(&[cand("a", 10, inputs(60_000, 80), None), cand("b", 10, inputs(2_000, 3), None)], &th, 1 << 40);
-        let week2 = select(&[cand("a", 10, inputs(60_000, 80), week1.included.first().map(|e| e.tier)), cand("c", 10, inputs(2_500, 4), None)], &th, 1 << 40);
+        let week1 = select(
+            &[
+                cand("a", 10, inputs(60_000, 80), None),
+                cand("b", 10, inputs(2_000, 3), None),
+            ],
+            &th,
+            1 << 40,
+        );
+        let week2 = select(
+            &[
+                cand(
+                    "a",
+                    10,
+                    inputs(60_000, 80),
+                    week1.included.first().map(|e| e.tier),
+                ),
+                cand("c", 10, inputs(2_500, 4), None),
+            ],
+            &th,
+            1 << 40,
+        );
         let d = diff(&week1, &week2);
         assert!(d.iter().any(|c| c.name == "b" && c.to.is_none()), "{d:?}");
         assert!(d.iter().any(|c| c.name == "c" && c.from.is_none()));
-        assert!(!d.iter().any(|c| c.name == "a"), "unchanged models are not reported");
+        assert!(
+            !d.iter().any(|c| c.name == "a"),
+            "unchanged models are not reported"
+        );
 
-        let (k1, k2, outsider) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
-        let signed = SignedList::sign(CurationList { created_unix: 7, selection: week2 }, &[&k1, &k2]).unwrap();
+        let (k1, k2, outsider) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let signed = SignedList::sign(
+            CurationList {
+                created_unix: 7,
+                selection: week2,
+            },
+            &[&k1, &k2],
+        )
+        .unwrap();
         let committee = [k1.public(), k2.public()];
         assert!(signed.verify(&committee, 2).is_ok());
-        assert!(signed.verify(&[k1.public(), outsider.public()], 2).is_err(), "only one trusted signer");
+        assert!(
+            signed.verify(&[k1.public(), outsider.public()], 2).is_err(),
+            "only one trusted signer"
+        );
         let mut tampered = signed.clone();
         tampered.list.selection.included[0].tier = Tier::A;
         assert!(tampered.verify(&committee, 1).is_err());

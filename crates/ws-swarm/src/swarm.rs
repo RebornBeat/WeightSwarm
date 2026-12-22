@@ -74,10 +74,13 @@ pub struct Swarm {
     pub shaper: Arc<Shaper>,
     pub lan: Option<Arc<Lan>>,
     summaries: Arc<crate::source::SummaryBook>,
+    /// Fetch-path measurements shared by every source this swarm hands out.
+    pub fetch_stats: Arc<crate::source::FetchStats>,
     fetch_cfg: FetchConfig,
     credential: Option<Credential>,
     provider_ttl: u32,
     telemetry_enabled: bool,
+    routing_path: std::path::PathBuf,
 }
 
 impl Swarm {
@@ -91,22 +94,64 @@ impl Swarm {
                 tracing::warn!(error = %e, "ignoring stored plan that no longer satisfies the trust policy");
             }
         }
-        let ledger = Arc::new(Ledger::open(cfg.ledger.clone(), cfg.home.join("ledger.json"))?);
-        let shaper = Arc::new(Shaper::new(cfg.upload_bps, cfg.limited_bps, cfg.inference_fraction));
+        let ledger = Arc::new(Ledger::open(
+            cfg.ledger.clone(),
+            cfg.home.join("ledger.json"),
+        )?);
+        let shaper = Arc::new(Shaper::new(
+            cfg.upload_bps,
+            cfg.limited_bps,
+            cfg.inference_fraction,
+        ));
         let local = ws_store::local_sources(&store)?;
         cfg.node.listen = cfg.listen;
-        let dht = Arc::new(Dht::new(Contact { id: identity.id, addr: cfg.listen }));
-        let mut service = Service::new(dht.clone(), store.clone(), local, frags.clone(), plans, commitments.clone(), cfg.trust.clone(), ledger.clone(), shaper.clone(), cfg.service);
+        let dht = Arc::new(Dht::new(Contact {
+            id: identity.id,
+            addr: cfg.listen,
+        }));
+        let mut service = Service::new(
+            dht.clone(),
+            store.clone(),
+            local,
+            frags.clone(),
+            plans,
+            commitments.clone(),
+            cfg.trust.clone(),
+            ledger.clone(),
+            shaper.clone(),
+            cfg.service,
+        );
         service.provider_ttl = cfg.provider_ttl;
         let service = Arc::new(service);
-        let node = Node::start(identity.clone(), cfg.node, service.clone()).await.map_err(|e| Error::Store(e.to_string()))?;
+        let node = Node::start(identity.clone(), cfg.node, service.clone())
+            .await
+            .map_err(|e| Error::Store(e.to_string()))?;
         service.attach(&node);
         dht.set_local_addr(node.local_addr());
         let lan = match cfg.lan {
-            Some(l) => Some(Arc::new(Lan::start(identity, node.local_addr().port(), l).await?)),
+            Some(l) => Some(Arc::new(
+                Lan::start(identity, node.local_addr().port(), l).await?,
+            )),
             None => None,
         };
-        Ok(Arc::new(Swarm { node, dht, service, store, frags, commitments, ledger, shaper, lan, summaries: Arc::default(), fetch_cfg: cfg.fetch, credential: cfg.credential, provider_ttl: cfg.provider_ttl, telemetry_enabled: cfg.telemetry_enabled }))
+        Ok(Arc::new(Swarm {
+            node,
+            dht,
+            service,
+            store,
+            frags,
+            commitments,
+            ledger,
+            shaper,
+            lan,
+            summaries: Arc::default(),
+            fetch_stats: Arc::default(),
+            fetch_cfg: cfg.fetch,
+            credential: cfg.credential,
+            provider_ttl: cfg.provider_ttl,
+            telemetry_enabled: cfg.telemetry_enabled,
+            routing_path: cfg.home.join("routing.bin"),
+        }))
     }
 
     pub fn contact(&self) -> Contact {
@@ -115,10 +160,29 @@ impl Swarm {
 
     /// Joins the network and presents our credential to the seeds.
     pub async fn join(&self, seeds: &[Contact]) -> usize {
-        let n = self.dht.bootstrap(&self.node, seeds).await;
+        // contacts remembered from the last run are only hints: bootstrap pings each one before trusting it
+        let mut all: Vec<Contact> = seeds.to_vec();
+        for c in ws_net::dht::load_routing_hints(&self.routing_path)
+            .into_iter()
+            .take(64)
+        {
+            if !all.contains(&c) {
+                all.push(c);
+            }
+        }
+        let n = self.dht.bootstrap(&self.node, &all).await;
+        self.save_routing();
         if let Some(c) = &self.credential {
             for s in seeds {
-                let _ = self.node.request(s, &Request::Present { credential: c.to_bytes() }).await;
+                let _ = self
+                    .node
+                    .request(
+                        s,
+                        &Request::Present {
+                            credential: c.to_bytes(),
+                        },
+                    )
+                    .await;
             }
         }
         n
@@ -128,7 +192,15 @@ impl Swarm {
     /// later fetches try the peers most likely to hold a chunk first.
     /// Returns how many summaries were learned.
     pub async fn exchange_summaries(&self, limit: usize) -> usize {
-        let src = SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone());
+        let src = SwarmSource::wan(
+            self.node.clone(),
+            self.dht.clone(),
+            self.commitments.clone(),
+            self.ledger.clone(),
+            self.fetch_cfg.clone(),
+        )
+        .with_summaries(self.summaries.clone())
+        .with_stats(self.fetch_stats.clone());
         let mut learned = 0;
         let target = self.node.id().0;
         for c in self.dht.closest_known(&target, limit + 1) {
@@ -143,9 +215,29 @@ impl Swarm {
     pub fn sources(&self) -> Vec<Arc<dyn ObjectSource>> {
         let mut v: Vec<Arc<dyn ObjectSource>> = Vec::new();
         if let Some(lan) = &self.lan {
-            v.push(Arc::new(SwarmSource::lan(self.node.clone(), lan.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone())));
+            v.push(Arc::new(
+                SwarmSource::lan(
+                    self.node.clone(),
+                    lan.clone(),
+                    self.commitments.clone(),
+                    self.ledger.clone(),
+                    self.fetch_cfg.clone(),
+                )
+                .with_summaries(self.summaries.clone())
+                .with_stats(self.fetch_stats.clone()),
+            ));
         }
-        v.push(Arc::new(SwarmSource::wan(self.node.clone(), self.dht.clone(), self.commitments.clone(), self.ledger.clone(), self.fetch_cfg.clone()).with_summaries(self.summaries.clone())));
+        v.push(Arc::new(
+            SwarmSource::wan(
+                self.node.clone(),
+                self.dht.clone(),
+                self.commitments.clone(),
+                self.ledger.clone(),
+                self.fetch_cfg.clone(),
+            )
+            .with_summaries(self.summaries.clone())
+            .with_stats(self.fetch_stats.clone()),
+        ));
         v
     }
 
@@ -175,7 +267,12 @@ impl Swarm {
     pub async fn announce_model(&self, root: &ObjectId) -> Result<usize> {
         let env = self.store.load_envelope(root)?;
         let sources = ws_store::local_sources(&self.store)?;
-        let held: Vec<ObjectId> = env.manifest.unique_chunk_ids().into_iter().filter(|id| sources.iter().any(|s| s.contains(id))).collect();
+        let held: Vec<ObjectId> = env
+            .manifest
+            .unique_chunk_ids()
+            .into_iter()
+            .filter(|id| sources.iter().any(|s| s.contains(id)))
+            .collect();
         let mut n = self.announce(&[*root], ProviderKind::Whole).await;
         n += self.announce(&held, ProviderKind::Whole).await;
         Ok(n)
@@ -196,6 +293,13 @@ impl Swarm {
         Ok(n)
     }
 
+    /// Persists the routing table so a restarted node can rejoin without its seeds.
+    pub fn save_routing(&self) {
+        if let Err(e) = self.dht.save_routing(&self.routing_path) {
+            tracing::warn!(error = %e, "could not save the routing table");
+        }
+    }
+
     /// Re-announces holdings before their records lapse, persists the
     /// ledger and drops expired provider records.
     pub fn start_maintenance(self: &Arc<Self>) -> JoinHandle<()> {
@@ -207,6 +311,7 @@ impl Swarm {
                 let _ = this.announce_all().await;
                 this.dht.purge_expired();
                 let _ = this.ledger.flush();
+                this.save_routing();
             }
         })
     }
@@ -216,15 +321,33 @@ impl Swarm {
     /// Fetches a manifest by root id from the swarm, verifying that it
     /// hashes to `root` (and, when `signers` is given, that enough trusted
     /// keys signed it), then stores it.
-    pub async fn pull_manifest(&self, root: &ObjectId, signers: Option<(&[ws_core::PublicKey], usize)>) -> Result<Envelope> {
+    pub async fn pull_manifest(
+        &self,
+        root: &ObjectId,
+        signers: Option<(&[ws_core::PublicKey], usize)>,
+    ) -> Result<Envelope> {
         if let Ok(env) = self.store.load_envelope(root) {
             return Ok(env);
         }
-        let recs = self.dht.find_providers(&self.node, root, &LookupOptions { paths: 2 }).await;
+        let recs = self
+            .dht
+            .find_providers(&self.node, root, &LookupOptions { paths: 2 })
+            .await;
         for r in recs.into_iter().filter(|r| r.node != self.node.id()) {
-            let c = Contact { id: r.node, addr: r.addr };
-            let Ok(Response::Manifest(bytes)) = self.node.request(&c, &Request::GetManifest { root: *root }).await else { continue };
-            let Ok(env) = Envelope::from_json(&bytes) else { continue };
+            let c = Contact {
+                id: r.node,
+                addr: r.addr,
+            };
+            let Ok(Response::Manifest(bytes)) = self
+                .node
+                .request(&c, &Request::GetManifest { root: *root })
+                .await
+            else {
+                continue;
+            };
+            let Ok(env) = Envelope::from_json(&bytes) else {
+                continue;
+            };
             if env.root_id().ok().as_ref() != Some(root) {
                 self.ledger.record_corrupt(c.id, now_unix());
                 continue;
@@ -243,11 +366,30 @@ impl Swarm {
     /// Fetches the signed erasure plan for `manifest` and accepts it if it
     /// satisfies this node's trust policy.
     pub async fn pull_plan(&self, manifest: &ObjectId) -> Result<usize> {
-        let recs = self.dht.find_providers(&self.node, manifest, &LookupOptions { paths: 2 }).await;
+        let recs = self
+            .dht
+            .find_providers(&self.node, manifest, &LookupOptions { paths: 2 })
+            .await;
         for r in recs.into_iter().filter(|r| r.node != self.node.id()) {
-            let c = Contact { id: r.node, addr: r.addr };
-            let Ok(Response::Plan(bytes)) = self.node.request(&c, &Request::GetPlan { manifest: *manifest }).await else { continue };
-            let Ok(plan) = serde_json::from_slice::<SignedPlan>(&bytes) else { continue };
+            let c = Contact {
+                id: r.node,
+                addr: r.addr,
+            };
+            let Ok(Response::Plan(bytes)) = self
+                .node
+                .request(
+                    &c,
+                    &Request::GetPlan {
+                        manifest: *manifest,
+                    },
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok(plan) = serde_json::from_slice::<SignedPlan>(&bytes) else {
+                continue;
+            };
             if plan.plan.manifest != *manifest {
                 continue;
             }
@@ -263,7 +405,12 @@ impl Swarm {
     /// A dialable contact for `id`: a live connection's address, else the
     /// DHT routing view.
     pub(crate) fn contact_of(&self, id: &ws_net::NodeId) -> Option<Contact> {
-        self.node.known_contact(id).or_else(|| self.dht.closest_known(&id.0, 64).into_iter().find(|c| c.id == *id))
+        self.node.known_contact(id).or_else(|| {
+            self.dht
+                .closest_known(&id.0, 64)
+                .into_iter()
+                .find(|c| c.id == *id)
+        })
     }
 
     pub(crate) async fn place_fragment(&self, holder: &ws_net::NodeId, frag: &Fragment) -> bool {
@@ -271,17 +418,37 @@ impl Swarm {
             let c = self.commitments.get(&frag.chunk);
             let frags = self.frags.clone();
             let f = frag.clone();
-            let ok = tokio::task::spawn_blocking(move || frags.put(&f, c.as_ref())).await.is_ok_and(|r| r.is_ok());
+            let ok = tokio::task::spawn_blocking(move || frags.put(&f, c.as_ref()))
+                .await
+                .is_ok_and(|r| r.is_ok());
             return ok;
         }
-        let Some(contact) = self.contact_of(holder) else { return false };
-        matches!(self.node.request(&contact, &Request::PutFragment { fragment: Box::new(frag.clone()) }).await, Ok(Response::Ok))
+        let Some(contact) = self.contact_of(holder) else {
+            return false;
+        };
+        matches!(
+            self.node
+                .request(
+                    &contact,
+                    &Request::PutFragment {
+                        fragment: Box::new(frag.clone())
+                    }
+                )
+                .await,
+            Ok(Response::Ok)
+        )
     }
 
     /// Erasure-codes every chunk of `manifest` (read from local sources),
     /// builds and signs the plan, and distributes fragments to the DHT
     /// neighbourhood of each chunk by rendezvous placement.
-    pub async fn diffuse(&self, manifest: &Manifest, params: Params, replication: usize, signer: Option<&ws_core::Keypair>) -> Result<SignedPlan> {
+    pub async fn diffuse(
+        &self,
+        manifest: &Manifest,
+        params: Params,
+        replication: usize,
+        signer: Option<&ws_core::Keypair>,
+    ) -> Result<SignedPlan> {
         let handle = tokio::runtime::Handle::current();
         let sources = ws_store::local_sources(&self.store)?;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(ObjectId, Vec<Fragment>)>(8);
@@ -301,7 +468,9 @@ impl Swarm {
                     Err(Error::Unavailable(*id))
                 })
             };
-            build_plan(&m, params, created, &read, |id, frags| tx.blocking_send((*id, frags)).map_err(|_| Error::Cancelled))
+            build_plan(&m, params, created, &read, |id, frags| {
+                tx.blocking_send((*id, frags)).map_err(|_| Error::Cancelled)
+            })
         });
         // Trust must cover the plan before holders will accept fragments, but
         // the plan is only complete after every chunk is encoded. Holders
@@ -317,24 +486,44 @@ impl Swarm {
             signed.sign(k)?;
         }
         self.service.accept_plan(&signed)?;
-        self.announce(&[signed.plan.manifest], ProviderKind::Whole).await;
+        self.announce(&[signed.plan.manifest], ProviderKind::Whole)
+            .await;
 
         // Holders only accept fragments covered by a plan they trust, so
         // each one receives the signed plan before its first fragment.
         let plan_bytes = serde_json::to_vec(&signed)?;
-        let informed: std::sync::Mutex<std::collections::HashSet<ws_net::NodeId>> = Default::default();
+        let informed: std::sync::Mutex<std::collections::HashSet<ws_net::NodeId>> =
+            Default::default();
         let results: Vec<usize> = futures::stream::iter(queued)
             .map(|(chunk, frags)| {
                 let (plan_bytes, informed) = (&plan_bytes, &informed);
                 async move {
                     let candidates = self.neighbourhood(&chunk).await;
                     for cand in &candidates {
-                        let fresh = cand.id != self.node.id() && informed.lock().unwrap_or_else(|p| p.into_inner()).insert(cand.id);
+                        let fresh = cand.id != self.node.id()
+                            && informed
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(cand.id);
                         if fresh && let Some(c) = self.contact_of(&cand.id) {
-                            let _ = self.node.request(&c, &Request::PutPlan { plan: plan_bytes.clone() }).await;
+                            let _ = self
+                                .node
+                                .request(
+                                    &c,
+                                    &Request::PutPlan {
+                                        plan: plan_bytes.clone(),
+                                    },
+                                )
+                                .await;
                         }
                     }
-                    let assignment = assign_fragments(&chunk, params, &candidates, replication, (params.k as usize).saturating_sub(1));
+                    let assignment = assign_fragments(
+                        &chunk,
+                        params,
+                        &candidates,
+                        replication,
+                        (params.k as usize).saturating_sub(1),
+                    );
                     let mut placed = 0;
                     for f in &frags {
                         for h in &assignment[f.index as usize] {
@@ -349,7 +538,10 @@ impl Swarm {
             .buffer_unordered(8)
             .collect()
             .await;
-        tracing::info!(fragments = results.iter().sum::<usize>(), "diffusion complete");
+        tracing::info!(
+            fragments = results.iter().sum::<usize>(),
+            "diffusion complete"
+        );
         Ok(signed)
     }
 
@@ -369,20 +561,52 @@ impl Swarm {
     /// Replicates the most-requested chunks we hold onto more peers, so
     /// popular objects gain providers as demand for them grows. Returns the
     /// number of new copies placed.
-    pub async fn replicate_hot(&self, top_n: usize, min_demand: u64, target_replicas: usize) -> usize {
+    pub async fn replicate_hot(
+        &self,
+        top_n: usize,
+        min_demand: u64,
+        target_replicas: usize,
+    ) -> usize {
         let hot = self.service.demand.hottest(top_n, min_demand);
         let mut placed = 0;
         for (chunk, _) in hot {
-            let Some(data) = self.service.read_local_chunk(&chunk, 0).await else { continue };
-            let providers: std::collections::HashSet<ws_net::NodeId> = self.dht.find_providers(&self.node, &chunk, &LookupOptions { paths: 2 }).await.into_iter().filter(|r| r.kind == ProviderKind::Whole).map(|r| r.node).collect();
+            let Some(data) = self.service.read_local_chunk(&chunk, 0).await else {
+                continue;
+            };
+            let providers: std::collections::HashSet<ws_net::NodeId> = self
+                .dht
+                .find_providers(&self.node, &chunk, &LookupOptions { paths: 2 })
+                .await
+                .into_iter()
+                .filter(|r| r.kind == ProviderKind::Whole)
+                .map(|r| r.node)
+                .collect();
             if providers.len() >= target_replicas {
                 continue;
             }
             let need = target_replicas - providers.len();
-            let candidates: Vec<_> = self.neighbourhood(&chunk).await.into_iter().filter(|c| c.id != self.node.id() && !providers.contains(&c.id)).collect();
+            let candidates: Vec<_> = self
+                .neighbourhood(&chunk)
+                .await
+                .into_iter()
+                .filter(|c| c.id != self.node.id() && !providers.contains(&c.id))
+                .collect();
             for target in holders_of_whole(&chunk, &candidates, need) {
-                let Some(contact) = self.contact_of(&target) else { continue };
-                if matches!(self.node.request(&contact, &Request::PutChunk { id: chunk, data: data.to_vec() }).await, Ok(Response::Ok)) {
+                let Some(contact) = self.contact_of(&target) else {
+                    continue;
+                };
+                if matches!(
+                    self.node
+                        .request(
+                            &contact,
+                            &Request::PutChunk {
+                                id: chunk,
+                                data: data.to_vec()
+                            }
+                        )
+                        .await,
+                    Ok(Response::Ok)
+                ) {
                     placed += 1;
                 }
             }
@@ -395,20 +619,48 @@ impl Swarm {
     /// neighbourhood of the key's hash, so every participant agrees on them.
     async fn aggregators(&self, key: &ws_telemetry::ProfileKey) -> Vec<Contact> {
         let target = ObjectId::of(key.id().as_bytes());
-        self.dht.lookup_nodes(&self.node, *target.as_bytes(), &LookupOptions { paths: 1 }).await.into_iter().take(3).collect()
+        self.dht
+            .lookup_nodes(&self.node, *target.as_bytes(), &LookupOptions { paths: 1 })
+            .await
+            .into_iter()
+            .take(3)
+            .collect()
     }
 
     fn wire_key(k: &ws_telemetry::ProfileKey) -> [String; 7] {
-        [k.family.clone(), k.model_core.clone(), k.target.clone(), k.capsule.clone(), k.hardware.clone(), k.runtime.clone(), k.workload.clone()]
+        [
+            k.family.clone(),
+            k.model_core.clone(),
+            k.target.clone(),
+            k.capsule.clone(),
+            k.hardware.clone(),
+            k.runtime.clone(),
+            k.workload.clone(),
+        ]
     }
 
     /// Contributes anonymous measurements. Returns how many aggregators
     /// accepted them.
-    pub async fn submit_telemetry(&self, key: &ws_telemetry::ProfileKey, m: &ws_telemetry::Measurement) -> Result<usize> {
+    pub async fn submit_telemetry(
+        &self,
+        key: &ws_telemetry::ProfileKey,
+        m: &ws_telemetry::Measurement,
+    ) -> Result<usize> {
         if !self.telemetry_enabled {
-            return Err(Error::Store("telemetry is disabled (strict privacy mode)".into()));
+            return Err(Error::Store(
+                "telemetry is disabled (strict privacy mode)".into(),
+            ));
         }
-        let reports: Vec<ws_net::TelemetryReport> = ws_telemetry::Measurement::METRICS.iter().filter_map(|name| m.get(name).map(|v| ws_net::TelemetryReport { key: Self::wire_key(key), metric: name.to_string(), value: v })).collect();
+        let reports: Vec<ws_net::TelemetryReport> = ws_telemetry::Measurement::METRICS
+            .iter()
+            .filter_map(|name| {
+                m.get(name).map(|v| ws_net::TelemetryReport {
+                    key: Self::wire_key(key),
+                    metric: name.to_string(),
+                    value: v,
+                })
+            })
+            .collect();
         if reports.is_empty() {
             return Err(Error::Store("measurement has no values".into()));
         }
@@ -417,7 +669,17 @@ impl Swarm {
             if a.id == self.node.id() {
                 continue;
             }
-            if matches!(self.node.request(&a, &Request::SubmitReports { reports: reports.clone() }).await, Ok(Response::Ok)) {
+            if matches!(
+                self.node
+                    .request(
+                        &a,
+                        &Request::SubmitReports {
+                            reports: reports.clone()
+                        }
+                    )
+                    .await,
+                Ok(Response::Ok)
+            ) {
                 ok += 1;
             }
         }
@@ -427,14 +689,32 @@ impl Swarm {
     /// The population prior for `metric`, or `None` when no aggregator has a
     /// large-enough cohort. A prior is a starting point: blend it with local
     /// measurements.
-    pub async fn fetch_prior(&self, key: &ws_telemetry::ProfileKey, metric: &str) -> Result<Option<ws_net::PriorReply>> {
+    pub async fn fetch_prior(
+        &self,
+        key: &ws_telemetry::ProfileKey,
+        metric: &str,
+    ) -> Result<Option<ws_net::PriorReply>> {
         if !self.telemetry_enabled {
-            return Err(Error::Store("telemetry is disabled (strict privacy mode)".into()));
+            return Err(Error::Store(
+                "telemetry is disabled (strict privacy mode)".into(),
+            ));
         }
         let mut best: Option<ws_net::PriorReply> = None;
         for a in self.aggregators(key).await {
-            if let Ok(Response::Prior(Some(p))) = self.node.request(&a, &Request::GetPrior { key: Self::wire_key(key), metric: metric.to_string() }).await
-                && best.as_ref().is_none_or(|b| (p.level, std::cmp::Reverse(p.reporters)) < (b.level, std::cmp::Reverse(b.reporters)))
+            if let Ok(Response::Prior(Some(p))) = self
+                .node
+                .request(
+                    &a,
+                    &Request::GetPrior {
+                        key: Self::wire_key(key),
+                        metric: metric.to_string(),
+                    },
+                )
+                .await
+                && best.as_ref().is_none_or(|b| {
+                    (p.level, std::cmp::Reverse(p.reporters))
+                        < (b.level, std::cmp::Reverse(b.reporters))
+                })
             {
                 best = Some(p);
             }
@@ -448,6 +728,7 @@ impl Swarm {
 
     pub async fn shutdown(&self) {
         let _ = self.ledger.flush();
+        self.save_routing();
         self.node.shutdown().await;
     }
 }

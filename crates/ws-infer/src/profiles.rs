@@ -30,12 +30,48 @@ pub struct Weights {
 impl Profile {
     pub fn weights(self) -> Weights {
         match self {
-            Profile::Interactive => Weights { ttft: 0.40, decode: 0.35, throughput: 0.0, quality: 0.20, memory: 0.05 },
-            Profile::MaxSpeed => Weights { ttft: 0.10, decode: 0.75, throughput: 0.0, quality: 0.15, memory: 0.0 },
-            Profile::Throughput => Weights { ttft: 0.05, decode: 0.15, throughput: 0.60, quality: 0.15, memory: 0.05 },
-            Profile::QualityFirst => Weights { ttft: 0.05, decode: 0.15, throughput: 0.0, quality: 0.80, memory: 0.0 },
-            Profile::MemoryConstrained => Weights { ttft: 0.10, decode: 0.20, throughput: 0.0, quality: 0.40, memory: 0.30 },
-            Profile::Balanced => Weights { ttft: 0.20, decode: 0.30, throughput: 0.10, quality: 0.30, memory: 0.10 },
+            Profile::Interactive => Weights {
+                ttft: 0.40,
+                decode: 0.35,
+                throughput: 0.0,
+                quality: 0.20,
+                memory: 0.05,
+            },
+            Profile::MaxSpeed => Weights {
+                ttft: 0.10,
+                decode: 0.75,
+                throughput: 0.0,
+                quality: 0.15,
+                memory: 0.0,
+            },
+            Profile::Throughput => Weights {
+                ttft: 0.05,
+                decode: 0.15,
+                throughput: 0.60,
+                quality: 0.15,
+                memory: 0.05,
+            },
+            Profile::QualityFirst => Weights {
+                ttft: 0.05,
+                decode: 0.15,
+                throughput: 0.0,
+                quality: 0.80,
+                memory: 0.0,
+            },
+            Profile::MemoryConstrained => Weights {
+                ttft: 0.10,
+                decode: 0.20,
+                throughput: 0.0,
+                quality: 0.40,
+                memory: 0.30,
+            },
+            Profile::Balanced => Weights {
+                ttft: 0.20,
+                decode: 0.30,
+                throughput: 0.10,
+                quality: 0.30,
+                memory: 0.10,
+            },
         }
     }
 
@@ -68,13 +104,26 @@ mod tests {
 
     #[test]
     fn weights_are_normalised_and_floors_are_ordered() {
-        for p in [Profile::Interactive, Profile::MaxSpeed, Profile::Throughput, Profile::QualityFirst, Profile::MemoryConstrained, Profile::Balanced] {
+        for p in [
+            Profile::Interactive,
+            Profile::MaxSpeed,
+            Profile::Throughput,
+            Profile::QualityFirst,
+            Profile::MemoryConstrained,
+            Profile::Balanced,
+        ] {
             let w = p.weights();
             let sum = w.ttft + w.decode + w.throughput + w.quality + w.memory;
             assert!((sum - 1.0).abs() < 1e-9, "{p:?}: {sum}");
         }
-        assert!(Profile::QualityFirst.default_quality_floor() > Profile::Balanced.default_quality_floor());
-        assert!(Profile::MemoryConstrained.default_quality_floor() < Profile::Balanced.default_quality_floor());
+        assert!(
+            Profile::QualityFirst.default_quality_floor()
+                > Profile::Balanced.default_quality_floor()
+        );
+        assert!(
+            Profile::MemoryConstrained.default_quality_floor()
+                < Profile::Balanced.default_quality_floor()
+        );
         assert_eq!(Profile::parse("Max-Speed"), Some(Profile::MaxSpeed));
         assert_eq!(Profile::parse("nope"), None);
     }

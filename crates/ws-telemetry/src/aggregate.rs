@@ -48,14 +48,21 @@ pub struct Aggregator {
 
 impl Aggregator {
     pub fn new(min_reporters: usize) -> Self {
-        Aggregator { min_reporters: min_reporters.max(2), outlier_z: 5.0, data: HashMap::new() }
+        Aggregator {
+            min_reporters: min_reporters.max(2),
+            outlier_z: 5.0,
+            data: HashMap::new(),
+        }
     }
 
     pub fn submit(&mut self, r: Report) {
         if !r.value.is_finite() {
             return;
         }
-        self.data.entry((r.key, r.metric)).or_default().insert(r.reporter, r.value);
+        self.data
+            .entry((r.key, r.metric))
+            .or_default()
+            .insert(r.reporter, r.value);
     }
 
     /// The robust summary for `key`/`metric` at the finest level that
@@ -79,7 +86,15 @@ impl Aggregator {
             sorted.sort_by(|a, b| a.total_cmp(b));
             let med = quantile_sorted(&sorted, 0.5);
             let spread = mad(&values);
-            let kept: Vec<f64> = if spread > 0.0 && values.len() >= 8 { values.iter().copied().filter(|v| ((v - med) / spread).abs() <= self.outlier_z).collect() } else { values.clone() };
+            let kept: Vec<f64> = if spread > 0.0 && values.len() >= 8 {
+                values
+                    .iter()
+                    .copied()
+                    .filter(|v| ((v - med) / spread).abs() <= self.outlier_z)
+                    .collect()
+            } else {
+                values.clone()
+            };
             if kept.len() < self.min_reporters {
                 continue;
             }
@@ -114,7 +129,9 @@ pub struct ExpertHistogram {
 
 impl ExpertHistogram {
     pub fn new(layers: usize, experts: usize) -> Self {
-        ExpertHistogram { layers: vec![vec![0; experts]; layers] }
+        ExpertHistogram {
+            layers: vec![vec![0; experts]; layers],
+        }
     }
 
     pub fn record(&mut self, layer: usize, expert: usize) {
@@ -124,7 +141,13 @@ impl ExpertHistogram {
     }
 
     pub fn merge(&mut self, other: &ExpertHistogram) -> bool {
-        if self.layers.len() != other.layers.len() || self.layers.iter().zip(&other.layers).any(|(a, b)| a.len() != b.len()) {
+        if self.layers.len() != other.layers.len()
+            || self
+                .layers
+                .iter()
+                .zip(&other.layers)
+                .any(|(a, b)| a.len() != b.len())
+        {
             return false;
         }
         for (a, b) in self.layers.iter_mut().zip(&other.layers) {
@@ -170,7 +193,9 @@ impl ExpertHistogram {
 
     /// Experts of `layer` ordered by popularity (descending), ties by index.
     pub fn ranked(&self, layer: usize) -> Vec<usize> {
-        let Some(l) = self.layers.get(layer) else { return Vec::new() };
+        let Some(l) = self.layers.get(layer) else {
+            return Vec::new();
+        };
         let mut idx: Vec<usize> = (0..l.len()).collect();
         idx.sort_by(|a, b| l[*b].cmp(&l[*a]).then(a.cmp(b)));
         idx
@@ -179,7 +204,10 @@ impl ExpertHistogram {
 
 /// Merges per-reporter histograms, publishing only when enough distinct
 /// reporters contributed.
-pub fn merge_histograms(parts: &BTreeMap<String, ExpertHistogram>, min_reporters: usize) -> Option<ExpertHistogram> {
+pub fn merge_histograms(
+    parts: &BTreeMap<String, ExpertHistogram>,
+    min_reporters: usize,
+) -> Option<ExpertHistogram> {
     if parts.len() < min_reporters {
         return None;
     }
@@ -198,11 +226,24 @@ mod tests {
     use super::*;
 
     fn key(hw: &str) -> ProfileKey {
-        ProfileKey { family: "moe".into(), model_core: "m".into(), target: "decode".into(), capsule: "c".into(), hardware: hw.into(), runtime: "r".into(), workload: "chat".into() }
+        ProfileKey {
+            family: "moe".into(),
+            model_core: "m".into(),
+            target: "decode".into(),
+            capsule: "c".into(),
+            hardware: hw.into(),
+            runtime: "r".into(),
+            workload: "chat".into(),
+        }
     }
 
     fn rep(who: &str, hw: &str, v: f64) -> Report {
-        Report { reporter: who.into(), key: key(hw), metric: "decode_tps".into(), value: v }
+        Report {
+            reporter: who.into(),
+            key: key(hw),
+            metric: "decode_tps".into(),
+            value: v,
+        }
     }
 
     #[test]
@@ -213,7 +254,12 @@ mod tests {
         }
         assert!(a.publish(&key("nvidia/4090"), "decode_tps").is_none());
         a.submit(rep("u4", "nvidia/4090", 100.0));
-        assert_eq!(a.publish(&key("nvidia/4090"), "decode_tps").unwrap().reporters, 5);
+        assert_eq!(
+            a.publish(&key("nvidia/4090"), "decode_tps")
+                .unwrap()
+                .reporters,
+            5
+        );
     }
 
     #[test]
@@ -249,15 +295,28 @@ mod tests {
     fn sparse_keys_use_coarser_cohorts_and_report_the_level() {
         let mut a = Aggregator::new(5);
         for i in 0..6 {
-            a.submit(rep(&format!("u{i}"), &format!("nvidia/gpu{i}"), 90.0 + i as f64));
+            a.submit(rep(
+                &format!("u{i}"),
+                &format!("nvidia/gpu{i}"),
+                90.0 + i as f64,
+            ));
         }
         // exact hardware has one reporter; the vendor cohort has six
         let p = a.publish(&key("nvidia/gpu0"), "decode_tps").unwrap();
         assert_eq!(p.level, 4);
         assert_eq!(p.reporters, 6);
         assert!(a.publish(&key("intel/arc"), "decode_tps").is_none());
-        a.submit(Report { value: f64::NAN, ..rep("x", "nvidia/gpu0", 0.0) });
-        assert_eq!(a.publish(&key("nvidia/gpu0"), "decode_tps").unwrap().reporters, 6, "non-finite values dropped");
+        a.submit(Report {
+            value: f64::NAN,
+            ..rep("x", "nvidia/gpu0", 0.0)
+        });
+        assert_eq!(
+            a.publish(&key("nvidia/gpu0"), "decode_tps")
+                .unwrap()
+                .reporters,
+            6,
+            "non-finite values dropped"
+        );
     }
 
     #[test]
@@ -265,7 +324,10 @@ mod tests {
         assert_eq!(blend(100.0, 0.0, 0, 10.0), 100.0);
         let early = blend(100.0, 50.0, 5, 10.0);
         let late = blend(100.0, 50.0, 500, 10.0);
-        assert!(early > late && late < 52.0 && early > 80.0, "{early} {late}");
+        assert!(
+            early > late && late < 52.0 && early > 80.0,
+            "{early} {late}"
+        );
     }
 
     #[test]
@@ -285,7 +347,10 @@ mod tests {
         assert!((p[0].iter().sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(p[0][0] > 0.0, "unseen experts keep non-zero prior mass");
         assert!(p[0][2] > p[0][1] && p[0][1] > p[0][0]);
-        assert!(!a.merge(&ExpertHistogram::new(3, 4)), "shape mismatch rejected");
+        assert!(
+            !a.merge(&ExpertHistogram::new(3, 4)),
+            "shape mismatch rejected"
+        );
 
         let noisy = a.with_noise(2.0, 7);
         assert_ne!(noisy, a);
@@ -302,6 +367,9 @@ mod tests {
             parts.insert(format!("r{i}"), h);
         }
         assert!(merge_histograms(&parts, 4).is_none());
-        assert_eq!(merge_histograms(&parts, 3).unwrap().layers[0], vec![1, 1, 1]);
+        assert_eq!(
+            merge_histograms(&parts, 3).unwrap().layers[0],
+            vec![1, 1, 1]
+        );
     }
 }

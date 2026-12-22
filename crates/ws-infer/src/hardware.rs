@@ -72,7 +72,10 @@ const GPU_TABLE: &[(&str, f64, f64, f64)] = &[
 ];
 
 pub fn gpu_specs(name: &str) -> Option<(f64, f64, f64)> {
-    GPU_TABLE.iter().find(|(frag, ..)| name.contains(frag)).map(|(_, bw, tf, link)| (bw * 1e9, tf * 1e12, link * 1e9))
+    GPU_TABLE
+        .iter()
+        .find(|(frag, ..)| name.contains(frag))
+        .map(|(_, bw, tf, link)| (bw * 1e9, tf * 1e12, link * 1e9))
 }
 
 /// Parses `nvidia-smi --query-gpu=name,memory.total,memory.free
@@ -91,7 +94,17 @@ pub fn parse_nvidia_smi(out: &str) -> Vec<Device> {
                 Some((b, f, l)) => (b, f, l, SpecSource::SpecSheet),
                 None => (0.0, 0.0, 12e9, SpecSource::Unknown),
             };
-            Some(Device { kind: DeviceKind::Nvidia, name, vram_bytes: total << 20, vram_free_bytes: free << 20, mem_bw, flops, spec_source: src, host_link_bps: link, unified: false })
+            Some(Device {
+                kind: DeviceKind::Nvidia,
+                name,
+                vram_bytes: total << 20,
+                vram_free_bytes: free << 20,
+                mem_bw,
+                flops,
+                spec_source: src,
+                host_link_bps: link,
+                unified: false,
+            })
         })
         .collect()
 }
@@ -103,7 +116,10 @@ pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
         let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kb * 1024)
     };
-    Some((get("MemTotal:")?, get("MemAvailable:").or_else(|| get("MemFree:"))?))
+    Some((
+        get("MemTotal:")?,
+        get("MemAvailable:").or_else(|| get("MemFree:"))?,
+    ))
 }
 
 /// Streams a large buffer to estimate sustained host memory bandwidth.
@@ -122,15 +138,32 @@ pub fn measure_ram_bandwidth() -> f64 {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Probes this machine. GPU detection uses `nvidia-smi` when present.
 pub fn probe() -> HardwareProfile {
     let cpu_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (ram_bytes, ram_free_bytes) = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| parse_meminfo(&t)).unwrap_or((0, 0));
-    let devices = run("nvidia-smi", &["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]).map(|o| parse_nvidia_smi(&o)).unwrap_or_default();
+    let (ram_bytes, ram_free_bytes) = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| parse_meminfo(&t))
+        .unwrap_or((0, 0));
+    let devices = run(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ],
+    )
+    .map(|o| parse_nvidia_smi(&o))
+    .unwrap_or_default();
     HardwareProfile {
         cpu_cores,
         ram_bytes,
@@ -146,13 +179,20 @@ pub fn probe() -> HardwareProfile {
 impl HardwareProfile {
     /// The fastest device (by memory bandwidth) with known specs.
     pub fn best_device(&self) -> Option<&Device> {
-        self.devices.iter().filter(|d| d.mem_bw > 0.0).max_by(|a, b| a.mem_bw.total_cmp(&b.mem_bw))
+        self.devices
+            .iter()
+            .filter(|d| d.mem_bw > 0.0)
+            .max_by(|a, b| a.mem_bw.total_cmp(&b.mem_bw))
     }
 
     /// A short stable label for profile keys: vendor/model.
     pub fn label(&self) -> String {
         match self.best_device().or(self.devices.first()) {
-            Some(d) => format!("{}/{}", format!("{:?}", d.kind).to_lowercase(), d.name.replace(' ', "-").to_lowercase()),
+            Some(d) => format!(
+                "{}/{}",
+                format!("{:?}", d.kind).to_lowercase(),
+                d.name.replace(' ', "-").to_lowercase()
+            ),
             None => format!("cpu/{}c", self.cpu_cores),
         }
     }
@@ -172,7 +212,11 @@ mod tests {
         assert!((d[0].mem_bw - 1008e9).abs() < 1.0);
         assert_eq!(d[0].spec_source, SpecSource::SpecSheet);
         assert!((d[1].mem_bw - 2039e9).abs() < 1.0);
-        assert_eq!(d[2].spec_source, SpecSource::Unknown, "unknown GPUs get no invented numbers");
+        assert_eq!(
+            d[2].spec_source,
+            SpecSource::Unknown,
+            "unknown GPUs get no invented numbers"
+        );
         assert_eq!(d[2].mem_bw, 0.0);
     }
 
@@ -181,7 +225,11 @@ mod tests {
         let t = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nMemAvailable:   20000000 kB\n";
         assert_eq!(parse_meminfo(t), Some((32768000 * 1024, 20000000 * 1024)));
         assert_eq!(parse_meminfo("garbage"), None);
-        assert_eq!(parse_meminfo("MemTotal: 10 kB\nMemFree: 5 kB\n"), Some((10 * 1024, 5 * 1024)), "falls back to MemFree");
+        assert_eq!(
+            parse_meminfo("MemTotal: 10 kB\nMemFree: 5 kB\n"),
+            Some((10 * 1024, 5 * 1024)),
+            "falls back to MemFree"
+        );
     }
 
     #[test]
@@ -197,10 +245,23 @@ mod tests {
 
     #[test]
     fn labels_and_best_device() {
-        let hw = HardwareProfile { cpu_cores: 8, ram_bytes: 0, ram_free_bytes: 0, ram_bw: 1e10, cpu_flops: 1e11, disk_read_bps: 1e9, devices: parse_nvidia_smi("NVIDIA GeForce RTX 3060, 12288, 12000\nNVIDIA GeForce RTX 4090, 24564, 24000") };
+        let hw = HardwareProfile {
+            cpu_cores: 8,
+            ram_bytes: 0,
+            ram_free_bytes: 0,
+            ram_bw: 1e10,
+            cpu_flops: 1e11,
+            disk_read_bps: 1e9,
+            devices: parse_nvidia_smi(
+                "NVIDIA GeForce RTX 3060, 12288, 12000\nNVIDIA GeForce RTX 4090, 24564, 24000",
+            ),
+        };
         assert!(hw.best_device().unwrap().name.contains("4090"));
         assert_eq!(hw.label(), "nvidia/nvidia-geforce-rtx-4090");
-        let cpu = HardwareProfile { devices: vec![], ..hw };
+        let cpu = HardwareProfile {
+            devices: vec![],
+            ..hw
+        };
         assert_eq!(cpu.label(), "cpu/8c");
     }
 }

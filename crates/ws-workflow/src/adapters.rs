@@ -40,7 +40,11 @@ pub fn check(a: &Adapter, base: &BaseInfo) -> Result<(), Incompatible> {
     if a.base != base.root {
         return Err(Incompatible::WrongBase);
     }
-    let unknown: Vec<String> = a.target_modules.difference(&base.modules).cloned().collect();
+    let unknown: Vec<String> = a
+        .target_modules
+        .difference(&base.modules)
+        .cloned()
+        .collect();
     if !unknown.is_empty() {
         return Err(Incompatible::UnknownModules(unknown));
     }
@@ -61,7 +65,14 @@ pub struct AdapterCache {
 
 impl AdapterCache {
     pub fn new(base: BaseInfo, budget: u64) -> Self {
-        AdapterCache { base, budget, used: 0, tick: 0, loaded: BTreeMap::new(), active: None }
+        AdapterCache {
+            base,
+            budget,
+            used: 0,
+            tick: 0,
+            loaded: BTreeMap::new(),
+            active: None,
+        }
     }
 
     pub fn active(&self) -> Option<&str> {
@@ -90,8 +101,15 @@ impl AdapterCache {
         }
         let mut evicted = Vec::new();
         while self.used + a.bytes > self.budget {
-            let victim = self.loaded.iter().filter(|(id, _)| self.active.as_deref() != Some(id.as_str())).min_by_key(|(_, (_, t))| *t).map(|(id, _)| id.clone());
-            let Some(v) = victim else { return Err(Incompatible::TooLarge(a.bytes, self.budget - self.used)) };
+            let victim = self
+                .loaded
+                .iter()
+                .filter(|(id, _)| self.active.as_deref() != Some(id.as_str()))
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(id, _)| id.clone());
+            let Some(v) = victim else {
+                return Err(Incompatible::TooLarge(a.bytes, self.budget - self.used));
+            };
             let (ad, _) = self.loaded.remove(&v).expect("victim loaded");
             self.used -= ad.bytes;
             evicted.push(v);
@@ -108,21 +126,61 @@ mod tests {
     use super::*;
 
     fn base() -> BaseInfo {
-        BaseInfo { root: ObjectId::of(b"base"), modules: ["q_proj", "k_proj", "v_proj", "o_proj"].iter().map(|s| s.to_string()).collect(), max_rank: 64 }
+        BaseInfo {
+            root: ObjectId::of(b"base"),
+            modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            max_rank: 64,
+        }
     }
 
     fn adapter(id: &str, mb: u64) -> Adapter {
-        Adapter { id: id.into(), base: ObjectId::of(b"base"), rank: 16, target_modules: ["q_proj", "v_proj"].iter().map(|s| s.to_string()).collect(), bytes: mb << 20 }
+        Adapter {
+            id: id.into(),
+            base: ObjectId::of(b"base"),
+            rank: 16,
+            target_modules: ["q_proj", "v_proj"].iter().map(|s| s.to_string()).collect(),
+            bytes: mb << 20,
+        }
     }
 
     #[test]
     fn compatibility_rules() {
         let b = base();
         assert!(check(&adapter("ok", 10), &b).is_ok());
-        assert_eq!(check(&Adapter { base: ObjectId::of(b"other"), ..adapter("x", 1) }, &b), Err(Incompatible::WrongBase));
-        let bad_modules = Adapter { target_modules: ["q_proj", "gate_proj"].iter().map(|s| s.to_string()).collect(), ..adapter("x", 1) };
-        assert_eq!(check(&bad_modules, &b), Err(Incompatible::UnknownModules(vec!["gate_proj".into()])));
-        assert_eq!(check(&Adapter { rank: 128, ..adapter("x", 1) }, &b), Err(Incompatible::RankTooHigh(128, 64)));
+        assert_eq!(
+            check(
+                &Adapter {
+                    base: ObjectId::of(b"other"),
+                    ..adapter("x", 1)
+                },
+                &b
+            ),
+            Err(Incompatible::WrongBase)
+        );
+        let bad_modules = Adapter {
+            target_modules: ["q_proj", "gate_proj"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ..adapter("x", 1)
+        };
+        assert_eq!(
+            check(&bad_modules, &b),
+            Err(Incompatible::UnknownModules(vec!["gate_proj".into()]))
+        );
+        assert_eq!(
+            check(
+                &Adapter {
+                    rank: 128,
+                    ..adapter("x", 1)
+                },
+                &b
+            ),
+            Err(Incompatible::RankTooHigh(128, 64))
+        );
     }
 
     #[test]
@@ -131,7 +189,11 @@ mod tests {
         let (a, b, d) = (adapter("sql", 40), adapter("code", 40), adapter("chat", 40));
         assert_eq!(c.activate(&a).unwrap(), (vec![], true));
         assert_eq!(c.activate(&b).unwrap(), (vec![], true));
-        assert_eq!(c.activate(&a).unwrap(), (vec![], false), "already resident: a free switch");
+        assert_eq!(
+            c.activate(&a).unwrap(),
+            (vec![], false),
+            "already resident: a free switch"
+        );
         assert_eq!(c.active(), Some("sql"));
         // the third does not fit: the least recently used *inactive* one goes
         let (ev, loaded) = c.activate(&d).unwrap();
@@ -139,7 +201,16 @@ mod tests {
         assert_eq!(ev, vec!["code".to_string()]);
         assert_eq!(c.loaded(), vec!["chat", "sql"]);
         assert!(c.used_bytes() <= 100 << 20);
-        assert_eq!(c.activate(&adapter("huge", 500)), Err(Incompatible::TooLarge(500 << 20, 100 << 20)));
-        assert!(c.activate(&Adapter { base: ObjectId::of(b"zzz"), ..adapter("alien", 1) }).is_err());
+        assert_eq!(
+            c.activate(&adapter("huge", 500)),
+            Err(Incompatible::TooLarge(500 << 20, 100 << 20))
+        );
+        assert!(
+            c.activate(&Adapter {
+                base: ObjectId::of(b"zzz"),
+                ..adapter("alien", 1)
+            })
+            .is_err()
+        );
     }
 }

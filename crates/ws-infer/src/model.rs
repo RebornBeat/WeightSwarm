@@ -80,7 +80,9 @@ impl ModelSpec {
             None => self.params,
             Some(m) => {
                 let shared = self.params as f64 * (1.0 - m.expert_fraction);
-                let routed = self.params as f64 * m.expert_fraction * (m.active_per_token as f64 / m.experts.max(1) as f64);
+                let routed = self.params as f64
+                    * m.expert_fraction
+                    * (m.active_per_token as f64 / m.experts.max(1) as f64);
                 (shared + routed) as u64
             }
         }
@@ -110,9 +112,27 @@ mod tests {
             head_dim: 128,
             moe: None,
             variants: vec![
-                Variant { name: "f16".into(), format: Format::F16, bytes: 14_000_000_000, quality: 1.0, backends: vec![Backend::Vllm, Backend::LlamaCpp] },
-                Variant { name: "q8_0".into(), format: Format::Q8_0, bytes: 7_400_000_000, quality: 0.995, backends: vec![Backend::LlamaCpp] },
-                Variant { name: "q4_0".into(), format: Format::Q4_0, bytes: 3_950_000_000, quality: 0.95, backends: vec![Backend::LlamaCpp] },
+                Variant {
+                    name: "f16".into(),
+                    format: Format::F16,
+                    bytes: 14_000_000_000,
+                    quality: 1.0,
+                    backends: vec![Backend::Vllm, Backend::LlamaCpp],
+                },
+                Variant {
+                    name: "q8_0".into(),
+                    format: Format::Q8_0,
+                    bytes: 7_400_000_000,
+                    quality: 0.995,
+                    backends: vec![Backend::LlamaCpp],
+                },
+                Variant {
+                    name: "q4_0".into(),
+                    format: Format::Q4_0,
+                    bytes: 3_950_000_000,
+                    quality: 0.95,
+                    backends: vec![Backend::LlamaCpp],
+                },
             ],
         }
     }
@@ -126,7 +146,14 @@ mod tests {
 
     #[test]
     fn moe_reads_only_the_active_fraction() {
-        let m = ModelSpec { moe: Some(MoeSpec { experts: 64, active_per_token: 8, expert_fraction: 0.9 }), ..dense_7b() };
+        let m = ModelSpec {
+            moe: Some(MoeSpec {
+                experts: 64,
+                active_per_token: 8,
+                expert_fraction: 0.9,
+            }),
+            ..dense_7b()
+        };
         // 10% shared + 90% × 8/64 routed = 0.2125 of the weights
         let frac = m.active_params() as f64 / m.params as f64;
         assert!((frac - 0.2125).abs() < 1e-9, "{frac}");

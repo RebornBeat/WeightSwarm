@@ -12,7 +12,10 @@ pub struct TransitionModel {
 
 impl TransitionModel {
     pub fn new(decay: f64) -> Self {
-        TransitionModel { counts: HashMap::new(), decay: decay.clamp(0.0, 1.0) }
+        TransitionModel {
+            counts: HashMap::new(),
+            decay: decay.clamp(0.0, 1.0),
+        }
     }
 
     pub fn observe(&mut self, from: &str, to: &str) {
@@ -27,7 +30,9 @@ impl TransitionModel {
     /// observation weight is returned so callers can tell confidence from a
     /// guess made on two data points.
     pub fn predict(&self, from: &str) -> (Vec<(String, f64)>, f64) {
-        let Some(row) = self.counts.get(from) else { return (Vec::new(), 0.0) };
+        let Some(row) = self.counts.get(from) else {
+            return (Vec::new(), 0.0);
+        };
         let total: f64 = row.values().sum();
         if total <= 0.0 {
             return (Vec::new(), 0.0);
@@ -103,13 +108,51 @@ mod tests {
 
     #[test]
     fn prewarm_needs_confidence_room_and_a_favourable_bet() {
-        let base = Prewarm { load_s: 20.0, slack_s: 60.0, memory_fits: true, waste_weight: 0.5 };
+        let base = Prewarm {
+            load_s: 20.0,
+            slack_s: 60.0,
+            memory_fits: true,
+            waste_weight: 0.5,
+        };
         assert!(should_prewarm(0.9, 20.0, &base));
-        assert!(!should_prewarm(0.9, 2.0, &base), "two observations are not evidence");
-        assert!(!should_prewarm(0.9, 20.0, &Prewarm { memory_fits: false, ..base }), "never evict useful work for a guess");
-        assert!(!should_prewarm(0.2, 20.0, &base), "low odds do not repay a 20 s load");
-        assert!(should_prewarm(0.2, 20.0, &Prewarm { waste_weight: 0.05, ..base }), "cheap speculation is fine at low odds");
+        assert!(
+            !should_prewarm(0.9, 2.0, &base),
+            "two observations are not evidence"
+        );
+        assert!(
+            !should_prewarm(
+                0.9,
+                20.0,
+                &Prewarm {
+                    memory_fits: false,
+                    ..base
+                }
+            ),
+            "never evict useful work for a guess"
+        );
+        assert!(
+            !should_prewarm(0.2, 20.0, &base),
+            "low odds do not repay a 20 s load"
+        );
+        assert!(
+            should_prewarm(
+                0.2,
+                20.0,
+                &Prewarm {
+                    waste_weight: 0.05,
+                    ..base
+                }
+            ),
+            "cheap speculation is fine at low odds"
+        );
         // no slack means preparing can hide nothing
-        assert!(!should_prewarm(0.9, 20.0, &Prewarm { slack_s: 0.0, ..base }));
+        assert!(!should_prewarm(
+            0.9,
+            20.0,
+            &Prewarm {
+                slack_s: 0.0,
+                ..base
+            }
+        ));
     }
 }

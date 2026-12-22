@@ -18,7 +18,13 @@ pub struct AdaptiveGamma {
 
 impl AdaptiveGamma {
     pub fn new(max_gamma: usize, prior_alpha: f64, draft_s: f64) -> Self {
-        AdaptiveGamma { pos_alpha: vec![prior_alpha; max_gamma], attempts: vec![0.0; max_gamma], rate: 0.03, draft_s, max_gamma }
+        AdaptiveGamma {
+            pos_alpha: vec![prior_alpha; max_gamma],
+            attempts: vec![0.0; max_gamma],
+            rate: 0.03,
+            draft_s,
+            max_gamma,
+        }
     }
 
     /// Records one verification round: `proposed` draft tokens, `accepted` of
@@ -92,15 +98,36 @@ impl AdaptiveGamma {
     /// per-position acceptance.
     pub fn as_method(&self, name: &str, memory_bytes: u64, exact: bool) -> Method {
         let seen: f64 = self.attempts.iter().sum();
-        let alpha = if seen > 0.0 { self.pos_alpha.iter().zip(&self.attempts).map(|(a, n)| a * n).sum::<f64>() / seen } else { self.pos_alpha[0] };
-        Method { name: name.into(), draft_s: self.draft_s, memory_bytes, alpha, exact }
+        let alpha = if seen > 0.0 {
+            self.pos_alpha
+                .iter()
+                .zip(&self.attempts)
+                .map(|(a, n)| a * n)
+                .sum::<f64>()
+                / seen
+        } else {
+            self.pos_alpha[0]
+        };
+        Method {
+            name: name.into(),
+            draft_s: self.draft_s,
+            memory_bytes,
+            alpha,
+            exact,
+        }
     }
 }
 
 /// Sanity: for a constant-α workload the adaptive controller must agree with
 /// the closed-form optimum.
 pub fn closed_form_gamma(alpha: f64, draft_s: f64, t: &Target, max_gamma: usize) -> usize {
-    let m = Method { name: "x".into(), draft_s, memory_bytes: 0, alpha, exact: true };
+    let m = Method {
+        name: "x".into(),
+        draft_s,
+        memory_bytes: 0,
+        alpha,
+        exact: true,
+    };
     let mut best = (0usize, 1.0 / t.step_s);
     for g in 1..=max_gamma {
         let tps = tokens_per_s(&m, t, g);
@@ -117,7 +144,10 @@ mod tests {
     use ws_telemetry::stats::Rng;
 
     fn target() -> Target {
-        Target { step_s: 0.025, verify_slope: 0.05 }
+        Target {
+            step_s: 0.025,
+            verify_slope: 0.05,
+        }
     }
 
     fn feed(a: &mut AdaptiveGamma, alpha: f64, rounds: usize, seed: u64) {
@@ -139,7 +169,10 @@ mod tests {
             feed(&mut a, alpha, 4000, 3);
             let got = a.choose(&target());
             let want = closed_form_gamma(alpha, 0.002, &target(), 10);
-            assert!(got.abs_diff(want) <= 1, "α={alpha}: adaptive {got} vs closed-form {want}");
+            assert!(
+                got.abs_diff(want) <= 1,
+                "α={alpha}: adaptive {got} vs closed-form {want}"
+            );
         }
     }
 
@@ -147,7 +180,11 @@ mod tests {
     fn backs_off_to_no_speculation_when_drafts_keep_failing() {
         let mut a = AdaptiveGamma::new(8, 0.8, 0.010); // optimistic prior, costly drafter
         feed(&mut a, 0.05, 2000, 4);
-        assert_eq!(a.choose(&target()), 0, "should stop drafting when it only costs time");
+        assert_eq!(
+            a.choose(&target()),
+            0,
+            "should stop drafting when it only costs time"
+        );
     }
 
     #[test]

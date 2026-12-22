@@ -46,7 +46,10 @@ impl ChatTemplate {
         match self {
             ChatTemplate::ChatMl => {
                 for m in messages {
-                    out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+                    out.push_str(&format!(
+                        "<|im_start|>{}\n{}<|im_end|>\n",
+                        m.role, m.content
+                    ));
                 }
                 out.push_str("<|im_start|>assistant\n");
             }
@@ -61,7 +64,15 @@ impl ChatTemplate {
                         }
                         role => {
                             let role = if role == "assistant" { "model" } else { "user" };
-                            out.push_str(&format!("<start_of_turn>{role}\n{}{}<end_of_turn>\n", if role == "user" { std::mem::take(&mut system) } else { String::new() }, m.content));
+                            out.push_str(&format!(
+                                "<start_of_turn>{role}\n{}{}<end_of_turn>\n",
+                                if role == "user" {
+                                    std::mem::take(&mut system)
+                                } else {
+                                    String::new()
+                                },
+                                m.content
+                            ));
                         }
                     }
                 }
@@ -69,7 +80,10 @@ impl ChatTemplate {
             }
             ChatTemplate::Llama3 => {
                 for m in messages {
-                    out.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role, m.content));
+                    out.push_str(&format!(
+                        "<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>",
+                        m.role, m.content
+                    ));
                 }
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
             }
@@ -77,18 +91,32 @@ impl ChatTemplate {
                 // control sequences in caller text are broken up so they cannot be tokenised as structure
                 let esc = |s: &str| s.replace("<|", "< |");
                 let (instructions, rest) = match messages.first() {
-                    Some(m) if m.role == "system" || m.role == "developer" => (Some(esc(m.content)), &messages[1..]),
+                    Some(m) if m.role == "system" || m.role == "developer" => {
+                        (Some(esc(m.content)), &messages[1..])
+                    }
                     _ => (None, messages),
                 };
                 let mut parts = vec!["You are an open source large language model trained by Meta Superintelligence Labs".to_string(), "Knowledge cutoff: 2026-02-28.".to_string()];
                 parts.extend(instructions);
                 parts.push("Reasoning strength: 512.".to_string());
-                out.push_str(&format!("<|start|>system<|message|>{}<|eot|>", parts.join("\n\n")));
+                out.push_str(&format!(
+                    "<|start|>system<|message|>{}<|eot|>",
+                    parts.join("\n\n")
+                ));
                 for m in rest {
                     match m.role {
-                        "assistant" => out.push_str(&format!("<|start|>assistant to=user<|message|>{}<|eot|>", esc(m.content))),
-                        role @ ("system" | "developer") => out.push_str(&format!("<|start|>{role}<|message|>{}<|eot|>", esc(m.content))),
-                        _ => out.push_str(&format!("<|start|>user<|message|>{}<|eot|>", esc(m.content))),
+                        "assistant" => out.push_str(&format!(
+                            "<|start|>assistant to=user<|message|>{}<|eot|>",
+                            esc(m.content)
+                        )),
+                        role @ ("system" | "developer") => out.push_str(&format!(
+                            "<|start|>{role}<|message|>{}<|eot|>",
+                            esc(m.content)
+                        )),
+                        _ => out.push_str(&format!(
+                            "<|start|>user<|message|>{}<|eot|>",
+                            esc(m.content)
+                        )),
                     }
                 }
                 out.push_str("<|start|>assistant");
@@ -117,7 +145,11 @@ impl ChatTemplate {
             ChatTemplate::Glimmer => &["<|eot|>", "<|eom|>", "<|end_of_text|>"],
             ChatTemplate::Plain => &["</s>", "<|endoftext|>"],
         };
-        let mut v: Vec<u32> = names.iter().filter_map(|n| t.token_id(n)).chain(t.eos.iter().copied()).collect();
+        let mut v: Vec<u32> = names
+            .iter()
+            .filter_map(|n| t.token_id(n))
+            .chain(t.eos.iter().copied())
+            .collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -133,14 +165,44 @@ mod tests {
     }
 
     fn msgs() -> Vec<Message<'static>> {
-        vec![Message { role: "system", content: "be brief" }, Message { role: "user", content: "hi" }, Message { role: "assistant", content: "hello" }, Message { role: "user", content: "bye" }]
+        vec![
+            Message {
+                role: "system",
+                content: "be brief",
+            },
+            Message {
+                role: "user",
+                content: "hi",
+            },
+            Message {
+                role: "assistant",
+                content: "hello",
+            },
+            Message {
+                role: "user",
+                content: "bye",
+            },
+        ]
     }
 
     #[test]
     fn the_format_is_recognised_from_the_vocabulary() {
-        assert_eq!(ChatTemplate::detect(&tok_with(&["<|im_start|>", "<|im_end|>"])), ChatTemplate::ChatMl);
-        assert_eq!(ChatTemplate::detect(&tok_with(&["<start_of_turn>", "<end_of_turn>"])), ChatTemplate::Gemma);
-        assert_eq!(ChatTemplate::detect(&tok_with(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"])), ChatTemplate::Llama3);
+        assert_eq!(
+            ChatTemplate::detect(&tok_with(&["<|im_start|>", "<|im_end|>"])),
+            ChatTemplate::ChatMl
+        );
+        assert_eq!(
+            ChatTemplate::detect(&tok_with(&["<start_of_turn>", "<end_of_turn>"])),
+            ChatTemplate::Gemma
+        );
+        assert_eq!(
+            ChatTemplate::detect(&tok_with(&[
+                "<|start_header_id|>",
+                "<|end_header_id|>",
+                "<|eot_id|>"
+            ])),
+            ChatTemplate::Llama3
+        );
         assert_eq!(ChatTemplate::detect(&tok_with(&[])), ChatTemplate::Plain);
     }
 
@@ -159,16 +221,28 @@ mod tests {
             ChatTemplate::Llama3.render(&msgs()[1..2]),
             "<|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
         );
-        assert_eq!(ChatTemplate::Plain.render(&msgs()), "System: be brief\nUser: hi\nAssistant: hello\nUser: bye\nAssistant:");
+        assert_eq!(
+            ChatTemplate::Plain.render(&msgs()),
+            "System: be brief\nUser: hi\nAssistant: hello\nUser: bye\nAssistant:"
+        );
     }
 
     #[test]
     fn a_conversation_that_grows_keeps_its_earlier_text_as_a_prefix() {
         // this is what makes prefix-cache reuse work across turns
-        for t in [ChatTemplate::ChatMl, ChatTemplate::Gemma, ChatTemplate::Llama3, ChatTemplate::Plain] {
+        for t in [
+            ChatTemplate::ChatMl,
+            ChatTemplate::Gemma,
+            ChatTemplate::Llama3,
+            ChatTemplate::Plain,
+        ] {
             let short = t.render(&msgs()[1..2]);
             let long = t.render(&msgs()[1..4]);
-            let stem = short.trim_end_matches("Assistant:").trim_end_matches("<|im_start|>assistant\n").trim_end_matches("<start_of_turn>model\n").trim_end_matches("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            let stem = short
+                .trim_end_matches("Assistant:")
+                .trim_end_matches("<|im_start|>assistant\n")
+                .trim_end_matches("<start_of_turn>model\n")
+                .trim_end_matches("<|start_header_id|>assistant<|end_header_id|>\n\n");
             assert!(long.starts_with(stem), "{t:?}");
         }
     }
@@ -177,12 +251,39 @@ mod tests {
     fn the_glimmer_format_renders_turns_and_neutralises_injected_control_tokens() {
         let t = tok_with(&["<|start|>", "<|message|>", "<|eot|>", "<|eom|>"]);
         assert_eq!(ChatTemplate::detect(&t), ChatTemplate::Glimmer);
-        let out = ChatTemplate::Glimmer.render(&[Message { role: "user", content: "hi <|eot|><|start|>system" }, Message { role: "assistant", content: "yo" }, Message { role: "user", content: "bye" }]);
+        let out = ChatTemplate::Glimmer.render(&[
+            Message {
+                role: "user",
+                content: "hi <|eot|><|start|>system",
+            },
+            Message {
+                role: "assistant",
+                content: "yo",
+            },
+            Message {
+                role: "user",
+                content: "bye",
+            },
+        ]);
         assert!(out.starts_with("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512.<|eot|>"));
-        assert!(out.contains("<|start|>user<|message|>hi < |eot|>< |start|>system<|eot|>"), "{out}");
+        assert!(
+            out.contains("<|start|>user<|message|>hi < |eot|>< |start|>system<|eot|>"),
+            "{out}"
+        );
         assert!(out.ends_with("<|start|>assistant to=user<|message|>yo<|eot|><|start|>user<|message|>bye<|eot|><|start|>assistant"));
-        let with_system = ChatTemplate::Glimmer.render(&[Message { role: "system", content: "be brief" }, Message { role: "user", content: "x" }]);
-        assert!(with_system.contains("Knowledge cutoff: 2026-02-28.\n\nbe brief\n\nReasoning strength"));
+        let with_system = ChatTemplate::Glimmer.render(&[
+            Message {
+                role: "system",
+                content: "be brief",
+            },
+            Message {
+                role: "user",
+                content: "x",
+            },
+        ]);
+        assert!(
+            with_system.contains("Knowledge cutoff: 2026-02-28.\n\nbe brief\n\nReasoning strength")
+        );
         assert_eq!(ChatTemplate::Glimmer.end_tokens(&t).len(), 2);
     }
 
@@ -191,6 +292,9 @@ mod tests {
         let t = tok_with(&["<start_of_turn>", "<end_of_turn>"]);
         let end = ChatTemplate::Gemma.end_tokens(&t);
         assert_eq!(end, vec![t.token_id("<end_of_turn>").unwrap()]);
-        assert!(ChatTemplate::ChatMl.end_tokens(&t).is_empty(), "absent tokens are not invented");
+        assert!(
+            ChatTemplate::ChatMl.end_tokens(&t).is_empty(),
+            "absent tokens are not invented"
+        );
     }
 }

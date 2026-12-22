@@ -11,7 +11,10 @@
 pub mod planes;
 pub mod rans;
 
-pub use planes::{Dtype, compress_tensor, decompress_tensor, decompress_tensor_limited, delta_apply, delta_apply_limited, delta_compress};
+pub use planes::{
+    Dtype, compress_tensor, decompress_tensor, decompress_tensor_limited, delta_apply,
+    delta_apply_limited, delta_compress,
+};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

@@ -24,11 +24,15 @@ impl PublicKey {
         hex::encode(self.0)
     }
     pub fn from_hex(s: &str) -> Result<Self> {
-        let raw = hex::decode(s.trim()).map_err(|e| Error::Signature(format!("bad public key: {e}")))?;
-        Ok(PublicKey(raw.try_into().map_err(|_| Error::Signature("public key must be 32 bytes".into()))?))
+        let raw =
+            hex::decode(s.trim()).map_err(|e| Error::Signature(format!("bad public key: {e}")))?;
+        Ok(PublicKey(raw.try_into().map_err(|_| {
+            Error::Signature("public key must be 32 bytes".into())
+        })?))
     }
     fn verifying(&self) -> Result<VerifyingKey> {
-        VerifyingKey::from_bytes(&self.0).map_err(|e| Error::Signature(format!("invalid public key: {e}")))
+        VerifyingKey::from_bytes(&self.0)
+            .map_err(|e| Error::Signature(format!("invalid public key: {e}")))
     }
 }
 
@@ -51,13 +55,20 @@ pub struct Keypair {
 
 impl Keypair {
     pub fn generate() -> Self {
-        Keypair { signing: SigningKey::generate(&mut OsRng) }
+        Keypair {
+            signing: SigningKey::generate(&mut OsRng),
+        }
     }
 
     pub fn from_secret_hex(s: &str) -> Result<Self> {
-        let raw = hex::decode(s.trim()).map_err(|e| Error::Signature(format!("bad secret key: {e}")))?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| Error::Signature("secret key must be 32 bytes".into()))?;
-        Ok(Keypair { signing: SigningKey::from_bytes(&arr) })
+        let raw =
+            hex::decode(s.trim()).map_err(|e| Error::Signature(format!("bad secret key: {e}")))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| Error::Signature("secret key must be 32 bytes".into()))?;
+        Ok(Keypair {
+            signing: SigningKey::from_bytes(&arr),
+        })
     }
 
     pub fn secret_hex(&self) -> String {
@@ -94,16 +105,27 @@ fn signed_message(domain: &[u8], root: &ObjectId) -> Vec<u8> {
 /// domain per document type so signatures cannot be replayed across types).
 pub fn sign_digest(key: &Keypair, domain: &[u8], digest: &ObjectId) -> SignatureEntry {
     let sig = key.signing.sign(&signed_message(domain, digest));
-    SignatureEntry { key: key.public(), signature: hex::encode(sig.to_bytes()) }
+    SignatureEntry {
+        key: key.public(),
+        signature: hex::encode(sig.to_bytes()),
+    }
 }
 
 /// The distinct keys among `entries` that validly signed `digest` under `domain`.
-pub fn valid_signers_of(domain: &[u8], digest: &ObjectId, entries: &[SignatureEntry]) -> BTreeSet<PublicKey> {
+pub fn valid_signers_of(
+    domain: &[u8],
+    digest: &ObjectId,
+    entries: &[SignatureEntry],
+) -> BTreeSet<PublicKey> {
     let msg = signed_message(domain, digest);
     let mut out = BTreeSet::new();
     for entry in entries {
-        let Ok(raw) = hex::decode(&entry.signature) else { continue };
-        let Ok(arr) = <[u8; 64]>::try_from(raw) else { continue };
+        let Ok(raw) = hex::decode(&entry.signature) else {
+            continue;
+        };
+        let Ok(arr) = <[u8; 64]>::try_from(raw) else {
+            continue;
+        };
         let sig = Signature::from_bytes(&arr);
         if let Ok(vk) = entry.key.verifying()
             && vk.verify(&msg, &sig).is_ok()
@@ -116,7 +138,10 @@ pub fn valid_signers_of(domain: &[u8], digest: &ObjectId, entries: &[SignatureEn
 
 impl Envelope {
     pub fn unsigned(manifest: Manifest) -> Self {
-        Envelope { manifest, signatures: Vec::new() }
+        Envelope {
+            manifest,
+            signatures: Vec::new(),
+        }
     }
 
     pub fn root_id(&self) -> Result<ObjectId> {
@@ -135,11 +160,19 @@ impl Envelope {
     /// Returns the set of distinct keys with a valid signature over this
     /// manifest, regardless of trust.
     pub fn valid_signers(&self) -> Result<BTreeSet<PublicKey>> {
-        Ok(valid_signers_of(SIG_DOMAIN, &self.root_id()?, &self.signatures))
+        Ok(valid_signers_of(
+            SIG_DOMAIN,
+            &self.root_id()?,
+            &self.signatures,
+        ))
     }
 
     /// Succeeds when at least `threshold` distinct keys from `trusted` signed.
-    pub fn verify_trusted(&self, trusted: &[PublicKey], threshold: usize) -> Result<Vec<PublicKey>> {
+    pub fn verify_trusted(
+        &self,
+        trusted: &[PublicKey],
+        threshold: usize,
+    ) -> Result<Vec<PublicKey>> {
         let valid = self.valid_signers()?;
         let good: Vec<PublicKey> = valid.into_iter().filter(|k| trusted.contains(k)).collect();
         if threshold == 0 || good.len() < threshold {
@@ -186,7 +219,11 @@ mod tests {
                 metadata: Default::default(),
             }],
             tensors: vec![],
-            provenance: Provenance { source: None, tool: "t".into(), created_unix: 0 },
+            provenance: Provenance {
+                source: None,
+                tool: "t".into(),
+                created_unix: 0,
+            },
         }
     }
 
@@ -224,7 +261,12 @@ mod tests {
         env.sign(&a).unwrap();
         assert!(env.verify_trusted(&[a.public(), b.public()], 2).is_err());
         env.sign(&b).unwrap();
-        assert_eq!(env.verify_trusted(&[a.public(), b.public()], 2).unwrap().len(), 2);
+        assert_eq!(
+            env.verify_trusted(&[a.public(), b.public()], 2)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

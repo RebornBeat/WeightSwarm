@@ -83,14 +83,24 @@ fn pad_to(n: u64, align: u64) -> u64 {
 /// Writes a pack from experts supplied in any order. Returns the entries.
 pub fn write_pack(path: &Path, align: u64, mut experts: Vec<ExpertSource>) -> Result<Vec<Entry>> {
     if !align.is_power_of_two() || align < 512 {
-        return Err(Error::Store(format!("alignment {align} must be a power of two ≥ 512")));
+        return Err(Error::Store(format!(
+            "alignment {align} must be a power of two ≥ 512"
+        )));
     }
     experts.sort_by_key(|e| e.key);
     if experts.windows(2).any(|w| w[0].key == w[1].key) {
         return Err(Error::Store("duplicate expert in pack".into()));
     }
-    let layers = experts.iter().map(|e| e.key.layer as u32 + 1).max().unwrap_or(0);
-    let n_experts = experts.iter().map(|e| e.key.expert as u32 + 1).max().unwrap_or(0);
+    let layers = experts
+        .iter()
+        .map(|e| e.key.layer as u32 + 1)
+        .max()
+        .unwrap_or(0);
+    let n_experts = experts
+        .iter()
+        .map(|e| e.key.expert as u32 + 1)
+        .max()
+        .unwrap_or(0);
 
     // payloads first (offsets depend on header size, which depends on the index)
     let mut payloads: Vec<(Vec<u8>, Vec<Part>)> = Vec::new();
@@ -98,7 +108,14 @@ pub fn write_pack(path: &Path, align: u64, mut experts: Vec<ExpertSource>) -> Re
         let mut buf = Vec::new();
         let mut parts = Vec::new();
         for p in &e.parts {
-            parts.push(Part { role: p.role, tensor: p.tensor.clone(), dtype: p.dtype.clone(), shape: p.shape.clone(), offset: buf.len() as u64, len: p.bytes.len() as u64 });
+            parts.push(Part {
+                role: p.role,
+                tensor: p.tensor.clone(),
+                dtype: p.dtype.clone(),
+                shape: p.shape.clone(),
+                offset: buf.len() as u64,
+                len: p.bytes.len() as u64,
+            });
             buf.extend_from_slice(&p.bytes);
         }
         payloads.push((buf, parts));
@@ -110,10 +127,22 @@ pub fn write_pack(path: &Path, align: u64, mut experts: Vec<ExpertSource>) -> Re
         let mut entries = Vec::with_capacity(experts.len());
         for (e, (buf, parts)) in experts.iter().zip(&payloads) {
             let padded = pad_to(buf.len() as u64, align);
-            entries.push(Entry { key: e.key, offset, len: buf.len() as u64, padded_len: padded, digest: ObjectId::of(buf), parts: parts.clone() });
+            entries.push(Entry {
+                key: e.key,
+                offset,
+                len: buf.len() as u64,
+                padded_len: padded,
+                digest: ObjectId::of(buf),
+                parts: parts.clone(),
+            });
             offset += padded;
         }
-        let bytes = serde_json::to_vec(&Index { align, layers, experts: n_experts, entries: entries.clone() })?;
+        let bytes = serde_json::to_vec(&Index {
+            align,
+            layers,
+            experts: n_experts,
+            entries: entries.clone(),
+        })?;
         let needed = pad_to(16 + bytes.len() as u64, align);
         if needed == header_len {
             break (bytes, entries);
@@ -127,10 +156,17 @@ pub fn write_pack(path: &Path, align: u64, mut experts: Vec<ExpertSource>) -> Re
     f.write_all(&VERSION.to_le_bytes())?;
     f.write_all(&(index_bytes.len() as u64).to_le_bytes())?;
     f.write_all(&index_bytes)?;
-    f.write_all(&vec![0u8; (header_len - 16 - index_bytes.len() as u64) as usize])?;
+    f.write_all(&vec![
+        0u8;
+        (header_len - 16 - index_bytes.len() as u64) as usize
+    ])?;
     for (buf, _) in &payloads {
         f.write_all(buf)?;
-        f.write_all(&vec![0u8; (pad_to(buf.len() as u64, align) - buf.len() as u64) as usize])?;
+        f.write_all(&vec![
+            0u8;
+            (pad_to(buf.len() as u64, align) - buf.len() as u64)
+                as usize
+        ])?;
     }
     f.sync_all()?;
     drop(f);
@@ -220,7 +256,9 @@ impl PackReader {
         }
         let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
         if version != VERSION {
-            return Err(Error::Store(format!("unsupported ExpertPack version {version}")));
+            return Err(Error::Store(format!(
+                "unsupported ExpertPack version {version}"
+            )));
         }
         let ilen = u64::from_le_bytes(head[8..16].try_into().unwrap());
         if ilen > 1 << 30 {
@@ -231,12 +269,26 @@ impl PackReader {
         let index: Index = serde_json::from_slice(&buf)?;
         let size = file.metadata()?.len();
         for e in &index.entries {
-            if e.offset % index.align != 0 || e.offset + e.padded_len > size || e.len > e.padded_len {
-                return Err(Error::Store(format!("corrupt ExpertPack entry for {:?}", e.key)));
+            if e.offset % index.align != 0 || e.offset + e.padded_len > size || e.len > e.padded_len
+            {
+                return Err(Error::Store(format!(
+                    "corrupt ExpertPack entry for {:?}",
+                    e.key
+                )));
             }
         }
-        let by_key = index.entries.iter().enumerate().map(|(i, e)| (e.key, i)).collect();
-        Ok(PackReader { file, mode, index, by_key })
+        let by_key = index
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.key, i))
+            .collect();
+        Ok(PackReader {
+            file,
+            mode,
+            index,
+            by_key,
+        })
     }
 
     pub fn mode(&self) -> ReadMode {
@@ -261,34 +313,58 @@ impl PackReader {
     /// Reads one expert into `buf` (which must be at least `padded_len`
     /// bytes and aligned) and returns the payload slice, verified.
     pub fn read<'a>(&self, key: ExpertKey, buf: &'a mut AlignedBuf) -> Result<&'a [u8]> {
-        let e = self.entry(key).ok_or_else(|| Error::NotFound(format!("expert {key:?} is not in the pack")))?;
+        let e = self
+            .entry(key)
+            .ok_or_else(|| Error::NotFound(format!("expert {key:?} is not in the pack")))?;
         if (buf.len() as u64) < e.padded_len {
-            return Err(Error::Store(format!("buffer of {} bytes is smaller than the expert block ({})", buf.len(), e.padded_len)));
+            return Err(Error::Store(format!(
+                "buffer of {} bytes is smaller than the expert block ({})",
+                buf.len(),
+                e.padded_len
+            )));
         }
         let dst = &mut buf.as_mut_slice()[..e.padded_len as usize];
         self.file.read_exact_at(dst, e.offset)?;
         let payload = &buf.as_slice()[..e.len as usize];
         if ObjectId::of(payload) != e.digest {
-            return Err(Error::Integrity { id: e.digest, reason: format!("expert {key:?} block fails its digest") });
+            return Err(Error::Integrity {
+                id: e.digest,
+                reason: format!("expert {key:?} block fails its digest"),
+            });
         }
         Ok(payload)
     }
 
     /// A buffer large enough for any expert in this pack.
     pub fn buffer(&self) -> AlignedBuf {
-        let max = self.index.entries.iter().map(|e| e.padded_len).max().unwrap_or(self.index.align);
+        let max = self
+            .index
+            .entries
+            .iter()
+            .map(|e| e.padded_len)
+            .max()
+            .unwrap_or(self.index.align);
         AlignedBuf::new(max as usize, self.index.align as usize)
     }
 
     /// Splits a verified payload into its parts.
     pub fn parts<'a>(&self, key: ExpertKey, payload: &'a [u8]) -> Result<Vec<(&Part, &'a [u8])>> {
-        let e = self.entry(key).ok_or_else(|| Error::NotFound(format!("expert {key:?}")))?;
-        Ok(e.parts.iter().map(|p| (p, &payload[p.offset as usize..(p.offset + p.len) as usize])).collect())
+        let e = self
+            .entry(key)
+            .ok_or_else(|| Error::NotFound(format!("expert {key:?}")))?;
+        Ok(e.parts
+            .iter()
+            .map(|p| (p, &payload[p.offset as usize..(p.offset + p.len) as usize]))
+            .collect())
     }
 }
 
 fn open_direct(path: &Path) -> Option<File> {
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .ok()?;
     // Some filesystems accept the flag but fail the first aligned read.
     let mut probe = AlignedBuf::new(DEFAULT_ALIGN as usize, DEFAULT_ALIGN as usize);
     match f.read_at(&mut probe.as_mut_slice()[..DEFAULT_ALIGN as usize], 0) {
@@ -312,7 +388,10 @@ fn read_at_unaligned(file: &File, buf: &mut [u8], offset: u64, mode: ReadMode) -
             // a direct read at EOF may return short; only the covered range matters
             let mut got = 0;
             while got < want {
-                let n = file.read_at(&mut tmp.as_mut_slice()[got..(end - start) as usize], start + got as u64)?;
+                let n = file.read_at(
+                    &mut tmp.as_mut_slice()[got..(end - start) as usize],
+                    start + got as u64,
+                )?;
                 if n == 0 {
                     break;
                 }
@@ -343,7 +422,13 @@ mod tests {
                     parts: Role::ALL
                         .iter()
                         .enumerate()
-                        .map(|(i, r)| SourcePart { role: *r, tensor: format!("layers.{l}.experts.{e}.{i}"), dtype: "F16".to_string(), shape: vec![8, 8], bytes: random_bytes(5000 + 77 * i + e, seed + i as u64) })
+                        .map(|(i, r)| SourcePart {
+                            role: *r,
+                            tensor: format!("layers.{l}.experts.{e}.{i}"),
+                            dtype: "F16".to_string(),
+                            shape: vec![8, 8],
+                            bytes: random_bytes(5000 + 77 * i + e, seed + i as u64),
+                        })
                         .collect(),
                 });
             }
@@ -356,10 +441,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.expertpack");
         let src = sources(3, 5);
-        let expect: BTreeMap<ExpertKey, Vec<Vec<u8>>> = src.iter().map(|e| (e.key, e.parts.iter().map(|p| p.bytes.clone()).collect())).collect();
+        let expect: BTreeMap<ExpertKey, Vec<Vec<u8>>> = src
+            .iter()
+            .map(|e| (e.key, e.parts.iter().map(|p| p.bytes.clone()).collect()))
+            .collect();
         write_pack(&path, 4096, src).unwrap();
-        for reader in [PackReader::open(&path).unwrap(), PackReader::open_buffered(&path).unwrap()] {
-            assert_eq!((reader.layers(), reader.experts_per_layer(), reader.entries().len()), (3, 5, 15));
+        for reader in [
+            PackReader::open(&path).unwrap(),
+            PackReader::open_buffered(&path).unwrap(),
+        ] {
+            assert_eq!(
+                (
+                    reader.layers(),
+                    reader.experts_per_layer(),
+                    reader.entries().len()
+                ),
+                (3, 5, 15)
+            );
             let mut buf = reader.buffer();
             for (key, parts) in &expect {
                 let payload = reader.read(*key, &mut buf).unwrap().to_vec();
@@ -399,9 +497,18 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let r = PackReader::open_buffered(&path).unwrap();
         let mut buf = r.buffer();
-        assert!(matches!(r.read(ExpertKey::new(0, 1), &mut buf), Err(Error::Integrity { .. })));
-        assert!(r.read(ExpertKey::new(0, 0), &mut buf).is_ok(), "other experts are unaffected");
-        assert!(matches!(r.read(ExpertKey::new(9, 9), &mut buf), Err(Error::NotFound(_))));
+        assert!(matches!(
+            r.read(ExpertKey::new(0, 1), &mut buf),
+            Err(Error::Integrity { .. })
+        ));
+        assert!(
+            r.read(ExpertKey::new(0, 0), &mut buf).is_ok(),
+            "other experts are unaffected"
+        );
+        assert!(matches!(
+            r.read(ExpertKey::new(9, 9), &mut buf),
+            Err(Error::NotFound(_))
+        ));
         let mut tiny = AlignedBuf::new(512, 512);
         assert!(r.read(ExpertKey::new(0, 0), &mut tiny).is_err());
 

@@ -1,0 +1,16 @@
+[package]
+name = "ws-gpu"
+description = "GPU matrix products through wgpu (Vulkan, Metal, DX12): resident weights, WGSL kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+half = "2"
+libloading = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+thiserror.workspace = true
+tracing.workspace = true
+wgpu = { version = "25", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }

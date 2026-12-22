@@ -32,8 +32,16 @@ pub struct Calibration {
 fn evaluate(samples: &[Sample], costs: Costs, threshold: f64) -> Calibration {
     let n = samples.len() as f64;
     let esc = samples.iter().filter(|s| s.confidence < threshold).count() as f64;
-    let good = samples.iter().filter(|s| s.confidence < threshold || s.small_correct).count() as f64;
-    Calibration { threshold, escalation_rate: esc / n, quality: good / n, expected_cost: costs.small + costs.large * esc / n }
+    let good = samples
+        .iter()
+        .filter(|s| s.confidence < threshold || s.small_correct)
+        .count() as f64;
+    Calibration {
+        threshold,
+        escalation_rate: esc / n,
+        quality: good / n,
+        expected_cost: costs.small + costs.large * esc / n,
+    }
 }
 
 /// The cheapest threshold whose quality reaches `target_quality`. `None`
@@ -48,7 +56,15 @@ pub fn calibrate(samples: &[Sample], costs: Costs, target_quality: f64) -> Optio
     candidates.push(f64::INFINITY); // always escalate
     candidates.sort_by(f64::total_cmp);
     candidates.dedup();
-    candidates.iter().map(|t| evaluate(samples, costs, *t)).filter(|c| c.quality >= target_quality).min_by(|a, b| a.expected_cost.total_cmp(&b.expected_cost).then(a.threshold.total_cmp(&b.threshold)))
+    candidates
+        .iter()
+        .map(|t| evaluate(samples, costs, *t))
+        .filter(|c| c.quality >= target_quality)
+        .min_by(|a, b| {
+            a.expected_cost
+                .total_cmp(&b.expected_cost)
+                .then(a.threshold.total_cmp(&b.threshold))
+        })
 }
 
 /// A running cascade that re-checks its calibration as outcomes arrive.
@@ -62,7 +78,13 @@ pub struct Cascade {
 
 impl Cascade {
     pub fn new(costs: Costs, threshold: f64, target_quality: f64, window: usize) -> Self {
-        Cascade { costs, threshold, window: Default::default(), cap: window.max(20), target: target_quality }
+        Cascade {
+            costs,
+            threshold,
+            window: Default::default(),
+            cap: window.max(20),
+            target: target_quality,
+        }
     }
 
     pub fn should_escalate(&self, confidence: f64) -> bool {
@@ -97,12 +119,18 @@ mod tests {
         (0..n)
             .map(|_| {
                 let c = r.unit();
-                Sample { confidence: c, small_correct: r.unit() < 0.35 + 0.65 * c }
+                Sample {
+                    confidence: c,
+                    small_correct: r.unit() < 0.35 + 0.65 * c,
+                }
             })
             .collect()
     }
 
-    const COSTS: Costs = Costs { small: 1.0, large: 10.0 };
+    const COSTS: Costs = Costs {
+        small: 1.0,
+        large: 10.0,
+    };
 
     #[test]
     fn the_threshold_trades_cost_for_quality() {
@@ -133,7 +161,12 @@ mod tests {
     #[test]
     fn an_uninformative_confidence_is_no_better_than_always_escalating() {
         let mut r = Rng::new(3);
-        let d: Vec<Sample> = (0..4000).map(|_| Sample { confidence: r.unit(), small_correct: r.unit() < 0.5 }).collect();
+        let d: Vec<Sample> = (0..4000)
+            .map(|_| Sample {
+                confidence: r.unit(),
+                small_correct: r.unit() < 0.5,
+            })
+            .collect();
         let c = calibrate(&d, COSTS, 0.95).unwrap();
         // to reach 95% when confidence says nothing you must escalate ~90% of traffic
         assert!(c.escalation_rate > 0.85, "{c:?}");
@@ -150,7 +183,10 @@ mod tests {
         let mut r = Rng::new(6);
         for _ in 0..400 {
             let conf = r.unit();
-            c.observe(Sample { confidence: conf, small_correct: r.unit() < 0.1 + 0.6 * conf });
+            c.observe(Sample {
+                confidence: conf,
+                small_correct: r.unit() < 0.1 + 0.6 * conf,
+            });
         }
         assert!(c.threshold > healthy, "{} -> {}", healthy, c.threshold);
         assert!(c.should_escalate(c.threshold - 0.01) && !c.should_escalate(c.threshold + 0.01));

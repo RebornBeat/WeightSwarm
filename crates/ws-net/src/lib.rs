@@ -9,7 +9,9 @@ pub mod proto;
 pub use identity::{Identity, NodeId};
 pub use node::{Handler, Node, NodeConfig, Peer};
 pub use peers::{PeerBook, PeerStats};
-pub use proto::{Contact, PriorReply, ProviderKind, ProviderRecord, Request, Response, TelemetryReport};
+pub use proto::{
+    Contact, PriorReply, ProviderKind, ProviderRecord, Request, Response, TelemetryReport,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -18,7 +20,10 @@ pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not connect to {addr}: {reason}")]
-    Connect { addr: std::net::SocketAddr, reason: String },
+    Connect {
+        addr: std::net::SocketAddr,
+        reason: String,
+    },
     #[error("request timed out")]
     Timeout,
     #[error("protocol error: {0}")]

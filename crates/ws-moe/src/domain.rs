@@ -13,7 +13,11 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
         na += x * x;
         nb += y * y;
     }
-    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
 }
 
 pub struct Domains {
@@ -28,7 +32,15 @@ pub struct Domains {
 
 impl Domains {
     pub fn new(layers: usize, experts: usize, threshold: f64, max_domains: usize) -> Self {
-        Domains { layers, experts, threshold, max_domains, prototypes: Vec::new(), tables: Vec::new(), counts: Vec::new() }
+        Domains {
+            layers,
+            experts,
+            threshold,
+            max_domains,
+            prototypes: Vec::new(),
+            tables: Vec::new(),
+            counts: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -58,7 +70,11 @@ impl Domains {
 
     /// Best matching domain and its similarity, if any exist.
     pub fn classify(&self, sig: &[f64]) -> Option<(usize, f64)> {
-        self.prototypes.iter().enumerate().map(|(i, p)| (i, cosine(p, sig))).max_by(|a, b| a.1.total_cmp(&b.1))
+        self.prototypes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, cosine(p, sig)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// Learns from a finished prompt: assigns it to a domain (creating one
@@ -67,10 +83,15 @@ impl Domains {
     pub fn learn(&mut self, routes: &[Vec<usize>]) -> usize {
         let sig = self.signature(routes);
         let d = match self.classify(&sig) {
-            Some((i, sim)) if sim >= self.threshold || self.prototypes.len() >= self.max_domains => i,
+            Some((i, sim))
+                if sim >= self.threshold || self.prototypes.len() >= self.max_domains =>
+            {
+                i
+            }
             _ => {
                 self.prototypes.push(sig.clone());
-                self.tables.push(FrequencyModel::new(self.layers, self.experts, 0.999));
+                self.tables
+                    .push(FrequencyModel::new(self.layers, self.experts, 0.999));
                 self.counts.push(0);
                 self.prototypes.len() - 1
             }
@@ -104,8 +125,16 @@ mod tests {
             .map(|_| {
                 (0..60)
                     .map(|_| {
-                        let fav = if domain == 0 { 0..4 } else { (experts - 4)..experts };
-                        if rng.unit() < 0.85 { fav.start + rng.below(fav.len()) } else { rng.below(experts) }
+                        let fav = if domain == 0 {
+                            0..4
+                        } else {
+                            (experts - 4)..experts
+                        };
+                        if rng.unit() < 0.85 {
+                            fav.start + rng.below(fav.len())
+                        } else {
+                            rng.below(experts)
+                        }
                     })
                     .collect()
             })
@@ -127,7 +156,15 @@ mod tests {
             let sig = d.signature(&prompt(truth, &mut rng, layers, experts));
             let (found, sim) = d.classify(&sig).unwrap();
             // the same domain index must be consistent: domain of prompt 0 vs 1
-            let reference = d.classify(&d.signature(&prompt(truth, &mut Rng::new(77 + truth as u64), layers, experts))).unwrap().0;
+            let reference = d
+                .classify(&d.signature(&prompt(
+                    truth,
+                    &mut Rng::new(77 + truth as u64),
+                    layers,
+                    experts,
+                )))
+                .unwrap()
+                .0;
             if found == reference && sim > 0.6 {
                 right += 1;
             }
@@ -155,7 +192,10 @@ mod tests {
         let mass = |p: &[f64]| test[0].iter().map(|e| p[*e]).sum::<f64>() / test[0].len() as f64;
         let domain_mass = mass(&d.probs(dom, 0));
         let global_mass = mass(&global.probs(0));
-        assert!(domain_mass > global_mass * 1.5, "domain {domain_mass:.3} vs global {global_mass:.3}");
+        assert!(
+            domain_mass > global_mass * 1.5,
+            "domain {domain_mass:.3} vs global {global_mass:.3}"
+        );
     }
 
     #[test]
@@ -163,11 +203,16 @@ mod tests {
         let mut d = Domains::new(2, 8, 0.99, 3); // nearly everything looks "new"
         let mut rng = Rng::new(3);
         for _ in 0..30 {
-            let p: Vec<Vec<usize>> = (0..2).map(|_| (0..20).map(|_| rng.below(8)).collect()).collect();
+            let p: Vec<Vec<usize>> = (0..2)
+                .map(|_| (0..20).map(|_| rng.below(8)).collect())
+                .collect();
             d.learn(&p);
         }
         assert_eq!(d.len(), 3, "never exceeds the cap");
-        assert!(d.learn(&[vec![], vec![]]) < 3, "an empty prompt does not crash");
+        assert!(
+            d.learn(&[vec![], vec![]]) < 3,
+            "an empty prompt does not crash"
+        );
         assert!(Domains::new(2, 8, 0.5, 2).classify(&[0.0; 16]).is_none());
         assert!(Domains::new(1, 4, 0.5, 2).is_empty());
     }

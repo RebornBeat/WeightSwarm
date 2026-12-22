@@ -7,6 +7,8 @@ pub mod error;
 pub mod format;
 pub mod id;
 pub mod manifest;
+pub mod memtier;
+pub mod metrics;
 pub mod signing;
 
 pub use error::{Error, Result};

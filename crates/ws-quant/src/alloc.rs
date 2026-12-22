@@ -52,13 +52,23 @@ pub fn allocate(specs: &[TensorSpec], budget: u64) -> Result<Allocation, AllocEr
             return Err(AllocError::NoOptions(s.name.clone()));
         }
     }
-    let true_min: u64 = specs.iter().map(|s| s.options.iter().map(|o| o.bytes).min().unwrap()).sum();
+    let true_min: u64 = specs
+        .iter()
+        .map(|s| s.options.iter().map(|o| o.bytes).min().unwrap())
+        .sum();
     if true_min > budget {
-        return Err(AllocError::Infeasible { budget, minimum: true_min });
+        return Err(AllocError::Infeasible {
+            budget,
+            minimum: true_min,
+        });
     }
     let n = specs.len();
     if n == 0 {
-        return Ok(Allocation { choice: vec![], total_bytes: 0, total_error: 0.0 });
+        return Ok(Allocation {
+            choice: vec![],
+            total_bytes: 0,
+            total_error: 0.0,
+        });
     }
     let max_buckets = (MAX_CELLS / n).clamp(1, MAX_BUCKETS as usize) as u64;
     let unit = budget.div_ceil(max_buckets).max(1);
@@ -99,13 +109,27 @@ pub fn allocate(specs: &[TensorSpec], budget: u64) -> Result<Allocation, AllocEr
         // rounding made the table infeasible although real sizes fit: take
         // each tensor's smallest option, which is feasible by the check above
         for (t, s) in specs.iter().enumerate() {
-            choice[t] = (0..s.options.len()).min_by_key(|i| s.options[*i].bytes).unwrap();
+            choice[t] = (0..s.options.len())
+                .min_by_key(|i| s.options[*i].bytes)
+                .unwrap();
         }
     }
-    let total_bytes = specs.iter().zip(&choice).map(|(s, c)| s.options[*c].bytes).sum();
-    let total_error = specs.iter().zip(&choice).map(|(s, c)| s.options[*c].error).sum();
+    let total_bytes = specs
+        .iter()
+        .zip(&choice)
+        .map(|(s, c)| s.options[*c].bytes)
+        .sum();
+    let total_error = specs
+        .iter()
+        .zip(&choice)
+        .map(|(s, c)| s.options[*c].error)
+        .sum();
     debug_assert!(total_bytes <= budget);
-    Ok(Allocation { choice, total_bytes, total_error })
+    Ok(Allocation {
+        choice,
+        total_bytes,
+        total_error,
+    })
 }
 
 #[cfg(test)]
@@ -114,7 +138,11 @@ mod tests {
     use ws_telemetry::stats::Rng;
 
     fn opt(f: Format, bytes: u64, error: f64) -> TensorOption {
-        TensorOption { format: f, bytes, error }
+        TensorOption {
+            format: f,
+            bytes,
+            error,
+        }
     }
 
     fn random_specs(n: usize, seed: u64) -> Vec<TensorSpec> {
@@ -123,11 +151,25 @@ mod tests {
             .map(|i| {
                 let elems = 1000.0 * (1.0 + rng.unit() * 20.0);
                 let sens = 0.1 + rng.unit() * 10.0;
-                let options = [(Format::Q4_0, 4.5, 1.0), (Format::Q5_0, 5.5, 0.45), (Format::Q8_0, 8.5, 0.02), (Format::F16, 16.0, 0.0)]
-                    .iter()
-                    .map(|(f, bpw, e)| opt(*f, (elems * bpw / 8.0) as u64, sens * e * elems / 1000.0 * (0.8 + 0.4 * rng.unit())))
-                    .collect();
-                TensorSpec { name: format!("t{i}"), options }
+                let options = [
+                    (Format::Q4_0, 4.5, 1.0),
+                    (Format::Q5_0, 5.5, 0.45),
+                    (Format::Q8_0, 8.5, 0.02),
+                    (Format::F16, 16.0, 0.0),
+                ]
+                .iter()
+                .map(|(f, bpw, e)| {
+                    opt(
+                        *f,
+                        (elems * bpw / 8.0) as u64,
+                        sens * e * elems / 1000.0 * (0.8 + 0.4 * rng.unit()),
+                    )
+                })
+                .collect();
+                TensorSpec {
+                    name: format!("t{i}"),
+                    options,
+                }
             })
             .collect()
     }
@@ -154,13 +196,23 @@ mod tests {
         let mut exact = 0;
         for seed in 0..120 {
             let specs = random_specs(5, seed);
-            let min: u64 = specs.iter().map(|s| s.options.iter().map(|o| o.bytes).min().unwrap()).sum();
-            let max: u64 = specs.iter().map(|s| s.options.iter().map(|o| o.bytes).max().unwrap()).sum();
+            let min: u64 = specs
+                .iter()
+                .map(|s| s.options.iter().map(|o| o.bytes).min().unwrap())
+                .sum();
+            let max: u64 = specs
+                .iter()
+                .map(|s| s.options.iter().map(|o| o.bytes).max().unwrap())
+                .sum();
             let budget = min + (max - min) * (seed % 9 + 1) / 10;
             let a = allocate(&specs, budget).unwrap();
             assert!(a.total_bytes <= budget);
             let opt = brute_force(&specs, budget);
-            assert!(a.total_error <= opt * 1.001 + 1e-9, "seed {seed}: dp {} vs optimum {opt}", a.total_error);
+            assert!(
+                a.total_error <= opt * 1.001 + 1e-9,
+                "seed {seed}: dp {} vs optimum {opt}",
+                a.total_error
+            );
             if (a.total_error - opt).abs() < 1e-9 {
                 exact += 1;
             }
@@ -171,14 +223,29 @@ mod tests {
     #[test]
     fn extremes_and_errors() {
         let specs = random_specs(6, 1);
-        let min: u64 = specs.iter().map(|s| s.options.iter().map(|o| o.bytes).min().unwrap()).sum();
-        let max: u64 = specs.iter().map(|s| s.options.iter().map(|o| o.bytes).max().unwrap()).sum();
+        let min: u64 = specs
+            .iter()
+            .map(|s| s.options.iter().map(|o| o.bytes).min().unwrap())
+            .sum();
+        let max: u64 = specs
+            .iter()
+            .map(|s| s.options.iter().map(|o| o.bytes).max().unwrap())
+            .sum();
         let rich = allocate(&specs, max).unwrap();
-        assert!(rich.total_error.abs() < 1e-9, "unlimited budget picks lossless everywhere");
+        assert!(
+            rich.total_error.abs() < 1e-9,
+            "unlimited budget picks lossless everywhere"
+        );
         let poor = allocate(&specs, min).unwrap();
         assert_eq!(poor.total_bytes, min);
-        assert!(matches!(allocate(&specs, min - 1), Err(AllocError::Infeasible { .. })));
-        let bad = vec![TensorSpec { name: "x".into(), options: vec![] }];
+        assert!(matches!(
+            allocate(&specs, min - 1),
+            Err(AllocError::Infeasible { .. })
+        ));
+        let bad = vec![TensorSpec {
+            name: "x".into(),
+            options: vec![],
+        }];
         assert_eq!(allocate(&bad, 10), Err(AllocError::NoOptions("x".into())));
         assert_eq!(allocate(&[], 0).unwrap().total_bytes, 0);
     }
@@ -189,11 +256,18 @@ mod tests {
             .iter()
             .map(|(n, sens)| TensorSpec {
                 name: n.to_string(),
-                options: vec![opt(Format::Q4_0, 450, sens * 1.0), opt(Format::Q8_0, 850, sens * 0.02)],
+                options: vec![
+                    opt(Format::Q4_0, 450, sens * 1.0),
+                    opt(Format::Q8_0, 850, sens * 0.02),
+                ],
             })
             .collect();
         let a = allocate(&specs, 450 + 850).unwrap();
-        assert_eq!(specs[1].options[a.choice[1]].format, Format::Q8_0, "the fragile tensor is upgraded first");
+        assert_eq!(
+            specs[1].options[a.choice[1]].format,
+            Format::Q8_0,
+            "the fragile tensor is upgraded first"
+        );
         assert_eq!(specs[0].options[a.choice[0]].format, Format::Q4_0);
     }
 }

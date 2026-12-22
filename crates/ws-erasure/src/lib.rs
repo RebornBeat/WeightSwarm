@@ -108,7 +108,13 @@ fn build_levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
         let prev = levels.last().unwrap();
         let next = prev
             .chunks(2)
-            .map(|p| if p.len() == 2 { node_hash(&p[0], &p[1]) } else { p[0] })
+            .map(|p| {
+                if p.len() == 2 {
+                    node_hash(&p[0], &p[1])
+                } else {
+                    p[0]
+                }
+            })
             .collect();
         levels.push(next);
     }
@@ -129,14 +135,23 @@ fn proof_for(levels: &[Vec<[u8; 32]>], mut idx: usize) -> Vec<[u8; 32]> {
 
 /// Recomputes the root from a leaf and its proof. `n` is the leaf count and
 /// is needed to know where odd nodes were promoted.
-fn root_from_proof(mut hash: [u8; 32], mut idx: usize, n: usize, proof: &[[u8; 32]]) -> Option<[u8; 32]> {
+fn root_from_proof(
+    mut hash: [u8; 32],
+    mut idx: usize,
+    n: usize,
+    proof: &[[u8; 32]],
+) -> Option<[u8; 32]> {
     let mut width = n;
     let mut p = proof.iter();
     while width > 1 {
         let sib = idx ^ 1;
         if sib < width {
             let s = p.next()?;
-            hash = if idx.is_multiple_of(2) { node_hash(&hash, s) } else { node_hash(s, &hash) };
+            hash = if idx.is_multiple_of(2) {
+                node_hash(&hash, s)
+            } else {
+                node_hash(s, &hash)
+            };
         }
         idx /= 2;
         width = width.div_ceil(2);
@@ -180,7 +195,11 @@ fn shard_len(chunk_len: usize, k: usize) -> usize {
 }
 
 /// Encodes `data` (whose id is `chunk`) into `params.n` verifiable fragments.
-pub fn encode(chunk: &ObjectId, data: &[u8], params: Params) -> Result<(Vec<Fragment>, Commitment)> {
+pub fn encode(
+    chunk: &ObjectId,
+    data: &[u8],
+    params: Params,
+) -> Result<(Vec<Fragment>, Commitment)> {
     let (k, n) = (params.k as usize, params.n as usize);
     if data.is_empty() {
         return Err(ErasureError::InvalidParams("empty chunk".into()));
@@ -200,25 +219,50 @@ pub fn encode(chunk: &ObjectId, data: &[u8], params: Params) -> Result<(Vec<Frag
     if n > k {
         let rs = ReedSolomon::new(k, n - k).map_err(|e| ErasureError::Codec(e.to_string()))?;
         let mut symbols: Vec<Vec<[u8; 2]>> = shards.iter().map(|s| to_symbols(s)).collect();
-        rs.encode(&mut symbols).map_err(|e| ErasureError::Codec(e.to_string()))?;
+        rs.encode(&mut symbols)
+            .map_err(|e| ErasureError::Codec(e.to_string()))?;
         shards = symbols.iter().map(|s| from_symbols(s)).collect();
     }
-    let leaves: Vec<[u8; 32]> = shards.iter().enumerate().map(|(i, s)| leaf_hash(chunk, i as u16, s)).collect();
+    let leaves: Vec<[u8; 32]> = shards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| leaf_hash(chunk, i as u16, s))
+        .collect();
     let levels = build_levels(leaves);
     let root = ObjectId::from_bytes(levels.last().unwrap()[0]);
     let frags = shards
         .into_iter()
         .enumerate()
-        .map(|(i, data_i)| Fragment { chunk: *chunk, index: i as u16, params, chunk_len: data.len() as u32, data: data_i, proof: proof_for(&levels, i) })
+        .map(|(i, data_i)| Fragment {
+            chunk: *chunk,
+            index: i as u16,
+            params,
+            chunk_len: data.len() as u32,
+            data: data_i,
+            proof: proof_for(&levels, i),
+        })
         .collect();
-    Ok((frags, Commitment { chunk: *chunk, params, root }))
+    Ok((
+        frags,
+        Commitment {
+            chunk: *chunk,
+            params,
+            root,
+        },
+    ))
 }
 
 /// Reconstructs a chunk from at least `k` fragments. Fragments are checked
 /// against `commitment` when given; without one, the decoded bytes are still
 /// checked against the chunk id.
-pub fn decode(chunk: &ObjectId, fragments: &[Fragment], commitment: Option<&Commitment>) -> Result<Vec<u8>> {
-    let first = fragments.first().ok_or(ErasureError::NotEnough { have: 0, need: 1 })?;
+pub fn decode(
+    chunk: &ObjectId,
+    fragments: &[Fragment],
+    commitment: Option<&Commitment>,
+) -> Result<Vec<u8>> {
+    let first = fragments
+        .first()
+        .ok_or(ErasureError::NotEnough { have: 0, need: 1 })?;
     let params = first.params;
     let (k, n) = (params.k as usize, params.n as usize);
     let chunk_len = first.chunk_len as usize;
@@ -227,7 +271,12 @@ pub fn decode(chunk: &ObjectId, fragments: &[Fragment], commitment: Option<&Comm
     let mut shards: Vec<Option<Vec<u8>>> = vec![None; n];
     let mut have = 0;
     for f in fragments {
-        if f.chunk != *chunk || f.params != params || f.chunk_len as usize != chunk_len || f.index as usize >= n || f.data.len() != sl {
+        if f.chunk != *chunk
+            || f.params != params
+            || f.chunk_len as usize != chunk_len
+            || f.index as usize >= n
+            || f.data.len() != sl
+        {
             continue;
         }
         if let Some(c) = commitment
@@ -245,9 +294,16 @@ pub fn decode(chunk: &ObjectId, fragments: &[Fragment], commitment: Option<&Comm
     }
     if shards[..k].iter().any(Option::is_none) {
         let rs = ReedSolomon::new(k, n - k).map_err(|e| ErasureError::Codec(e.to_string()))?;
-        let mut symbols: Vec<Option<Vec<[u8; 2]>>> = shards.iter().map(|s| s.as_ref().map(|b| to_symbols(b))).collect();
-        rs.reconstruct_data(&mut symbols).map_err(|e| ErasureError::Codec(e.to_string()))?;
-        shards = symbols.iter().map(|s| s.as_ref().map(|v| from_symbols(v))).collect();
+        let mut symbols: Vec<Option<Vec<[u8; 2]>>> = shards
+            .iter()
+            .map(|s| s.as_ref().map(|b| to_symbols(b)))
+            .collect();
+        rs.reconstruct_data(&mut symbols)
+            .map_err(|e| ErasureError::Codec(e.to_string()))?;
+        shards = symbols
+            .iter()
+            .map(|s| s.as_ref().map(|v| from_symbols(v)))
+            .collect();
     }
     let per = chunk_len.div_ceil(k);
     let mut out = Vec::with_capacity(per * k);
@@ -266,7 +322,10 @@ pub fn decode(chunk: &ObjectId, fragments: &[Fragment], commitment: Option<&Comm
 /// when repairing: any holder of the chunk can regenerate any fragment).
 pub fn regenerate(chunk: &ObjectId, data: &[u8], params: Params, index: u16) -> Result<Fragment> {
     let (frags, _) = encode(chunk, data, params)?;
-    frags.into_iter().nth(index as usize).ok_or_else(|| ErasureError::InvalidParams(format!("index {index} >= n")))
+    frags
+        .into_iter()
+        .nth(index as usize)
+        .ok_or_else(|| ErasureError::InvalidParams(format!("index {index} >= n")))
 }
 
 #[cfg(test)]
@@ -286,7 +345,11 @@ mod tests {
         let (id, data, frags, c) = setup(100_000, 10, 25);
         assert_eq!(frags.len(), 25);
         // data shards only, parity shards only, and a mixed subset
-        for pick in [(0..10).collect::<Vec<_>>(), (15..25).collect(), vec![0, 2, 4, 6, 8, 11, 13, 17, 19, 24]] {
+        for pick in [
+            (0..10).collect::<Vec<_>>(),
+            (15..25).collect(),
+            vec![0, 2, 4, 6, 8, 11, 13, 17, 19, 24],
+        ] {
             let subset: Vec<_> = pick.iter().map(|i| frags[*i].clone()).collect();
             assert_eq!(decode(&id, &subset, Some(&c)).unwrap(), data);
             assert_eq!(decode(&id, &subset, None).unwrap(), data);
@@ -316,7 +379,10 @@ mod tests {
     #[test]
     fn too_few_fragments_is_an_error() {
         let (id, _, frags, c) = setup(5000, 8, 12);
-        assert_eq!(decode(&id, &frags[..7], Some(&c)), Err(ErasureError::NotEnough { have: 7, need: 8 }));
+        assert_eq!(
+            decode(&id, &frags[..7], Some(&c)),
+            Err(ErasureError::NotEnough { have: 7, need: 8 })
+        );
         assert!(decode(&id, &[], None).is_err());
     }
 
@@ -348,7 +414,10 @@ mod tests {
         assert_eq!(decode(&id, &offered, Some(&c)).unwrap(), data);
         // without a commitment the poisoned decode is caught by the chunk id
         let poisoned: Vec<_> = frags[..8].to_vec();
-        assert_eq!(decode(&id, &poisoned, None), Err(ErasureError::DecodeMismatch));
+        assert_eq!(
+            decode(&id, &poisoned, None),
+            Err(ErasureError::DecodeMismatch)
+        );
     }
 
     #[test]

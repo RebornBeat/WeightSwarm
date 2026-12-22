@@ -13,6 +13,7 @@ use crate::{Error, Result};
 use std::sync::{Arc, Mutex};
 use ws_spec::Dist;
 use ws_spec::draft::{Drafter, LanguageModel};
+use ws_spec::lookahead::{self, Lookahead};
 use ws_spec::verify::{verify_greedy, verify_sampling};
 
 #[derive(Clone, Debug)]
@@ -44,7 +45,12 @@ pub struct Engine {
 impl Engine {
     pub fn new(model: Arc<Model>, kv: KvFormat) -> Engine {
         let cache = KvCache::new(&model.cfg, kv);
-        Engine { model, cache, tokens: Vec::new(), stats: Stats::default() }
+        Engine {
+            model,
+            cache,
+            tokens: Vec::new(),
+            stats: Stats::default(),
+        }
     }
 
     pub fn cache(&self) -> &KvCache {
@@ -59,14 +65,22 @@ impl Engine {
     /// already shares with the previous context.
     pub fn prepare(&mut self, prompt: &[u32]) -> Result<()> {
         if prompt.is_empty() {
-            return Err(Error::Context("the prompt must contain at least one token".into()));
+            return Err(Error::Context(
+                "the prompt must contain at least one token".into(),
+            ));
         }
         let n = prompt.len();
-        let common = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let common = self
+            .tokens
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
         let keep = common.min(n - 1).min(self.cache.len());
         self.cache.truncate(keep);
         if n - 1 > keep {
-            self.model.forward(&prompt[keep..n - 1], &mut self.cache, Want::None)?;
+            self.model
+                .forward(&prompt[keep..n - 1], &mut self.cache, Want::None)?;
             self.stats.forwards += 1;
         }
         self.stats.prompt_tokens += n;
@@ -76,23 +90,41 @@ impl Engine {
     }
 
     fn room(&self) -> usize {
-        self.model.cfg.max_seq.min(self.cache.capacity()).saturating_sub(self.cache.len() + 1)
+        self.model
+            .cfg
+            .max_seq
+            .min(self.cache.capacity())
+            .saturating_sub(self.cache.len() + 1)
     }
 
     /// Plain autoregressive generation.
-    pub fn generate(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler) -> Result<Vec<u32>> {
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+    ) -> Result<Vec<u32>> {
         self.generate_streaming(prompt, params, sampler, &mut |_| true)
     }
 
     /// Like [`generate`](Self::generate) but reports each token as it is
     /// produced; returning `false` from `on_token` stops generation (e.g. the
     /// client went away).
-    pub fn generate_streaming(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Vec<u32>> {
+    pub fn generate_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
         self.prepare(prompt)?;
         let mut out = Vec::new();
         while out.len() < params.max_new && self.room() > 0 {
             let pending = *self.tokens.last().expect("prepared");
-            let logits = self.model.forward(&[pending], &mut self.cache, Want::Last)?.remove(0);
+            let logits = self
+                .model
+                .forward(&[pending], &mut self.cache, Want::Last)?
+                .remove(0);
             self.stats.forwards += 1;
             let t = sampler.sample(&logits, &self.tokens);
             self.tokens.push(t);
@@ -108,21 +140,42 @@ impl Engine {
     /// Speculative generation: `drafter` proposes up to `gamma` tokens, the
     /// model checks them all in one pass, and exact verification keeps the
     /// output distributed as if the model had sampled alone.
-    pub fn generate_speculative(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, drafter: &mut dyn Drafter, gamma: usize) -> Result<Vec<u32>> {
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        drafter: &mut dyn Drafter,
+        gamma: usize,
+    ) -> Result<Vec<u32>> {
         self.generate_speculative_streaming(prompt, params, sampler, drafter, gamma, &mut |_| true)
     }
 
     /// Speculative generation with a per-token callback (see
     /// [`generate_streaming`](Self::generate_streaming)).
-    pub fn generate_speculative_streaming(&mut self, prompt: &[u32], params: &GenParams, sampler: &mut Sampler, drafter: &mut dyn Drafter, gamma: usize, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Vec<u32>> {
+    pub fn generate_speculative_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        drafter: &mut dyn Drafter,
+        gamma: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
         self.prepare(prompt)?;
         let vocab = self.model.cfg.vocab;
         let greedy = sampler.cfg.temperature <= 0.0;
         let mut out = Vec::new();
         'rounds: while out.len() < params.max_new && self.room() > 0 {
             // leave space for the drafts, the pending token and the final correction
-            let g = gamma.min(self.room().saturating_sub(1)).min(params.max_new - out.len());
-            let proposals = if g > 0 { drafter.propose(&self.tokens, g, vocab, &mut sampler.rng) } else { Vec::new() };
+            let g = gamma
+                .min(self.room().saturating_sub(1))
+                .min(params.max_new - out.len());
+            let proposals = if g > 0 {
+                drafter.propose(&self.tokens, g, vocab, &mut sampler.rng)
+            } else {
+                Vec::new()
+            };
             let proposals: Vec<_> = proposals.into_iter().take(g).collect();
             let pending = *self.tokens.last().expect("prepared");
             let base = self.cache.len();
@@ -139,7 +192,11 @@ impl Engine {
                     history.push(p.token);
                 }
             }
-            let outcome = if greedy { verify_greedy(&proposals, &targets) } else { verify_sampling(&proposals, &targets, &mut sampler.rng) };
+            let outcome = if greedy {
+                verify_greedy(&proposals, &targets)
+            } else {
+                verify_sampling(&proposals, &targets, &mut sampler.rng)
+            };
             self.stats.drafted += proposals.len();
             self.stats.accepted += outcome.accepted;
             for t in outcome.tokens {
@@ -147,11 +204,400 @@ impl Engine {
                 out.push(t);
                 self.stats.generated += 1;
                 if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
-                    self.cache.truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
+                    self.cache
+                        .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
                 }
             }
             self.cache.truncate(self.tokens.len() - 1);
+        }
+        Ok(out)
+    }
+}
+
+impl Engine {
+    /// Generation with Medusa draft heads: after every verification pass the heads read the hidden state at
+    /// the last accepted position and propose the next `gamma` tokens, which the following pass checks.
+    /// Verification is the speculative-decoding verification, so greedy output is **identical to
+    /// [`generate`](Self::generate)** and sampled output has the model's distribution; only the number of
+    /// passes changes (and with it the speed, when the heads guess well).
+    pub fn generate_medusa(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        heads: &crate::medusa::MedusaHeads,
+        gamma: usize,
+    ) -> Result<Vec<u32>> {
+        self.generate_medusa_streaming(prompt, params, sampler, heads, gamma, &mut |_| true)
+    }
+
+    pub fn generate_medusa_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        heads: &crate::medusa::MedusaHeads,
+        gamma: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        self.prepare(prompt)?;
+        let vocab = self.model.cfg.vocab;
+        let greedy = sampler.cfg.temperature <= 0.0;
+        let mut out = Vec::new();
+        // hidden state whose heads propose the tokens after the next one; none until a pass has run
+        let mut carry: Option<Vec<f32>> = None;
+        'rounds: while out.len() < params.max_new && self.room() > 0 {
+            let g = gamma
+                .min(heads.len())
+                .min(self.room().saturating_sub(1))
+                .min(params.max_new - out.len());
+            let proposals: Vec<ws_spec::verify::Proposal> = match (&carry, g > 0) {
+                (Some(h), true) => heads
+                    .propose(&self.model, h, g)
+                    .into_iter()
+                    .map(|t| ws_spec::verify::Proposal::deterministic(t, vocab))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let pending = *self.tokens.last().expect("prepared");
+            let base = self.cache.len();
+            let mut inputs = vec![pending];
+            inputs.extend(proposals.iter().map(|p| p.token));
+            let (hidden, logits) = self.model.forward_with_hidden(&inputs, &mut self.cache)?;
+            self.stats.forwards += 1;
+            let mut history = self.tokens.clone();
+            let mut targets: Vec<Dist> = Vec::with_capacity(logits.len());
+            for (j, l) in logits.iter().enumerate() {
+                targets.push(sampler.distribution(l, &history));
+                if let Some(p) = proposals.get(j) {
+                    history.push(p.token);
+                }
+            }
+            let outcome = if greedy {
+                verify_greedy(&proposals, &targets)
+            } else {
+                verify_sampling(&proposals, &targets, &mut sampler.rng)
+            };
+            self.stats.drafted += proposals.len();
+            self.stats.accepted += outcome.accepted;
+            carry = hidden.into_iter().nth(outcome.accepted);
+            for t in outcome.tokens {
+                self.tokens.push(t);
+                out.push(t);
+                self.stats.generated += 1;
+                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                    self.cache
+                        .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
+                    break 'rounds;
+                }
+            }
+            self.cache.truncate(self.tokens.len() - 1);
+        }
+        Ok(out)
+    }
+}
+
+impl Engine {
+    /// Generation with a DFlash block-diffusion drafter (lever 92): each round the drafter fills a whole block in one
+    /// pass from the target's own features, the target checks the block in one pass. Greedy output is **identical to
+    /// [`generate`](Self::generate)**. The prompt is processed whole (the drafter needs features at every position), so
+    /// no cached prefix is reused.
+    pub fn generate_dflash(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        draft: &crate::dflash::DFlashDraft,
+    ) -> Result<Vec<u32>> {
+        self.generate_dflash_streaming(prompt, params, sampler, draft, &mut |_| true)
+    }
+
+    pub fn generate_dflash_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        draft: &crate::dflash::DFlashDraft,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err(Error::Context(
+                "the prompt must contain at least one token".into(),
+            ));
+        }
+        self.cache.truncate(0);
+        self.tokens = prompt.to_vec();
+        self.stats.prompt_tokens += prompt.len();
+        let mut out = Vec::new();
+        if params.max_new == 0 || self.model.cfg.max_seq.min(self.cache.capacity()) <= prompt.len()
+        {
+            return Ok(out);
+        }
+        let ids = &draft.target_layer_ids;
+        let (mut feats, logits) = self.model.forward_features(prompt, &mut self.cache, ids)?;
+        self.stats.forwards += 1;
+        let first = sampler.sample(logits.last().expect("a non-empty prompt"), &self.tokens);
+        self.tokens.push(first);
+        out.push(first);
+        self.stats.generated += 1;
+        if params.stop.contains(&first) || !on_token(first) {
+            return Ok(out);
+        }
+        let mut st = draft.new_state();
+        let vocab = self.model.cfg.vocab;
+        let greedy = sampler.cfg.temperature <= 0.0;
+        'rounds: while out.len() < params.max_new && self.room() > 0 {
+            let pending = *self.tokens.last().expect("prepared");
+            let g = (draft.block_size - 1)
+                .min(self.room().saturating_sub(1))
+                .min(params.max_new - out.len());
+            let proposals: Vec<ws_spec::verify::Proposal> = if g > 0 {
+                draft
+                    .draft(&self.model, &mut st, &std::mem::take(&mut feats), pending)?
+                    .into_iter()
+                    .take(g)
+                    .map(|t| ws_spec::verify::Proposal::deterministic(t, vocab))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let base = self.cache.len();
+            let mut inputs = vec![pending];
+            inputs.extend(proposals.iter().map(|p| p.token));
+            let (round_feats, logits) =
+                self.model.forward_features(&inputs, &mut self.cache, ids)?;
+            self.stats.forwards += 1;
+            let mut history = self.tokens.clone();
+            let mut targets: Vec<Dist> = Vec::with_capacity(logits.len());
+            for (j, l) in logits.iter().enumerate() {
+                targets.push(sampler.distribution(l, &history));
+                if let Some(p) = proposals.get(j) {
+                    history.push(p.token);
+                }
+            }
+            let outcome = if greedy {
+                verify_greedy(&proposals, &targets)
+            } else {
+                verify_sampling(&proposals, &targets, &mut sampler.rng)
+            };
+            self.stats.drafted += proposals.len();
+            self.stats.accepted += outcome.accepted;
+            // features of the positions the target has now confirmed (the pending token and the accepted drafts)
+            let keep = (outcome.accepted + 1).min(round_feats.len());
+            feats.extend(round_feats.into_iter().take(keep));
+            for t in outcome.tokens {
+                self.tokens.push(t);
+                out.push(t);
+                self.stats.generated += 1;
+                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                    self.cache
+                        .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
+                    break 'rounds;
+                }
+            }
+            self.cache.truncate(self.tokens.len() - 1);
+        }
+        Ok(out)
+    }
+
+    /// Generation with the checkpoint's own MTP head as the drafter (lever 91). Same verification as speculative
+    /// decoding, so greedy output is **identical to [`generate`](Self::generate)**; the head only changes how many
+    /// main-model passes it takes. The prompt is processed with hidden states kept (the head needs them), so no
+    /// cached prefix is reused.
+    pub fn generate_mtp(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        head: &crate::mtp::MtpHead,
+        gamma: usize,
+    ) -> Result<Vec<u32>> {
+        self.generate_mtp_streaming(prompt, params, sampler, head, gamma, &mut |_| true)
+    }
+
+    pub fn generate_mtp_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        head: &crate::mtp::MtpHead,
+        gamma: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err(Error::Context(
+                "the prompt must contain at least one token".into(),
+            ));
+        }
+        let n = prompt.len();
+        self.cache.truncate(0);
+        let mut carry: Vec<(Vec<f32>, u32)> = Vec::new();
+        if n > 1 {
+            let hidden = self
+                .model
+                .forward_hidden(&prompt[..n - 1], &mut self.cache)?;
+            self.stats.forwards += 1;
+            // pair p is (h_{p-1}, x_p) for p = 1..n-1
+            carry = (1..n).map(|p| (hidden[p - 1].clone(), prompt[p])).collect();
+        }
+        self.stats.prompt_tokens += n;
+        self.tokens = prompt.to_vec();
+        let mut st = head.new_state();
+        let vocab = self.model.cfg.vocab;
+        let greedy = sampler.cfg.temperature <= 0.0;
+        let mut out = Vec::new();
+        'rounds: while out.len() < params.max_new && self.room() > 0 {
+            let g = gamma
+                .min(self.room().saturating_sub(1))
+                .min(params.max_new - out.len());
+            let proposals: Vec<ws_spec::verify::Proposal> = if g > 0 && !carry.is_empty() {
+                head.draft(&self.model, &mut st, &carry, g)?
+                    .into_iter()
+                    .map(|t| ws_spec::verify::Proposal::deterministic(t, vocab))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !proposals.is_empty() {
+                carry.clear();
+            }
+            let pending = *self.tokens.last().expect("prepared");
+            let base = self.cache.len();
+            let mut inputs = vec![pending];
+            inputs.extend(proposals.iter().map(|p| p.token));
+            let (hidden, logits) = self.model.forward_with_hidden(&inputs, &mut self.cache)?;
+            self.stats.forwards += 1;
+            let mut history = self.tokens.clone();
+            let mut targets: Vec<Dist> = Vec::with_capacity(logits.len());
+            for (j, l) in logits.iter().enumerate() {
+                targets.push(sampler.distribution(l, &history));
+                if let Some(p) = proposals.get(j) {
+                    history.push(p.token);
+                }
+            }
+            let outcome = if greedy {
+                verify_greedy(&proposals, &targets)
+            } else {
+                verify_sampling(&proposals, &targets, &mut sampler.rng)
+            };
+            self.stats.drafted += proposals.len();
+            self.stats.accepted += outcome.accepted;
+            // the pairs the head has not seen: emitted token at position p pairs with the hidden state of position p-1
+            let first_pos = self.tokens.len();
+            for (j, t) in outcome.tokens.iter().enumerate() {
+                if let Some(h) = hidden.get(j) {
+                    carry.push((h.clone(), *t));
+                }
+                let _ = first_pos;
+            }
+            for t in outcome.tokens {
+                self.tokens.push(t);
+                out.push(t);
+                self.stats.generated += 1;
+                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                    self.cache
+                        .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
+                    break 'rounds;
+                }
+            }
+            self.cache.truncate(self.tokens.len() - 1);
+        }
+        Ok(out)
+    }
+}
+
+impl Engine {
+    /// Lookahead (Jacobi) decoding: each round feeds a token tree (the pending token, a Jacobi chain of
+    /// guesses and pooled n-gram continuations, see [`ws_spec::lookahead`]) in one pass, then emits what the
+    /// model itself would emit, following a branch only while it holds exactly that token.
+    ///
+    /// The output is **identical to [`generate`](Self::generate)** for the same sampler and seed, at any
+    /// temperature: every node's logits equal those of its branch run alone, and tokens are drawn from them
+    /// one at a time in the same order, so the sampler consumes its randomness exactly as plain decoding does.
+    /// Only the number of model passes changes.
+    pub fn generate_lookahead(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        la: &mut Lookahead,
+    ) -> Result<Vec<u32>> {
+        self.generate_lookahead_streaming(prompt, params, sampler, la, &mut |_| true)
+    }
+
+    pub fn generate_lookahead_streaming(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        sampler: &mut Sampler,
+        la: &mut Lookahead,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        self.prepare(prompt)?;
+        la.reset();
+        la.seed(prompt);
+        let mut out = Vec::new();
+        while out.len() < params.max_new && self.room() > 0 {
+            let base = self.cache.len();
+            let plan = la.plan(&self.tokens, self.room() - 1);
+            let mut pass = self.model.forward_tree_lazy(
+                &plan.tree.tokens,
+                &plan.tree.parents,
+                &mut self.cache,
+            )?;
+            self.stats.forwards += 1;
+            let want = params.max_new - out.len();
+            let mut history = self.tokens.clone();
+            let mut stopped = false;
+            // the output head runs only where it is needed: the root and the Jacobi chain up front, one
+            // matrix product for all of them, and any other node only if the walk reaches it
+            let mut logits: Vec<Option<Vec<f32>>> = vec![None; plan.tree.len()];
+            let eager: Vec<usize> = std::iter::once(0)
+                .chain(plan.chain.iter().copied())
+                .collect();
+            for (n, l) in eager.iter().zip(pass.logits(&eager)) {
+                logits[*n] = Some(l);
+            }
+            let walk = lookahead::walk(&plan.tree, |node| {
+                let l = logits[node].get_or_insert_with(|| pass.logits(&[node]).remove(0));
+                let t = sampler.sample(l, &history);
+                history.push(t);
+                let last = history.len() - self.tokens.len() >= want || params.stop.contains(&t);
+                (t, last)
+            });
+            // the model's own best guess at the root and chain nodes feeds the Jacobi iteration (it never
+            // decides what is emitted); other nodes' entries are not read
+            let mut argmax = vec![0u32; plan.tree.len()];
+            for n in &eager {
+                if let Some(l) = &logits[*n] {
+                    argmax[*n] = l
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                        .map_or(0, |x| x.0 as u32);
+                }
+            }
+            la.observe(&plan, &argmax, &walk);
+            self.stats.drafted += plan.tree.len() - 1;
+            self.stats.accepted += walk.path.len();
+            // keep the root and the matched branch: the cache holds every context token but the newest
+            let mut keep = vec![0];
+            keep.extend(&walk.path);
+            self.cache.keep_path(base, &keep);
+            for t in walk.emitted {
+                self.tokens.push(t);
+                out.push(t);
+                self.stats.generated += 1;
+                if params.stop.contains(&t) || !on_token(t) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                self.cache.truncate(self.tokens.len() - 1);
+                break;
+            }
         }
         Ok(out)
     }
@@ -170,13 +616,22 @@ pub struct ModelLm {
 impl ModelLm {
     pub fn new(model: Arc<Model>, sampler: crate::sampler::SamplerConfig) -> ModelLm {
         let cache = KvCache::new(&model.cfg, KvFormat::F32);
-        ModelLm { model, depth: usize::MAX, state: Mutex::new((cache, Vec::new())), sampler }
+        ModelLm {
+            model,
+            depth: usize::MAX,
+            state: Mutex::new((cache, Vec::new())),
+            sampler,
+        }
     }
 
     /// A self-speculative drafter: the *same* weights run only through their first `depth` layers and
     /// then the output head. No second model is needed; acceptance depends on how well early layers
     /// already predict the next token (verification keeps the output exact either way).
-    pub fn early_exit(model: Arc<Model>, depth: usize, sampler: crate::sampler::SamplerConfig) -> ModelLm {
+    pub fn early_exit(
+        model: Arc<Model>,
+        depth: usize,
+        sampler: crate::sampler::SamplerConfig,
+    ) -> ModelLm {
         let mut m = ModelLm::new(model, sampler);
         m.depth = depth.max(1);
         m
@@ -187,9 +642,19 @@ impl LanguageModel for ModelLm {
     fn dist(&self, context: &[u32]) -> Dist {
         let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (cache, seen) = &mut *g;
-        let common = seen.iter().zip(context).take_while(|(a, b)| a == b).count().min(context.len().saturating_sub(1)).min(cache.len());
+        let common = seen
+            .iter()
+            .zip(context)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(context.len().saturating_sub(1))
+            .min(cache.len());
         cache.truncate(common);
-        let logits = self.model.forward_depth(&context[common..], cache, Want::Last, self.depth).ok().and_then(|mut v| v.pop());
+        let logits = self
+            .model
+            .forward_depth(&context[common..], cache, Want::Last, self.depth)
+            .ok()
+            .and_then(|mut v| v.pop());
         *seen = context.to_vec();
         match logits {
             Some(l) => Sampler::new(self.sampler.clone()).distribution(&l, context),

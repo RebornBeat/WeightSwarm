@@ -30,6 +30,7 @@ ws-moe.workspace = true
 ws-infer.workspace = true
 ws-compress.workspace = true
 ws-runtime.workspace = true
+ws-gpu.workspace = true
 ws-foundry.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
