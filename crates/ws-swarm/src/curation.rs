@@ -44,6 +44,42 @@ pub fn value_score(v: &ValueInputs) -> f64 {
         + 1.0 * v.quant_share.clamp(0.0, 1.0)
 }
 
+/// Whether a licence is known to allow redistributing the weights: open licences and the open-weight model licences
+/// that permit it with conditions (which the recipient must read; the manifest carries the name). Anything else, an
+/// unknown name included, is not assumed to.
+pub fn redistributable(license: &str) -> bool {
+    const KNOWN: [&str; 26] = [
+        "apache-2.0",
+        "mit",
+        "bsd-2-clause",
+        "bsd-3-clause",
+        "isc",
+        "unlicense",
+        "cc0-1.0",
+        "cc-by-4.0",
+        "cc-by-sa-4.0",
+        "openrail",
+        "openrail++",
+        "bigscience-openrail-m",
+        "bigcode-openrail-m",
+        "creativeml-openrail-m",
+        "gpl-3.0",
+        "lgpl-3.0",
+        "agpl-3.0",
+        "mpl-2.0",
+        "llama2",
+        "llama3",
+        "llama3.1",
+        "llama3.2",
+        "llama3.3",
+        "gemma",
+        "modified-mit",
+        "odc-by",
+    ];
+    let l = license.trim().to_ascii_lowercase();
+    KNOWN.contains(&l.as_str())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
     pub tier_a: f64,

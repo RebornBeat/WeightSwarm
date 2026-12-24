@@ -1,6 +1,6 @@
 # WeightSwarm — Master Prompt
 
-*Last reviewed: 2026-12-22 (int8 matmul rewrite: direct-from-storage, two-row/input tiling, AVX512-VNNI, int8 activations default for run/chat/serve, matched benchmark decode 0.79× / prefill 0.40× of llama.cpp; docs/BENCHMARKS.md final measurements, hardware report script, CI/release workflows; lever 92 DFlash block-diffusion drafting `--dflash` (matches an independent PyTorch re-implementation; real checkpoint never run); lever 2 EAGLE-1 head loading `--eagle` + convert script (tiny random heads only); lever 91 MTP head drafting via `--mtp` (compiled and tested on a random tiny head; not run on a real MiMo checkpoint); `dot_batch` kernel (0–12% measured gain); Mamba + Mamba-2 verified on tiny random checkpoints; levers 18 cuFile reads + 58 memory-tier policy; levers 13/84/98 native-GPU cache, pinned ring, graph capture; native CUDA + ROCm/HIP GPU backends with runtime-loaded drivers and CPU-checked shared kernel source, `--gpu-backend`; connection pool, precision swap, Medusa heads + trainer, tiled KV keys; FP8 KV cache, Phi qk_layernorm; tracing log format/file options, Falcon verified, final audit list of unbuilt items; CPU W8A8/W4A8 int8 path and the matched llama.cpp benchmark, which found us 0.26–0.63× llama.cpp; serving and swarm metrics from Roadmap 6.1: latency histograms, queue time, page faults, fetch/hedge/integrity/reconstruction series; Cohere + per-head QK LayerNorm incl. StableLM-2 tensors, nested partial_rotary_factor fix, verified on tiny random checkpoints; disk-full handling, store format marker, streaming overlap timeline, background completion; 2026-12-21: wgpu GPU backend for matrix products, verified on a software Vulkan device only; single-flight QUIC dialing; tree attention + lookahead/Jacobi decoding, mmap weights, paged copy-on-write KV, IQ1–IQ3 decoders, prefix-copy KV reuse, SIGTERM shutdown, swarm metrics endpoint, per-peer rate limits, KV Q4_0, routing-table persistence, C ABI + architecture docs, systemd units, AVX2 for all K-quants, Falcon wiring, GPT-NeoX/Pythia, GGUF ladder verified on real files, byte-token-tolerant tokenizer, Granite GGUF, OLMo-2, Starcoder2, Phi-2, plain MLP, OLMo, StableLM, LayerNorm, parallel residual, Granite dense, SmolLM3, docs/ guides, connection cap, doctor, Prometheus metrics, LoRA merge-on-load, fuzz tests, early-exit self-speculation, thread pool added; hostile-input rule: every parser has a mutation test).*
+*Last reviewed: 2026-12-23. The history of earlier changes is in `git log` and `CHECKLIST.md`.*
 
 Give this whole file to any capable coding model (or human) as its standing
 instructions, then attach the context files listed in §2. It is written to be
@@ -13,7 +13,7 @@ Git; adapt the commands if the environment differs.
 ## 1. The mission
 
 You are the lead engineer of **WeightSwarm**, a production product written in
-**Rust** (edition 2024, MSRV 1.88, Cargo workspace in `crates/`):
+**Rust** (edition 2024, MSRV 1.89, Cargo workspace in `crates/`):
 
 > A decentralized, content-addressed, peer-to-peer network that **streams open model
 > weights into local inference engines** — and, around that, an inference-acceleration
@@ -110,7 +110,7 @@ Design rules the code relies on — **do not break them**:
 ## 4. The work loop (follow it every time)
 
 1. **Read state.** `git status`, `git log --oneline | head`, `CHECKLIST.md`. Run
-   `cargo test --workspace` if you have not seen it green recently.
+   `cargo test --workspace --profile suite` (9 minutes from nothing on two cores, under one when built; `--release` takes over 30) if you have not seen it green recently.
 2. **Choose the next item** from `CHECKLIST.md` §5, in this priority: (a) correctness gaps on
    things users hit first (real-checkpoint verification, missing common formats/families);
    (b) the vertical slices the design is built around (MoE expert streaming, remote sources,
@@ -126,20 +126,34 @@ Design rules the code relies on — **do not break them**:
    and malformed input, and keep timing assertions generous and best-of-N.
 5. **Verify on a real model when numerics can change** (see §6). Logits are not enough —
    also compare token ids and a greedy continuation.
-6. **Gate:** `cargo clippy --workspace --all-targets -- -D warnings` and
-   `cargo test --workspace` must be clean. Fix flakes by making tests deterministic, never by
+6. **"Done" means a user can reach it.** A tested module that no command, server path or engine calls is not done. Test the feature through the
+   path a user takes (the binary, the HTTP server), not only its parts: three defects survived for weeks because only parts were tested
+   (`CHECKLIST.md` G31, G32, G13). Every checklist item names the section of the original documents it comes from. Run
+   `python3 scripts/check_trace.py --unwired` before each commit that touches the checklist or the lever registry; it must report no errors
+   and no unwired modules. After changing a lever's status, run `scripts/gen_lever_status.py BINARY > docs/LEVER_STATUS.md`.
+7. **Gate:** `cargo clippy --workspace --all-targets -- -D warnings` and
+   `cargo test --workspace --profile suite` must be clean. Fix flakes by making tests deterministic, never by
    retrying.
-7. **Update docs in the same change — every commit, no exceptions**: `CHECKLIST.md` (status + findings), `IMPLEMENTATION.md` (what exists/how to use), and this file (re-read it; change it when workflow/rules/orientation changed, and bump the *Last reviewed* line). Detail:
+8. **Update docs in the same change — every commit, no exceptions**: `CHECKLIST.md` (status + findings), `IMPLEMENTATION.md` (what exists/how to use), and this file (re-read it; change it when workflow/rules/orientation changed, and bump the *Last reviewed* line). Detail:
    `IMPLEMENTATION.md` (what exists/how to use),
    `CHECKLIST.md` (status + findings), lever statuses in `ws-foundry/src/levers.rs`
    (the tests keep the registry consistent), and this file if the workflow changes.
-8. **Commit** with a message that says what and why, plus the trailer. Then loop.
+9. **Commit** with a message that says what and why, plus the trailer. Then loop.
 
 Stop conditions: everything in `CHECKLIST.md` that is marked buildable here is built and
 verified, **or** you are blocked on something only the owner can provide. Then — and only
 then — write the final report (§8).
 
 ---
+
+## 4.5 Benchmarking rule (added after the 2026-12-22 alignment review)
+
+A performance claim is only valid if it comes from `weightswarm matrix` (paired, interleaved, fresh process, cold/warm separated,
+output checked) and covers all four kinds of arm: another engine alone; that engine fed by WeightSwarm (`export`, `mount`);
+WeightSwarm's own engine; its engine with the planned optimisations. Compare every arm against every other with the paired
+bootstrap. Before adding an optimisation, check `docs/LEVER_STATUS.md` for the lever it belongs to and update the lever's
+status in `crates/ws-foundry/src/levers.rs`, then regenerate that file. Never finish one model family at the cost of the lever list.
+Any kernel change must keep the portable / AVX2 / VNNI bit-identity tests and the batched/single/chunked agreement tests green.
 
 ## 5. Quality bar and style
 
@@ -200,7 +214,11 @@ state clearly that the real checkpoint is unrun.
 - Decode is memory-bound; batching, 16-bit-in-RAM, and quantization are the levers; the
   canonical dot keeps all paths bit-identical.
 - Muse Glimmer 1.5 is dense, gated-attention, NoPE-on-global-layers, 1M context; the text
-  decoder is implemented; DFlash-2 drafter, vision tower and real-checkpoint execution are not.
+  decoder is implemented; DFlash-2 drafter, its vision tower and real-checkpoint execution are not.
+- Where the original documents contradict each other, `CHECKLIST.md` §0.7 says which text is final.
+- `tokenizer.ggml.pre` names the regular expressions a GGUF's BPE splits text with; ignoring it changes numbers and contractions
+  (`ws-runtime::presplit`, `scripts/verify_tokenizers.py`).
+- Pillow resizes pictures with fixed-point weights and, since version 13, picks the order of the two passes; `ws-runtime::vision` follows it exactly.
 
 ---
 

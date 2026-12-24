@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime", "crates/ws-gpu"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime", "crates/ws-gpu", "crates/ws-mount", "crates/ws-bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,6 +44,8 @@ ws-foundry = { path = "crates/ws-foundry" }
 ws-compress = { path = "crates/ws-compress" }
 ws-runtime = { path = "crates/ws-runtime" }
 ws-gpu = { path = "crates/ws-gpu" }
+ws-mount = { path = "crates/ws-mount" }
+ws-bench = { path = "crates/ws-bench" }
 
 [profile.dev]
 # Full debug info made the build tree balloon past 13 GB; line tables keep backtraces.
@@ -53,3 +55,9 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+# For the whole test suite: as fast at run time as needed, without link-time optimisation of every test program.
+[profile.suite]
+inherits = "release"
+lto = "off"
+codegen-units = 16

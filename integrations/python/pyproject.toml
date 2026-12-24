@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weightswarm"
+version = "0.1.0"
+description = "Read verified model weights from a WeightSwarm store; loaders for transformers, vLLM and SGLang"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+torch = ["torch", "numpy"]
+
+[project.entry-points."vllm.general_plugins"]
+weightswarm = "weightswarm_loader:register_vllm"
+
+[tool.setuptools]
+py-modules = ["weightswarm", "weightswarm_loader"]

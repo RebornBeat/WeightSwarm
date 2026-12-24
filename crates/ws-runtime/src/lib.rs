@@ -11,9 +11,12 @@
 
 pub mod batch;
 pub mod chat;
+mod compact;
 pub mod config;
 pub mod dflash;
+pub mod encoder;
 pub mod engine;
+pub mod fleet;
 pub mod gguf;
 pub mod json;
 pub mod kv;
@@ -26,12 +29,20 @@ pub mod metrics;
 pub mod model;
 pub mod mtp;
 pub mod ops;
+pub mod pace;
 pub mod precision;
+mod presplit;
+pub mod resident;
 pub mod sampler;
 pub mod server;
+pub mod speech;
+pub mod spill;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tokenizer;
+pub mod vision;
+pub mod wordpiece;
+pub mod workgroup;
 
 pub use config::Config;
 pub use engine::{Engine, GenParams, Stats};

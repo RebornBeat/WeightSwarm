@@ -16,3 +16,4 @@ pub mod capsule;
 pub mod levers;
 pub mod meb;
 pub mod search;
+pub mod spec;

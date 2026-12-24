@@ -4,15 +4,17 @@ use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
-use crate::{BLOCK, DeviceInfo, Error, Result, TILE, Weights, f16_to_f32};
+use crate::{BLOCK, DeviceInfo, Error, Result, SPARSE_BLOCK, TILE, Weights, f16_to_f32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     F32,
     F16,
     Bf16,
     Q8,
     Q4,
+    Sparse,
+    Ternary,
 }
 
 impl Kind {
@@ -26,6 +28,8 @@ impl Kind {
             ),
             Kind::Q8 => Q8_BODY.to_string(),
             Kind::Q4 => Q4_BODY.to_string(),
+            Kind::Sparse => SPARSE_BODY.to_string(),
+            Kind::Ternary => TERNARY_BODY.to_string(),
         };
         SHADER.replace("//ACCUMULATE", &body)
     }
@@ -171,17 +175,68 @@ const Q4_BODY: &str = r#"
         }
 "#;
 
+const SPARSE_BODY: &str = r#"
+        for (var blk = t; blk < part.stride; blk = blk + 64u) {
+            let d = sc[row * part.stride + blk];
+            let qb = (row * part.stride + blk) * 5u;
+            let places = w[qb + 4u];
+            var s = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+            for (var g = 0u; g < 8u; g = g + 1u) {
+                let wd = w[qb + (g >> 1u)] >> (16u * (g & 1u));
+                let v0 = f32(bitcast<i32>(wd << 24u) >> 24u);
+                let v1 = f32(bitcast<i32>(wd << 16u) >> 24u);
+                let p = places >> (4u * g);
+                let k = blk * 32u + g * 4u;
+                for (var j = 0u; j < 4u; j = j + 1u) {
+                    if (b0 + j < call.batch) {
+                        let at = (b0 + j) * cols + k;
+                        s[j] = s[j] + v0 * x[at + (p & 3u)] + v1 * x[at + ((p >> 2u) & 3u)];
+                    }
+                }
+            }
+            for (var j = 0u; j < 4u; j = j + 1u) {
+                acc[j] = acc[j] + d * s[j];
+            }
+        }
+"#;
+
+// `t` walks the words: 8 per step of 128 weights
+const TERNARY_BODY: &str = r#"
+        for (var i = t; i < part.stride * 8u; i = i + 64u) {
+            let wd = w[row * part.stride * 8u + i];
+            let base = (i >> 3u) * 128u + (i & 7u) * 4u;
+            for (var e = 0u; e < 16u; e = e + 1u) {
+                // bits 2e: plane e mod 4 of byte e / 4
+                let k = base + (e >> 2u) + (e & 3u) * 32u;
+                if (k < cols) {
+                    let v = f32((wd >> (2u * e)) & 3u) - 1.0;
+                    for (var j = 0u; j < 4u; j = j + 1u) {
+                        if (b0 + j < call.batch) {
+                            acc[j] = acc[j] + v * x[(b0 + j) * cols + k];
+                        }
+                    }
+                }
+            }
+        }
+"#;
+
 /// A device, its queue and the compiled kernels. Cheap to share (`Arc`).
 pub struct WgpuGpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     info: DeviceInfo,
-    max_binding: u64,
+    pub(crate) max_binding: u64,
+    /// Layer operations: compiled kernels, commands not yet submitted, a placeholder binding.
+    pub(crate) ops: Mutex<Vec<(crate::wgpu_layers::Op, Arc<wgpu::ComputePipeline>)>>,
+    pub(crate) pending: Mutex<Option<wgpu::CommandEncoder>>,
+    pub(crate) unit: std::sync::OnceLock<wgpu::Buffer>,
+    /// The driver's compiled kernels and the file they are kept in between runs (Vulkan).
+    kept: Option<(wgpu::PipelineCache, std::path::PathBuf, String)>,
     pipelines: Mutex<Vec<(Kind, Arc<Pipeline>)>>,
     io: Mutex<Io>,
 }
 
-struct Pipeline {
+pub(crate) struct Pipeline {
     pipeline: wgpu::ComputePipeline,
     weights_layout: wgpu::BindGroupLayout,
     io_layout: wgpu::BindGroupLayout,
@@ -195,7 +250,47 @@ struct Io {
     stage: Option<(wgpu::Buffer, u64)>,
 }
 
+/// What this device's driver compiled in earlier runs. A file that is damaged or from another device or driver is not used.
+fn kernel_cache(
+    device: &wgpu::Device,
+    ai: &wgpu::AdapterInfo,
+) -> Option<(wgpu::PipelineCache, std::path::PathBuf, String)> {
+    use crate::native::cache;
+    let dir =
+        cache::dir().filter(|_| device.features().contains(wgpu::Features::PIPELINE_CACHE))?;
+    let key = cache::key(
+        "wgpu",
+        &wgpu::util::pipeline_cache_key(ai)?,
+        &ai.driver_info,
+        env!("CARGO_PKG_VERSION"),
+    );
+    let data = cache::load(&dir, &key);
+    // SAFETY: the data was returned by `get_data` of such a cache under the same key and its checksum holds; the driver
+    // checks its own header too and starts empty on a mismatch (`fallback`).
+    let c = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("kernels"),
+            data: data.as_deref(),
+            fallback: true,
+        })
+    };
+    Some((c, dir, key))
+}
+
 impl WgpuGpu {
+    pub(crate) fn kept(&self) -> Option<&wgpu::PipelineCache> {
+        self.kept.as_ref().map(|k| &k.0)
+    }
+
+    /// Saves the compiled kernels, after one was added.
+    pub(crate) fn keep(&self) {
+        if let Some((c, dir, key)) = &self.kept
+            && let Some(data) = c.get_data()
+        {
+            crate::native::cache::store(dir, key, &data);
+        }
+    }
+
     /// Opens the best adapter wgpu offers (a discrete GPU first). Set `WGPU_BACKEND` (for example
     /// `vulkan`) to pick a backend; `allow_software` accepts a CPU-emulated device.
     pub fn new(allow_software: bool) -> Result<Arc<WgpuGpu>> {
@@ -229,7 +324,7 @@ impl WgpuGpu {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("weightswarm"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
                 required_limits: wgpu::Limits {
                     max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
                     max_buffer_size: limits.max_buffer_size,
@@ -239,9 +334,13 @@ impl WgpuGpu {
             })
             .await
             .map_err(|e| Error::Device(e.to_string()))?;
+        let kept = kernel_cache(&device, &ai);
         let max_binding =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
         Ok(Arc::new(WgpuGpu {
+            ops: Mutex::default(),
+            pending: Mutex::new(None),
+            unit: Default::default(),
             device,
             queue,
             info: DeviceInfo {
@@ -250,6 +349,7 @@ impl WgpuGpu {
                 kind: format!("{:?}", ai.device_type),
             },
             max_binding,
+            kept,
             pipelines: Mutex::new(Vec::new()),
             io: Mutex::new(Io::default()),
         }))
@@ -259,7 +359,7 @@ impl WgpuGpu {
         &self.info
     }
 
-    fn pipeline(&self, kind: Kind) -> Arc<Pipeline> {
+    pub(crate) fn pipeline(&self, kind: Kind) -> Arc<Pipeline> {
         let mut cache = self.pipelines.lock().unwrap();
         if let Some((_, p)) = cache.iter().find(|(k, _)| *k == kind) {
             return p.clone();
@@ -322,8 +422,9 @@ impl WgpuGpu {
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.kept(),
             });
+        self.keep();
         let p = Arc::new(Pipeline {
             pipeline,
             weights_layout,
@@ -333,7 +434,7 @@ impl WgpuGpu {
         p
     }
 
-    fn storage(&self, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    pub(crate) fn storage(&self, label: &str, bytes: &[u8]) -> wgpu::Buffer {
         // a binding must be a multiple of 4 bytes and never empty
         let mut padded;
         let data = if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
@@ -349,6 +450,87 @@ impl WgpuGpu {
                 contents: data,
                 usage: wgpu::BufferUsages::STORAGE,
             })
+    }
+
+    pub(crate) fn io_bind(
+        &self,
+        pipe: &Pipeline,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        batch: usize,
+    ) -> wgpu::BindGroup {
+        let g = self;
+        let call = g
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&CallParams {
+                    batch: batch as u32,
+                    _pad: [0; 3],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.io_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: x.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: y.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: call.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Copies the first `bytes` of a mappable buffer out, waiting for the work that fills it.
+    fn map_read(&self, stage: &wgpu::Buffer, bytes: u64, out: &mut [f32]) -> Result<()> {
+        let slice = stage.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| Error::Readback(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| Error::Readback(e.to_string()))?
+            .map_err(|e| Error::Readback(e.to_string()))?;
+        out.copy_from_slice(bytemuck::cast_slice(&slice.get_mapped_range()));
+        stage.unmap();
+        Ok(())
+    }
+
+    /// Submits the pending layer operations together with a copy of `buf`, and waits for it.
+    pub(crate) fn read_back(&self, buf: &wgpu::Buffer, out: &mut [f32]) -> Result<()> {
+        if out.is_empty() {
+            self.flush();
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(out) as u64;
+        let mut io = self.io.lock().unwrap_or_else(|p| p.into_inner());
+        let stage = self.grown(
+            &mut io.stage,
+            bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let mut enc =
+            pending.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        enc.copy_buffer_to_buffer(buf, 0, stage, 0, bytes);
+        self.queue.submit([enc.finish()]);
+        self.map_read(stage, bytes, out)
     }
 
     fn grown<'a>(
@@ -433,6 +615,18 @@ impl WgpuMatrix {
                 cols / BLOCK * (4 + 16),
                 !cols.is_multiple_of(BLOCK) || b.len() != rows * (cols / BLOCK) * 18,
             ),
+            Weights::Sparse(b) => (
+                Kind::Sparse,
+                cols / BLOCK,
+                cols / BLOCK * (4 + 20),
+                !cols.is_multiple_of(BLOCK) || b.len() != rows * (cols / BLOCK) * SPARSE_BLOCK,
+            ),
+            Weights::Ternary(b) => (
+                Kind::Ternary,
+                cols.div_ceil(128),
+                cols.div_ceil(128) * 32,
+                b.len() != rows * cols.div_ceil(128) * 32,
+            ),
         };
         if bad {
             return Err(Error::Shape(format!(
@@ -462,8 +656,16 @@ impl WgpuMatrix {
                     }
                     (out, Vec::new())
                 }
-                Weights::Q8_0(b) | Weights::Q4_0(b) => {
-                    let bb = if kind == Kind::Q8 { 34 } else { 18 };
+                Weights::Ternary(b) => (
+                    b[first * row_bytes..(first + n) * row_bytes].to_vec(),
+                    Vec::new(),
+                ),
+                Weights::Q8_0(b) | Weights::Q4_0(b) | Weights::Sparse(b) => {
+                    let bb = match kind {
+                        Kind::Q8 => 34,
+                        Kind::Sparse => SPARSE_BLOCK,
+                        _ => 18,
+                    };
                     let blocks = &b[first * stride * bb..(first + n) * stride * bb];
                     let mut scales = Vec::with_capacity(n * stride);
                     let mut quants = Vec::with_capacity(n * stride * (bb - 2));
@@ -540,6 +742,32 @@ impl WgpuMatrix {
         self.resident
     }
 
+    pub(crate) fn gpu(&self) -> &Arc<WgpuGpu> {
+        &self.gpu
+    }
+
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        pipe: &Pipeline,
+        bind: &wgpu::BindGroup,
+        batch: usize,
+    ) {
+        pass.set_pipeline(&pipe.pipeline);
+        pass.set_bind_group(1, bind, &[]);
+        let limit = 65535usize;
+        for part in &self.parts {
+            pass.set_bind_group(0, &part.bind, &[]);
+            let (gx, gy) = (part.rows.min(limit), part.rows.div_ceil(limit));
+            pass.dispatch_workgroups(gx as u32, gy as u32, batch.div_ceil(TILE) as u32);
+            debug_assert!(part.first + part.rows <= self.rows);
+        }
+    }
+
     /// `ys[b·rows + r] = Σₖ W[r,k]·xs[b·cols + k]` for each of `batch` inputs.
     pub fn matmul(&self, xs: &[f32], batch: usize, ys: &mut [f32]) -> Result<()> {
         if xs.len() != batch * self.cols || ys.len() != batch * self.rows {
@@ -575,74 +803,25 @@ impl WgpuMatrix {
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
         g.queue.write_buffer(x, 0, bytemuck::cast_slice(xs));
-        let call = g
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&CallParams {
-                    batch: batch as u32,
-                    _pad: [0; 3],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipe.io_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: x.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: y.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: call.as_entire_binding(),
-                },
-            ],
-        });
+        let bind = g.io_bind(&pipe, x, y, batch);
         let mut enc = g.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(1, &bind, &[]);
-            let limit = 65535usize;
-            for part in &self.parts {
-                pass.set_bind_group(0, &part.bind, &[]);
-                let (gx, gy) = (part.rows.min(limit), part.rows.div_ceil(limit));
-                pass.dispatch_workgroups(gx as u32, gy as u32, batch.div_ceil(TILE) as u32);
-                debug_assert!(part.first + part.rows <= self.rows);
-            }
-        }
+        self.dispatch(
+            &mut enc.begin_compute_pass(&Default::default()),
+            &pipe,
+            &bind,
+            batch,
+        );
         enc.copy_buffer_to_buffer(y, 0, stage, 0, yb);
         g.queue.submit([enc.finish()]);
-        let slice = stage.slice(..yb);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        g.device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|e| Error::Readback(e.to_string()))?;
-        rx.recv()
-            .map_err(|e| Error::Readback(e.to_string()))?
-            .map_err(|e| Error::Readback(e.to_string()))?;
-        {
-            let view = slice.get_mapped_range();
-            ys.copy_from_slice(bytemuck::cast_slice(&view));
-        }
-        stage.unmap();
-        Ok(())
+        g.map_read(stage, yb, ys)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn gpu() -> Option<Arc<WgpuGpu>> {
+    pub(crate) fn gpu() -> Option<Arc<WgpuGpu>> {
         match WgpuGpu::new(true) {
             Ok(g) => {
                 eprintln!("GPU test device: {:?}", g.info());
@@ -660,7 +839,7 @@ mod tests {
         }
     }
 
-    fn data(n: usize, seed: u64) -> Vec<f32> {
+    pub(crate) fn data(n: usize, seed: u64) -> Vec<f32> {
         let mut s = seed;
         (0..n)
             .map(|_| {
@@ -684,7 +863,7 @@ mod tests {
         ys.into_iter().map(|v| v as f32).collect()
     }
 
-    fn close(a: &[f32], b: &[f32], what: &str) {
+    pub(crate) fn close(a: &[f32], b: &[f32], what: &str) {
         let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
         let worst = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
         assert!(
@@ -815,14 +994,85 @@ mod tests {
     }
 
     #[test]
+    fn sparse_and_ternary_kernels_match_the_decoded_weights() {
+        let Some(gpu) = gpu() else { return };
+        for (rows, cols, batch) in [(3, 32, 1), (50, 64, 2), (129, 160, 5), (17, 2048, 4)] {
+            let (mut bytes, mut wide) = quant_rows(true, rows, cols, 11);
+            assert!(crate::pack_sparse(&bytes).is_none(), "nothing is zero yet");
+            for (b, w) in bytes.chunks_exact_mut(34).zip(wide.chunks_exact_mut(BLOCK)) {
+                for g in 0..8 {
+                    // zero, one, two or three of four are dropped, but at least two
+                    let gone =
+                        [[0, 1, 9], [2, 3, 9], [0, 3, 1], [1, 2, 9]][(g + b[2] as usize) % 4];
+                    for i in gone.into_iter().filter(|i| *i < 4) {
+                        b[2 + 4 * g + i] = 0;
+                        w[4 * g + i] = 0.0;
+                    }
+                }
+            }
+            let packed = crate::pack_sparse(&bytes).unwrap();
+            assert_eq!(packed.len() * 34, bytes.len() * SPARSE_BLOCK);
+            let xs = data(batch * cols, 3);
+            let m = WgpuMatrix::upload(&gpu, rows, cols, Weights::Sparse(&packed)).unwrap();
+            let mut got = vec![0.0; batch * rows];
+            m.matmul(&xs, batch, &mut got).unwrap();
+            let want = reference(&wide, rows, cols, &xs, batch);
+            close(&got, &want, &format!("sparse {rows}x{cols} b{batch}"));
+        }
+        for (rows, cols, batch) in [(3, 5, 1), (50, 128, 2), (9, 300, 5), (17, 2048, 4)] {
+            let w: Vec<f32> = data(rows * cols, 4)
+                .iter()
+                .map(|v| (v * 3.0).round().clamp(-1.0, 1.0))
+                .collect();
+            let row = cols.div_ceil(128) * 32;
+            let mut bytes = vec![0u8; rows * row];
+            for (i, w) in w.iter().enumerate() {
+                let (r, c) = (i / cols, i % cols);
+                bytes[r * row + c / 128 * 32 + c % 32] |= ((w + 1.0) as u8) << (2 * (c % 128 / 32));
+            }
+            // whole numbers, as these models' rounded inputs are: the sums are exact
+            let xs: Vec<f32> = data(batch * cols, 3)
+                .iter()
+                .map(|v| (v * 254.0).round())
+                .collect();
+            let m = WgpuMatrix::upload(&gpu, rows, cols, Weights::Ternary(&bytes)).unwrap();
+            let mut got = vec![0.0; batch * rows];
+            m.matmul(&xs, batch, &mut got).unwrap();
+            assert_eq!(got, reference(&w, rows, cols, &xs, batch));
+        }
+    }
+
+    #[test]
+    fn compiled_kernels_are_kept_between_devices() {
+        let Some(gpu) = gpu() else { return };
+        let Some((_, dir, key)) = &gpu.kept else {
+            eprintln!("this driver has no pipeline cache");
+            return;
+        };
+        let m = WgpuMatrix::upload(&gpu, 1, 1, Weights::F32(&[2.0])).unwrap();
+        assert!(crate::native::cache::load(dir, key).is_some_and(|d| !d.is_empty()));
+        // a second device starts from the file and computes the same
+        let again = WgpuGpu::new(true).unwrap();
+        let n = WgpuMatrix::upload(&again, 1, 1, Weights::F32(&[2.0])).unwrap();
+        let (mut a, mut b) = ([0.0], [0.0]);
+        m.matmul(&[3.0], 1, &mut a).unwrap();
+        n.matmul(&[3.0], 1, &mut b).unwrap();
+        assert_eq!((a, b), ([6.0], [6.0]));
+    }
+
+    #[test]
     fn a_matrix_larger_than_one_binding_is_split_and_still_exact() {
         let Some(gpu) = gpu() else { return };
         // force several parts by shrinking the binding limit on a private context
         let small = Arc::new(WgpuGpu {
+            ops: Mutex::default(),
+            pending: Mutex::new(None),
+            unit: Default::default(),
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
             info: gpu.info.clone(),
             max_binding: 4096,
+            kept: None,
             pipelines: Mutex::new(Vec::new()),
             io: Mutex::new(Io::default()),
         });

@@ -14,3 +14,6 @@ pollster = "0.4"
 thiserror.workspace = true
 tracing.workspace = true
 wgpu = { version = "25", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
+
+[dev-dependencies]
+libm = "0.2"

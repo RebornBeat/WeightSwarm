@@ -53,8 +53,11 @@ fn c_program_reads_a_tensor() {
     // the same profile (a no-op when already fresh).
     let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     build.args(["build", "-p", "ws-ffi"]);
-    if lib_dir.file_name().is_some_and(|n| n == "release") {
-        build.arg("--release");
+    match lib_dir.file_name().and_then(|n| n.to_str()) {
+        None | Some("debug") => {}
+        Some(profile) => {
+            build.args(["--profile", profile]);
+        }
     }
     assert!(
         build.status().unwrap().success(),

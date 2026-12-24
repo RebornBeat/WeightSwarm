@@ -43,6 +43,7 @@ typedef enum ws_residency_state {
 typedef struct ws_store ws_store;
 typedef struct ws_provider ws_provider;
 typedef struct ws_prefetch ws_prefetch;
+typedef struct ws_session ws_session;
 
 typedef struct ws_tensor_info {
     uint64_t file_offset;   /* offset inside its file */
@@ -89,6 +90,9 @@ ws_status ws_tensor_read(const ws_provider *p, const char *name, void *dst, size
 ws_status ws_range_read(const ws_provider *p, const char *file, uint64_t offset, uint64_t len,
                         void *dst, size_t dst_len, ws_lane lane, uint64_t deadline_ms);
 
+/* Size in bytes of a manifest file (what ws_range_read addresses). */
+ws_status ws_file_size_get(const ws_provider *p, const char *file, uint64_t *out);
+
 ws_status ws_tensor_residency(const ws_provider *p, const char *name, ws_residency *out);
 
 /* Starts background fetching of the named tensors, in order. */
@@ -100,7 +104,42 @@ void ws_prefetch_free(ws_prefetch *h);  /* does not cancel */
 
 /* JSON document of provider statistics; free with ws_string_free. */
 char *ws_provider_stats_json(const ws_provider *p);
+/* JSON description of the model: name, revision, license, architecture, files (path, size). */
+char *ws_manifest_json(const ws_provider *p);
 void ws_string_free(char *s);
+
+/* ---- sessions: what an engine is running, and what it tells us while it runs ---- */
+
+/* How this machine should run a stored model, chosen among its stored variants: JSON as printed by `weightswarm plan
+ * --json`. `profile` is interactive, max_speed, throughput, quality_first, memory_constrained or balanced (NULL:
+ * interactive); context 0 means 4096. Free with ws_string_free. */
+char *ws_recommend_config_json(const ws_store *s, const char *reference, const char *profile, uint32_t context);
+
+/* A session holds one model, which can be replaced. All session calls may be made from any thread. */
+ws_session *ws_session_begin(const ws_store *s, const char *reference, uint64_t ram_budget_bytes);
+void ws_session_end(ws_session *h);
+
+/* The model the session holds now, as a provider handle of your own (free with ws_provider_free). A handle keeps
+ * reading the model it was made for, also after a swap or the end of the session. */
+ws_provider *ws_session_provider(const ws_session *h);
+
+/* Replaces the session's model. With warm != 0 the next model is read first (blocking this call only) while the
+ * current one stays in place; if that fails, nothing changes. */
+ws_status ws_session_swap(const ws_session *h, const char *reference, int warm);
+
+/* The draft model that belongs to this session; NULL detaches it. */
+ws_status ws_session_attach_speculator(const ws_session *h, const char *reference);
+ws_provider *ws_session_speculator(const ws_session *h);
+
+/* Router feedback for mixture-of-experts models whose experts are separate tensors. Call ws_route_begin before a pass
+ * (tokens may be NULL), then ws_route_stats once per layer with tokens x per_token expert numbers. The read_ahead most
+ * likely experts of the next layer start loading at background priority. WS_INVALID_ARGUMENT if the model has none. */
+void ws_route_begin(const ws_session *h, const uint32_t *tokens, size_t n);
+ws_status ws_route_stats(const ws_session *h, uint32_t layer, const uint32_t *experts, size_t tokens,
+                         size_t per_token, size_t read_ahead);
+
+/* JSON: the model, the speculator, and what the routes have taught. Free with ws_string_free. */
+char *ws_session_json(const ws_session *h);
 
 #ifdef __cplusplus
 }

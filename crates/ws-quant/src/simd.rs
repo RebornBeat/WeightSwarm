@@ -4,15 +4,18 @@
 //! quantized rows, attention scores, LoRA projections), so results never
 //! depend on *which* kernel computed them — only on the machine's chosen
 //! instruction set, fixed for the life of the process. Lane `l` of 32
-//! accumulates elements `l, l+32, l+64, …`; the lanes are then summed in
-//! index order and any tail (< 32 elements) is added sequentially. The
+//! accumulates elements `l, l+32, l+64, …`; the lanes are then summed as
+//! a fixed tree (`reduce`) and any tail (< 32 elements) is added sequentially. The
 //! AVX2+FMA path and the portable path follow exactly this structure and
 //! differ only in the rounding of fused multiply-adds.
 
 const LANES: usize = 32;
 
+/// The 32 lanes as a tree of additions: `(a0 + a8) + (a16 + a24)` per eighth, then pairs, then halves. A vector unit does
+/// this in a handful of instructions, where adding in index order costs more than a short dot product itself.
 fn reduce(acc: &[f32; LANES]) -> f32 {
-    acc.iter().sum()
+    let t: [f32; 8] = std::array::from_fn(|i| (acc[i] + acc[i + 8]) + (acc[i + 16] + acc[i + 24]));
+    ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]))
 }
 
 /// Portable implementation (the compiler vectorises the independent lanes).
@@ -34,8 +37,20 @@ pub fn dot_portable(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{LANES, reduce};
+    use super::LANES;
     use std::arch::x86_64::*;
+
+    /// `super::reduce` on registers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn reduce(a: [__m256; 4]) -> f32 {
+        let t = _mm256_add_ps(_mm256_add_ps(a[0], a[1]), _mm256_add_ps(a[2], a[3]));
+        let h = _mm256_hadd_ps(_mm256_hadd_ps(t, t), _mm256_setzero_ps());
+        _mm_cvtss_f32(_mm_add_ss(
+            _mm256_castps256_ps128(h),
+            _mm256_extractf128_ps::<1>(h),
+        ))
+    }
 
     /// # Safety
     /// The CPU must support AVX2 and FMA (checked by the caller).
@@ -72,12 +87,42 @@ mod x86 {
                 );
                 i += LANES;
             }
-            let mut lanes = [0f32; LANES];
-            _mm256_storeu_ps(lanes.as_mut_ptr(), a0);
-            _mm256_storeu_ps(lanes.as_mut_ptr().add(8), a1);
-            _mm256_storeu_ps(lanes.as_mut_ptr().add(16), a2);
-            _mm256_storeu_ps(lanes.as_mut_ptr().add(24), a3);
-            let mut s = reduce(&lanes);
+            let mut s = reduce([a0, a1, a2, a3]);
+            for j in n..a.len() {
+                s += a[j] * b[j];
+            }
+            s
+        }
+    }
+
+    /// [`dot_avx2`] with its four 8-lane accumulators held in two registers: the same operations on the same lanes.
+    ///
+    /// # Safety
+    /// The CPU must support AVX-512 F, AVX2 and FMA.
+    #[target_feature(enable = "avx2,fma,avx512f")]
+    pub unsafe fn dot_avx512(a: &[f32], b: &[f32]) -> f32 {
+        debug_assert_eq!(a.len(), b.len());
+        let n = a.len() / LANES * LANES;
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        // SAFETY: every load below reads 16 f32s at offsets < n <= len, inside both slices.
+        unsafe {
+            let (mut lo, mut hi) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+            let mut i = 0;
+            while i < n {
+                lo = _mm512_fmadd_ps(_mm512_loadu_ps(pa.add(i)), _mm512_loadu_ps(pb.add(i)), lo);
+                let (x, y) = (
+                    _mm512_loadu_ps(pa.add(i + 16)),
+                    _mm512_loadu_ps(pb.add(i + 16)),
+                );
+                hi = _mm512_fmadd_ps(x, y, hi);
+                i += LANES;
+            }
+            let half = |v: __m512| {
+                let top = _mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v));
+                [_mm512_castps512_ps256(v), _mm256_castpd_ps(top)]
+            };
+            let ([a0, a1], [a2, a3]) = (half(lo), half(hi));
+            let mut s = reduce([a0, a1, a2, a3]);
             for j in n..a.len() {
                 s += a[j] * b[j];
             }
@@ -112,11 +157,7 @@ mod x86 {
                 i += LANES;
             }
             for j in 0..N {
-                let mut lanes = [0f32; LANES];
-                for q in 0..4 {
-                    _mm256_storeu_ps(lanes.as_mut_ptr().add(8 * q), acc[j][q]);
-                }
-                let mut s = reduce(&lanes);
+                let mut s = reduce(acc[j]);
                 for t in n..a.len() {
                     s += a[t] * *xs[j].add(t);
                 }
@@ -148,9 +189,25 @@ pub(crate) fn use_avx2() -> bool {
     }
 }
 
+/// AVX-512 F on top of [`use_avx2`] (`WEIGHTSWARM_NO_AVX512=1` turns it off).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn use_avx512() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use_avx2()
+            && is_x86_feature_detected!("avx512f")
+            && std::env::var_os("WEIGHTSWARM_NO_AVX512").is_none()
+    })
+}
+
 /// Dot product of two equal-length slices.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "dot of unequal lengths");
+    #[cfg(target_arch = "x86_64")]
+    if a.len() >= LANES && use_avx512() {
+        // SAFETY: `use_avx512` verified AVX-512 F, AVX2 and FMA support.
+        return unsafe { x86::dot_avx512(a, b) };
+    }
     #[cfg(target_arch = "x86_64")]
     if a.len() >= LANES && use_avx2() {
         // SAFETY: `use_avx2` verified AVX2 and FMA support.

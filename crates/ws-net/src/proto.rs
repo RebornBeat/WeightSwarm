@@ -139,6 +139,15 @@ pub enum Request {
     PunchNotify {
         requester: Contact,
     },
+    /// Contribute how often the experts of a model were used (each layer's shares in units of 1/65535).
+    SubmitUsage {
+        model: ObjectId,
+        usage: Vec<Vec<u16>>,
+    },
+    /// Ask how often they are used by others.
+    GetUsage {
+        model: ObjectId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,6 +184,8 @@ pub enum Response {
     /// The service refused (e.g. share-ratio gate).
     Denied(String),
     Error(String),
+    /// Reporters and typical use; `None` when too few reported.
+    Usage(Option<(u32, Vec<Vec<u16>>)>),
 }
 
 pub fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {

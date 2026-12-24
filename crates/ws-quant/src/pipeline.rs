@@ -77,6 +77,9 @@ where
     let (in_tx, in_rx): (SyncSender<Job>, Receiver<Job>) = sync_channel(depth);
     let (out_tx, out_rx) = sync_channel::<(u64, Derived)>(depth);
     let in_rx = Arc::new(Mutex::new(in_rx));
+    // Credits bound everything between the producer and the consumer, including the reorder buffer: without them a
+    // slow tensor at the head of the line lets the others finish and pile up behind it without limit.
+    let (credit_tx, credit_rx) = sync_channel::<()>(workers + 2 * depth + 2);
 
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -101,11 +104,14 @@ where
                 while let Some(d) = held.remove(&next) {
                     consume(d);
                     next += 1;
+                    let _ = credit_rx.try_recv();
                 }
             }
         });
         let mut seq = 0u64;
         produce(&mut |t| {
+            // blocks while the pipeline already holds its limit of unconsumed tensors
+            let _ = credit_tx.send(());
             let _ = in_tx.send((seq, t));
             seq += 1;
         });
@@ -211,12 +217,21 @@ mod tests {
             workers: 4,
             queue_depth: 4,
         };
-        let mut inputs: Vec<RawTensor> = (0..n).map(|i| tensor(i, 128, 512)).collect(); // built before timing starts
-        let compute_probe = {
+        // size the tensors so one takes at least ~8 ms to quantize on this machine (a fast CPU makes the fixed
+        // 128-row size too cheap for overlap to show), measured warm
+        let mut rows = 128;
+        let compute_probe = loop {
+            let t = tensor(0, rows, 512);
+            derive_one(tensor(0, rows, 512), Format::Q5_1); // warm up
             let s = Instant::now();
-            derive_one(tensor(0, 128, 512), Format::Q5_1);
-            s.elapsed()
+            derive_one(t, Format::Q5_1);
+            let e = s.elapsed();
+            if e >= Duration::from_millis(8) || rows >= 1 << 16 {
+                break e;
+            }
+            rows *= 2;
         };
+        let mut inputs: Vec<RawTensor> = (0..n).map(|i| tensor(i, rows, 512)).collect(); // built before timing starts
         let fetch = Duration::from_millis(15).max(compute_probe);
         inputs.reverse();
         let serial_estimate = (fetch + compute_probe) * n as u32;

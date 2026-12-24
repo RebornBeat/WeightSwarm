@@ -474,6 +474,36 @@ impl QuantMatrix {
 }
 
 impl QuantMatrix {
+    /// Whether products with this matrix take the int8 path (and so can share quantized inputs).
+    pub fn uses_int8(&self) -> bool {
+        crate::int8::enabled()
+            && crate::int8::supports(self.format)
+            && self.cols.is_multiple_of(BLOCK)
+    }
+
+    /// [`matmul_rows`](Self::matmul_rows) for inputs already quantized with [`crate::int8::quantize_batch`]; only valid
+    /// when [`uses_int8`](Self::uses_int8). Same bits as quantizing inside the call.
+    pub fn matmul_rows_acts(
+        &self,
+        acts: &[crate::int8::QuantizedActs],
+        first_row: usize,
+        n_rows: usize,
+        out: &mut [f32],
+    ) {
+        assert!(self.uses_int8());
+        assert_eq!(out.len(), acts.len() * n_rows);
+        assert!(first_row + n_rows <= self.rows, "row range out of bounds");
+        crate::int8::matmul_rows_acts(
+            self.format,
+            &self.data,
+            self.cols,
+            acts,
+            first_row,
+            n_rows,
+            out,
+        );
+    }
+
     /// Batched `Y = X·Wᵀ` for rows `first_row .. first_row + n_rows`: `xs` holds
     /// `batch` input vectors back to back (`batch × cols`) and `out` receives
     /// `batch × n_rows` values (`out[b * n_rows + r]`). Each weight block is

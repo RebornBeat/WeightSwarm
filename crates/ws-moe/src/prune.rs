@@ -6,7 +6,8 @@
 //! usage-weighted average and (b) removals of the least-used survivors, then
 //! reports the damage a proposal would do — the routing mass that must be
 //! redirected and the weight error introduced — so the caller can accept or
-//! refuse it. Nothing here edits a model; it produces a plan.
+//! refuse it. Nothing here edits a model; it produces a plan, which
+//! `weightswarm quantize --merge-experts` carries out.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {

@@ -113,6 +113,8 @@ pub struct Tokenizer {
     pub eos: Vec<u32>,
     /// The model's own text-splitting rules (Llama 3, Qwen, GPT-2), when its tokenizer.json has them.
     pretok: Option<PreTok>,
+    /// A piece that is a token as a whole is not taken apart, even where the merges do not lead to it.
+    whole_words: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,12 +334,10 @@ impl Tokenizer {
             .enumerate()
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
-        // Text is valid UTF-8, so the bytes 0xC0, 0xC1 and 0xF5..=0xFF can never occur; real vocabularies
-        // (GPT-NeoX-20B's among them) leave those single-byte tokens out, and that is not an error.
-        let never_in_utf8 = |b: usize| b == 0xC0 || b == 0xC1 || b >= 0xF5;
-        if let Some(b) = (0..256)
-            .filter(|b| !never_in_utf8(*b))
-            .find(|b| !vocab.contains_key(&to_char[*b].to_string()))
+        // Small vocabularies (SmolLM's) leave out bytes that their training text did not have, and such bytes are then
+        // dropped, as other engines do. One without the letters is not a byte-level vocabulary at all.
+        if let Some(b) =
+            (b'a'..=b'z').find(|b| !vocab.contains_key(&to_char[*b as usize].to_string()))
         {
             return Err(Error::Tokenizer(format!(
                 "vocabulary lacks the single-byte token for byte {b}"
@@ -364,11 +364,17 @@ impl Tokenizer {
             add_bos: false,
             eos: Vec::new(),
             pretok: None,
+            whole_words: false,
         })
     }
 
     pub fn vocab_size(&self) -> usize {
         self.tokens.len()
+    }
+
+    /// Whether every token number means the same in both.
+    pub fn same_tokens(&self, other: &Tokenizer) -> bool {
+        self.tokens == other.tokens
     }
 
     pub fn token_id(&self, s: &str) -> Option<u32> {
@@ -390,8 +396,11 @@ impl Tokenizer {
             .ok_or_else(|| Error::Tokenizer("no 'model' section".into()))?;
         let vocab_obj = model.get("vocab").and_then(|x| x.as_object());
         let (to_char, _) = byte_chars();
-        let byte_level =
-            vocab_obj.is_some_and(|m| to_char.iter().all(|c| m.contains_key(&c.to_string())));
+        let byte_level = vocab_obj.is_some_and(|m| {
+            (b'!'..=b'~')
+                .chain(*b" ")
+                .all(|b| m.contains_key(&to_char[b as usize].to_string()))
+        });
         let sentencepiece = model
             .get("byte_fallback")
             .and_then(|b| b.as_bool())
@@ -454,6 +463,7 @@ impl Tokenizer {
         }
         let mut t = Tokenizer::new(tokens, merges, specials)?;
         t.pretok = parse_pretok(v.get("pre_tokenizer").unwrap_or(&serde_json::Value::Null))?;
+        t.whole_words = model.get("ignore_merges").and_then(|b| b.as_bool()) == Some(true);
         // a TemplateProcessing post-processor that starts with a special token means "prepend BOS"
         fn first_special(v: &serde_json::Value) -> Option<String> {
             if let Some(single) = v.get("single").and_then(|s| s.as_array()) {
@@ -584,6 +594,7 @@ impl Tokenizer {
             add_bos: false,
             eos: Vec::new(),
             pretok: None,
+            whole_words: false,
         })
     }
 
@@ -593,6 +604,7 @@ impl Tokenizer {
             .strings("tokenizer.ggml.tokens")
             .ok_or_else(|| Error::Tokenizer("GGUF has no tokenizer.ggml.tokens".into()))?;
         let kind = h.str("tokenizer.ggml.model").unwrap_or("llama");
+        let mut add_bos = kind != "gpt2";
         let mut t = match kind {
             "gpt2" => {
                 let merges = h
@@ -612,7 +624,30 @@ impl Tokenizer {
                     .filter(|(i, t)| matches!(types.get(*i), Some(3 | 4)) && !t.is_empty())
                     .map(|(i, t)| (t.clone(), i as u32))
                     .collect();
-                Tokenizer::new(tokens, merges, specials)?
+                let mut t = Tokenizer::new(tokens, merges, specials)?;
+                let pre = h.str("tokenizer.ggml.pre").unwrap_or("default");
+                let rules = crate::presplit::rules(pre).ok_or_else(|| {
+                    Error::Tokenizer(format!(
+                        "the way this file splits text ('{pre}') is not known here; pass the model's tokenizer.json"
+                    ))
+                })?;
+                add_bos = rules.add_bos;
+                t.whole_words = rules.whole_words;
+                t.pretok = Some(PreTok {
+                    steps: rules
+                        .steps
+                        .iter()
+                        .map(|p| {
+                            Ok(Step {
+                                re: compile(p)?,
+                                behavior: Behavior::Isolated,
+                                invert: false,
+                            })
+                        })
+                        .collect::<Result<_>>()?,
+                    add_prefix_space: false,
+                });
+                t
             }
             "llama" | "gemma" => {
                 let scores = h
@@ -632,8 +667,13 @@ impl Tokenizer {
                 )));
             }
         };
-        t.bos = h.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
-        t.add_bos = h.bool("tokenizer.ggml.add_bos_token").unwrap_or(false);
+        t.bos = h
+            .u64("tokenizer.ggml.bos_token_id")
+            .map(|v| v as u32)
+            .or_else(|| t.vocab.get("<s>").copied().filter(|_| t.spm.is_some()));
+        t.add_bos = h
+            .bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(add_bos && t.bos.is_some());
         t.eos = [
             "tokenizer.ggml.eos_token_id",
             "tokenizer.ggml.eot_token_id",
@@ -958,6 +998,11 @@ impl Tokenizer {
             .bytes()
             .map(|b| self.to_char[b as usize].to_string())
             .collect();
+        if self.whole_words
+            && let Some(id) = self.vocab.get(&parts.concat())
+        {
+            return vec![*id];
+        }
         loop {
             let best = parts
                 .windows(2)
@@ -974,7 +1019,14 @@ impl Tokenizer {
         }
         parts
             .iter()
-            .map(|p| self.vocab.get(p).copied().unwrap_or(0))
+            .flat_map(|p| match self.vocab.get(p) {
+                Some(id) => vec![*id],
+                // merged to something that is no token: its bytes, without those that have none
+                None => p
+                    .chars()
+                    .filter_map(|c| self.vocab.get(c.encode_utf8(&mut [0; 4]) as &str).copied())
+                    .collect(),
+            })
             .collect()
     }
 

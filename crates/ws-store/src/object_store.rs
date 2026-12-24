@@ -35,6 +35,15 @@ pub struct StoreStats {
     pub bytes: u64,
 }
 
+/// What is remembered of a removed manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Tombstone {
+    pub root: ObjectId,
+    pub name: String,
+    pub revision: String,
+    pub removed_unix: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct GcReport {
     pub orphans_removed: u64,
@@ -298,6 +307,8 @@ impl ObjectStore {
             &merged.to_json()?,
             true,
         )?;
+        // storing it again is a decision to have it
+        self.clear_tombstone(&root)?;
         Ok(root)
     }
 
@@ -343,7 +354,60 @@ impl ObjectStore {
         Ok(out)
     }
 
+    fn tombstone_path(&self, root: &ObjectId) -> PathBuf {
+        self.root.join("tombstones").join(format!("{root}.json"))
+    }
+
+    /// The record left by a removed manifest, so that its id is recognised instead of silently coming back.
+    pub fn tombstone(&self, root: &ObjectId) -> Option<Tombstone> {
+        let bytes = std::fs::read(self.tombstone_path(root)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Every removed manifest still on record, newest first.
+    pub fn tombstones(&self) -> Result<Vec<Tombstone>> {
+        let mut out: Vec<Tombstone> = match std::fs::read_dir(self.root.join("tombstones")) {
+            Ok(rd) => rd
+                .flatten()
+                .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        out.sort_by(|a, b| {
+            b.removed_unix
+                .cmp(&a.removed_unix)
+                .then(a.root.cmp(&b.root))
+        });
+        Ok(out)
+    }
+
+    /// Forgets that `root` was removed.
+    pub fn clear_tombstone(&self, root: &ObjectId) -> Result<()> {
+        match std::fs::remove_file(self.tombstone_path(root)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes a manifest, leaving a tombstone.
     pub fn remove_manifest(&self, root: &ObjectId) -> Result<()> {
+        if let Ok(env) = self.load_envelope(root) {
+            let t = Tombstone {
+                root: *root,
+                name: env.manifest.name.clone(),
+                revision: env.manifest.revision.clone(),
+                removed_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            };
+            fsutil::write_atomic(
+                &self.tmp(),
+                &self.tombstone_path(root),
+                &serde_json::to_vec_pretty(&t)?,
+                true,
+            )?;
+        }
         for p in [
             self.manifest_path(root),
             self.root.join("links").join(format!("{root}.json")),

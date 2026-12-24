@@ -83,6 +83,7 @@ async fn int8_activations_stay_close_to_the_float_path_and_keep_batched_equal_to
             &p,
             &config(),
             &LoadOptions {
+                prepack: false,
                 quantize: Some(fmt),
                 threads: 2,
                 ..LoadOptions::default()
@@ -95,6 +96,37 @@ async fn int8_activations_stay_close_to_the_float_path_and_keep_batched_equal_to
         ws_quant::int8::set_enabled(true);
         let (int8_batched, int8_single) =
             (logits(&model, &toks, false), logits(&model, &toks, true));
+        // the prepacked kernels: the same invariant exactly, and the same answer up to rounding
+        let packed = load_model(
+            &p,
+            &config(),
+            &LoadOptions {
+                prepack: true,
+                quantize: Some(fmt),
+                threads: 2,
+                ..LoadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches!(packed.layer(0).unwrap().wq, ws_runtime::Matrix::Packed(_)),
+            ws_quant::prepack::worthwhile()
+        );
+        let (many, one) = (logits(&packed, &toks, false), logits(&packed, &toks, true));
+        assert_eq!(
+            many, one,
+            "{fmt:?}: batched and single packed products agree"
+        );
+        let gap = many
+            .iter()
+            .flatten()
+            .zip(int8_batched.iter().flatten())
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("{fmt:?}: packed against unpacked int8, worst difference {gap:.2e}");
+        // a last-bit difference can move an activation to the next of its 255 levels, so this is not float rounding
+        let top = many.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(gap < 0.02 * top, "{fmt:?}: {gap} against {top}");
         ws_quant::int8::set_enabled(false);
         let scale = float
             .iter()

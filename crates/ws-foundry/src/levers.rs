@@ -172,8 +172,8 @@ pub static LEVERS: [Lever; 120] = [
         "Speculative-decoding auto-pairs",
         Ly::Speculation,
         S::Core,
-        P,
-        "ws-spec::portfolio (selection); draft catalog distribution via the generic asset path",
+        I,
+        "ws-spec::portfolio scores drafting methods; ws-runtime::engine drafts with n-grams, a second stored model (--draft-model), early exit, look-ahead or trained heads and adapts the length; --draft-model auto picks the largest stored model with the same tokens and at most a third of the size. The catalogue does not list pairs, and no acceptance rates come from the swarm",
         [Resident]
     ),
     lever!(
@@ -199,8 +199,8 @@ pub static LEVERS: [Lever; 120] = [
         "Self-speculative / early-exit decoding",
         Ly::Speculation,
         S::Conditional,
-        P,
-        "ws-runtime::engine ModelLm::early_exit (self-speculation from the model's own norm and head at an early layer, exactness tested); trained exit heads need training",
+        I,
+        "ws-runtime::engine ModelLm::early_exit, --early-exit DEPTH in run and serve: drafts with the model's own early layers, checked by the rest (exactness tested); no trained exit heads",
         [Resident]
     ),
     lever!(
@@ -263,7 +263,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Core,
         P,
-        "ws-infer::planner (priors); a wgpu backend now exists but real backend benchmarking needs real devices",
+        "ws-infer::planner ranks backends, ws-gpu picks CUDA, ROCm or wgpu, ws-quant::prepack picks the CPU kernel (AVX2, AVX-512 VNNI, AMX) at run time; device-resident layers exist on all three GPU routes (--gpu-resident) but were only run on a software Vulkan device",
         [Gpu]
     ),
     lever!(
@@ -281,7 +281,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Core,
         P,
-        "ws-gpu::native::cache: compiled CUDA/ROCm kernel images persisted per vendor+device+arch+source, checksummed, damage-tolerant (unit-tested); wgpu pipeline cache and any hardware run still outstanding",
+        "ws-gpu::native::cache: compiled CUDA/ROCm kernel images persisted per vendor+device+arch+source, checksummed, damage-tolerant (unit-tested); on Vulkan the driver's pipeline cache is kept in the same place; no start-up gain measured, as no hardware driver was run and the software one stores nothing",
         [Gpu]
     ),
     lever!(
@@ -298,8 +298,8 @@ pub static LEVERS: [Lever; 120] = [
         "Workload-aware request scheduling",
         Ly::Orchestration,
         S::Core,
-        P,
-        "ws-workflow::sched (SLO-aware policy + simulator); the runtime applies the plan",
+        I,
+        "ws-workflow::sched decides admission and prompt slices in ws-runtime::batch (--itl-target-ms, --ttft-target-ms, service_tier batch)",
         [Concurrent]
     ),
     lever!(
@@ -308,7 +308,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Memory,
         S::Core,
         I,
-        "ws-workflow::residency",
+        "ws-workflow::residency solves which served models stay loaded (ws-runtime::fleet, serve --also, --model-memory); drafts are loaded with their model, not solved for separately",
         []
     ),
     lever!(
@@ -317,7 +317,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Hardware,
         S::Core,
         I,
-        "ws-infer::topology (nvidia-smi topo matrix, NUMA cpulists, best GPU group)",
+        "ws-infer::topology in probe and plan (nvidia-smi matrix, NUMA lists, best GPU group); tested on recorded listings, no multi-GPU machine was available",
         [Gpu]
     ),
     lever!(
@@ -353,7 +353,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Unique,
         I,
-        "ws-telemetry::aggregate::ExpertHistogram + ws-moe::predict",
+        "ws-telemetry::aggregate::UsageBook over the swarm (node --share-measurements): per-layer use of experts, one vote per node, median, noise, at least five reporters; ws-runtime::loader::StreamedExperts starts from it when a model has no local history",
         [Moe, Network]
     ),
     lever!(
@@ -379,8 +379,8 @@ pub static LEVERS: [Lever; 120] = [
         "Hidden-state route predictor",
         Ly::Moe,
         S::Research,
-        P,
-        "ws-moe::hidden (online learner, tested on synthetic routers); needs hidden states from a runtime",
+        I,
+        "ws-moe::hidden inside ws-moe::controller, fed with router inputs by ws-runtime::loader::StreamedExperts; accuracy on a real mixture unmeasured",
         [Moe]
     ),
     lever!(
@@ -388,8 +388,8 @@ pub static LEVERS: [Lever; 120] = [
         "Draft-to-target route predictor",
         Ly::Moe,
         S::Research,
-        P,
-        "ws-moe::token_route (token-conditioned expert odds with backoff, prefetch sets); needs draft tokens from a runtime",
+        I,
+        "ws-moe::token_route inside ws-moe::controller, told the pending and drafted tokens before each pass; accuracy on a real mixture unmeasured",
         [Moe, Resident]
     ),
     lever!(
@@ -398,7 +398,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Core,
         I,
-        "ws-moe::census",
+        "ws-moe::census in ws-runtime::loader::StreamedExperts: each layer's experts counted once per pass and missing ones read together",
         [Moe]
     ),
     lever!(
@@ -406,8 +406,8 @@ pub static LEVERS: [Lever; 120] = [
         "Prefill-chasing expert prefetch",
         Ly::Moe,
         S::Conditional,
-        P,
-        "policy and simulation: ws-moe::prefetch/sim; no runtime hook",
+        I,
+        "ws-moe::prefetch plans reads for the next expert layer from measured read speed and layer time (ws-runtime::loader::StreamedExperts)",
         [Moe, Oversubscribed]
     ),
     lever!(
@@ -415,8 +415,8 @@ pub static LEVERS: [Lever; 120] = [
         "Decode lookahead / generate-ahead",
         Ly::Moe,
         S::Conditional,
-        P,
-        "ws-runtime::loader::StreamedExperts prefetches the next layer's likely experts from an online predictor after each routing decision; token-ahead generate-ahead is not built",
+        I,
+        "ws-moe::controller: experts of the next layer, of drafted tokens and, after the last layer, of the guessed next token are read ahead; the guess counts as much as such guesses were right",
         [Oversubscribed]
     ),
     lever!(
@@ -425,7 +425,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Core,
         I,
-        "ws-moe::census::merge",
+        "batched requests route in one pass, so ws-moe::census merges their demand and each expert is read and run once",
         [Moe, Concurrent]
     ),
     lever!(
@@ -434,7 +434,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Network,
         S::Core,
         I,
-        "ws-swarm::Swarm::replicate_hot via Request::PutChunk, budgeted and hash-verified",
+        "ws-swarm::swarm upkeep spreads the most requested chunks (node, hash-verified, budgeted)",
         [Moe, Network]
     ),
     lever!(
@@ -470,7 +470,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Network,
         S::Core,
         P,
-        "ws-swarm::curation tiers (A/B/C) with hysteresis and budgeted inclusion; per-plan parameters still fixed at publish",
+        "ws-swarm::curation tiers choose the code at publish (--tier); upkeep repairs to a margin; the simulate command shows which codes survive which churn; the code of a published plan does not change later",
         [Network]
     ),
     lever!(
@@ -497,7 +497,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Network,
         S::Core,
         I,
-        "ws-net::peers::rank_near (shared-prefix locality blended with measured RTT/goodput)",
+        "ws-net::peers::rank_near orders holders in ws-swarm::source by shared prefix, measured round trip and speed",
         [Network]
     ),
     lever!(
@@ -532,8 +532,8 @@ pub static LEVERS: [Lever; 120] = [
         "Predictive next-model warming",
         Ly::Workflow,
         S::Core,
-        P,
-        "ws-workflow::predict (decision logic)",
+        I,
+        "ws-workflow::predict in ws-runtime::fleet: the model that usually comes next is loaded ahead when memory allows (--no-prewarm turns it off)",
         []
     ),
     lever!(
@@ -542,7 +542,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Workflow,
         S::Core,
         I,
-        "ws-workflow::handover",
+        "ws-workflow::handover drives every load and release in ws-runtime::fleet",
         []
     ),
     lever!(
@@ -568,8 +568,8 @@ pub static LEVERS: [Lever; 120] = [
         "Workflow graph planning",
         Ly::Workflow,
         S::Core,
-        P,
-        "ws-workflow::predict",
+        I,
+        "serve --workflow FILE (ws-workflow::graph): steps, what follows with which share, how long a step takes, what stays loaded; it starts the learned prediction (ws-workflow::predict) off and pins models in ws-runtime::fleet",
         []
     ),
     lever!(
@@ -614,7 +614,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Telemetry,
         S::Unique,
         I,
-        "ws-swarm SubmitReports/GetPrior with per-node votes, validation and rate limits",
+        "ws-swarm submit/fetch with one vote per node, validation and rate limits; the node shares decode speed and time to first token only when asked (--share-measurements)",
         []
     ),
     lever!(
@@ -650,7 +650,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Compression,
         S::Research,
         P,
-        "ws-quant::sparsity (2:4 prune, packed form, error metric); no model-level pruning workflow",
+        "quantize --prune-2-4 (ws-quant::sparsity) writes a pruned model; no retraining, so quality usually drops a lot",
         []
     ),
     lever!(
@@ -658,8 +658,8 @@ pub static LEVERS: [Lever; 120] = [
         "Expert merging or pruning",
         Ly::Compression,
         S::Research,
-        P,
-        "ws-moe::prune (merge/remove plan with redirected-mass and error estimates); does not edit a model",
+        I,
+        "quantize --merge-experts SIMILARITY --drop-experts SHARE (ws-moe::prune): stores one expert for several, with a table of stand-ins the runtime follows; safetensors sources with experts stored one by one; quality on a real mixture not measured",
         [Moe]
     ),
     lever!(
@@ -668,7 +668,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Compression,
         S::Conditional,
         I,
-        "ws-quant::lowrank (rank selection by residual tolerance, apply without materialising)",
+        "delta lora (ws-quant::lowrank) turns a fine-tune into a low-rank adapter that run, serve and check apply",
         [Network]
     ),
     lever!(
@@ -676,8 +676,8 @@ pub static LEVERS: [Lever; 120] = [
         "Local RAM compression",
         Ly::Memory,
         S::Conditional,
-        P,
-        "ws-compress byte-plane rANS exists; not yet wired into the resident-weight tier",
+        I,
+        "--compressed-ram: ws-store::ram keeps chunks compressed (ws-compress byte planes) where that pays; quantized weights hardly compress",
         [Oversubscribed]
     ),
     lever!(
@@ -695,7 +695,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Conditional,
         P,
-        "ws-gpu WGSL kernels read Q8_0/Q4_0/16-bit weights in packed form on the device; nothing decompresses non-resident formats on the GPU; verified on a software device only",
+        "device kernels read Q8_0/Q4_0/16-bit, 2:4-sparse and two-bit ternary weights in packed form, so nothing is unpacked before the upload; entropy-coded data is still decoded on the CPU; WGSL run on a software device, CUDA/HIP source checked on the CPU",
         [Gpu]
     ),
     lever!(
@@ -722,7 +722,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Memory,
         S::Core,
         P,
-        "ws-workflow::residency handles drafts as assets",
+        "ws-workflow::residency weighs whole models with their drafts; warm GPU state is not part of it",
         []
     ),
     lever!(
@@ -730,8 +730,8 @@ pub static LEVERS: [Lever; 120] = [
         "Per-task adapter routing",
         Ly::Workflow,
         S::Core,
-        P,
-        "ws-workflow::adapters",
+        I,
+        "ws-workflow::adapters in ws-runtime::fleet: serve --adapter-as NAME=ADAPTER, chosen by the request's model name",
         []
     ),
     lever!(
@@ -740,7 +740,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Orchestration,
         S::Core,
         I,
-        "ws-infer::energy (RAPL meter with wraparound handling, joules per token)",
+        "--tune-threads energy chooses thread counts by joules per token (ws-runtime::pace, ws-infer::energy) and --max-temperature takes cores away while the processor is hot (ws-infer::thermal); both tested on fabricated sensor trees, as the development machine has neither counters nor sensors",
         []
     ),
     lever!(
@@ -758,7 +758,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kv,
         S::External,
         I,
-        "ws-kv::cache",
+        "ws-runtime::engine prefix reuse and the server's engine pool",
         []
     ),
     lever!(
@@ -811,8 +811,8 @@ pub static LEVERS: [Lever; 120] = [
         "Joint model–quant–backend–kernel planner",
         Ly::Orchestration,
         S::Core,
-        P,
-        "ws-infer::planner (kernel dimension is a prior)",
+        I,
+        "ws-infer::planner ranks model, format, backend and drafting together and prefers local measurements over its estimates",
         []
     ),
     lever!(
@@ -821,7 +821,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Quantization,
         S::Core,
         I,
-        "ws-quant::tournament",
+        "compete (ws-quant::tournament): stored variants of a model on the same text, by KL divergence, size and speed, with limits",
         []
     ),
     lever!(
@@ -847,8 +847,8 @@ pub static LEVERS: [Lever; 120] = [
         "Quantization–kernel co-design",
         Ly::Quantization,
         S::Core,
-        P,
-        "fused CPU kernels in ws-quant; ws-gpu kernels read quantized blocks directly (Q8_0, Q4_0); verified on a software GPU only",
+        I,
+        "ws-quant::prepack and int8 kernels read the stored blocks directly on the CPU; ws-gpu kernels do on the device (software device only so far)",
         []
     ),
     lever!(
@@ -856,8 +856,8 @@ pub static LEVERS: [Lever; 120] = [
         "Backend-specific prepacked quant artifacts",
         Ly::Quantization,
         S::Core,
-        P,
-        "ws-quant::prepack Q4x4 (lossless, reversible); other backend layouts not built",
+        I,
+        "ws-quant::prepack: Q8_0 and Q4_0 rearranged at load for this CPU's kernels (--prepack); files stay in the standard layout",
         []
     ),
     lever!(
@@ -866,7 +866,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Core,
         P,
-        "ws-quant::int8: CPU W8A8 (Q8_0) and W4A8 (Q4_0) AVX2 integer dot products behind --int8-act; FP8/FP4 and GPU-native dispatch are not built",
+        "Q8_0 and Q4_0 weights run with int8 activations through AVX2, AVX-512 VNNI or AMX, picked at run time; FP8 is a KV format; FP4 and GPU-native FP8 are not built",
         [Gpu]
     ),
     lever!(
@@ -884,7 +884,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Research,
         I,
-        "ws-moe::precision::NestedExpert",
+        "quantize --refine stores experts as base and refinement; ws-runtime::loader::StreamedExperts runs the base and adds refinements within half the expert budget",
         [Moe]
     ),
     lever!(
@@ -893,7 +893,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Research,
         P,
-        "residual quantized blocks (not bitplanes)",
+        "the refinement is a quantized residual tensor fetched by itself (lever 80), not bit planes",
         [Moe]
     ),
     lever!(
@@ -928,8 +928,8 @@ pub static LEVERS: [Lever; 120] = [
         "Cross-layer/next-layer expert delivery overlap",
         Ly::Moe,
         S::Research,
-        P,
-        "ws-moe::sim demonstrates the policy",
+        I,
+        "ws-runtime::loader::StreamedExperts reads the next expert layer while the current one computes",
         [Moe]
     ),
     lever!(
@@ -947,7 +947,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Research,
         I,
-        "ws-moe::domain (unsupervised domain discovery + per-domain tables)",
+        "ws-moe::domain inside ws-moe::controller, one of five blended predictors",
         [Moe]
     ),
     lever!(
@@ -956,7 +956,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Core,
         I,
-        "ws-moe::census::merge",
+        "see 26 and 29: one census per layer and pass over all requests in the batch (ws-moe::census)",
         [Moe, Concurrent]
     ),
     lever!(
@@ -965,7 +965,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Network,
         S::Core,
         I,
-        "ws-swarm::curation + DemandTracker feed Swarm::replicate_hot",
+        "ws-swarm::swarm upkeep: requests are counted with decay and the most wanted chunks copied to more peers",
         [Moe, Network]
     ),
     lever!(
@@ -973,8 +973,8 @@ pub static LEVERS: [Lever; 120] = [
         "Per-expert adaptive precision",
         Ly::Moe,
         S::Research,
-        P,
-        "ws-moe::precision::choose_refinements (policy)",
+        I,
+        "--expert-low-precision and nested checkpoints: ws-moe::precision picks which experts run at full precision by gate weight and error per byte",
         [Moe]
     ),
     lever!(
@@ -1000,8 +1000,8 @@ pub static LEVERS: [Lever; 120] = [
         "DSpark-style confidence-adaptive verification",
         Ly::Speculation,
         S::External,
-        P,
-        "ws-spec::adaptive (draft-length control)",
+        I,
+        "ws-spec::adaptive sets the draft length from acceptance and measured cost in every speculative engine and per sequence in ws-runtime::batch",
         [Resident]
     ),
     lever!(
@@ -1063,8 +1063,8 @@ pub static LEVERS: [Lever; 120] = [
         "Prefill/decode-specific kernel and scheduling profiles",
         Ly::Kernel,
         S::Core,
-        P,
-        "ws-runtime::batch bounded chunked prefill (prefill_budget) interleaved with decode; per-phase kernel profiles are not built",
+        I,
+        "ws-runtime::batch bounds prompt slices beside running streams, the packed kernels work on 16 rows by many columns in prompts, and --tune-threads gives prompts and single tokens their own thread counts (ws-runtime::pace)",
         []
     ),
     lever!(
@@ -1082,7 +1082,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kv,
         S::Core,
         I,
-        "ws-kv",
+        "serve --kv-cache: ws-kv::cache shares finished context between requests with the same salt in ws-runtime::batch",
         []
     ),
     lever!(
@@ -1091,7 +1091,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kv,
         S::Core,
         I,
-        "ws-kv::cache",
+        "ws-kv::cache with memory and disk tiers (serve --kv-cache, --kv-cache-disk), evicting by value",
         []
     ),
     lever!(
@@ -1099,8 +1099,8 @@ pub static LEVERS: [Lever; 120] = [
         "Per-layer K/V mixed-precision quantization",
         Ly::Kv,
         S::Conditional,
-        P,
-        "ws-kv::quant::plan_layers (exact per-layer allocation); the runtime stores the cache",
+        I,
+        "--kv plan:SIZE: ws-kv::quant::plan_layers measures every layer on the prompt and gives each its own format within a size",
         [LongContext]
     ),
     lever!(
@@ -1109,7 +1109,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kv,
         S::Conditional,
         P,
-        "ws-runtime::kv `--kv tiled`: keys in [head_dim][8] tiles scored 8 positions per AVX2 pass (kernel 1.3-3x faster in isolation); end to end on this 2-core AVX2 box only 1.15x at 1k context and 1.02x at 4k (head_dim 64), because decode is memory-bound; AMX/other matrix engines not available to test",
+        "ws-runtime::kv --kv tiled: keys in tiles scored eight positions per AVX2 pass (1.3-3x in isolation, 1.02-1.15x end to end here); no AMX path for the cache",
         [CpuOnly]
     ),
     lever!(
@@ -1117,8 +1117,8 @@ pub static LEVERS: [Lever; 120] = [
         "Multi-instance/local-workgroup KV residency",
         Ly::Kv,
         S::Research,
-        P,
-        "ws-kv::workgroup (scoped directory, longest-prefix lookup, fetch-vs-recompute); block transfer between machines is not wired",
+        I,
+        "serve --kv-group: ws-kv::workgroup decides, ws-runtime::workgroup fetches finished context from another member over an encrypted LAN connection; two processes on one machine: a 2069-token prompt answered in 0.42 s against 3.36 s",
         []
     ),
     lever!(
@@ -1127,7 +1127,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Workflow,
         S::Research,
         I,
-        "ws-infer::cascade (threshold calibration + online recalibration)",
+        "serve --cascade SMALL,LARGE: ws-infer::cascade escalates by confidence and can recalibrate its threshold while serving",
         []
     ),
     lever!(
@@ -1135,8 +1135,8 @@ pub static LEVERS: [Lever; 120] = [
         "Context compaction and prompt reuse",
         Ly::Kv,
         S::Conditional,
-        P,
-        "ws-runtime::engine prefix reuse and the server's engine pool reuse cached context; no summarisation/compaction of prompts",
+        I,
+        "prefix reuse in ws-runtime::engine and the server; serve --compact-context (ws-runtime::compact) replaces the oldest messages of a chat that outgrew the window by the user's own short messages and a summary by the model",
         []
     ),
     lever!(
@@ -1144,8 +1144,8 @@ pub static LEVERS: [Lever; 120] = [
         "CPU BitNet-specific execution",
         Ly::Kernel,
         S::Conditional,
-        P,
-        "ws-quant::ternary (2-bit packed, multiplication-free matvec); no BitNet model loader",
+        I,
+        "BitNet checkpoints (packed, rounded at load, or float) run through ws-quant::ternary::BitMatrix: two-bit weights with int8 inputs, AVX2; bitnet-b1.58-2B-4T agrees with transformers within that model's own rounding noise",
         [CpuOnly]
     ),
     lever!(
@@ -1153,8 +1153,8 @@ pub static LEVERS: [Lever; 120] = [
         "Architecture-specific attention/SSM/MLA/sparse dispatch",
         Ly::Kernel,
         S::Core,
-        P,
-        "ws-foundry::meb detects the architecture; dispatch needs runtimes",
+        I,
+        "ws-runtime dispatches by configuration: grouped, sliding, gated and latent (DeepSeek) attention, Mamba, Mamba-2 and the Granite 4, Bamba, Falcon-H1 and Jamba hybrids, BitNet, encoders, LLaVA vision towers, Whisper",
         [SpecialAttention]
     ),
     lever!(
@@ -1163,7 +1163,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Hardware,
         S::Core,
         I,
-        "ws-infer::multigpu (exact DP partition) + topology::best_group",
+        "plan splits layers over the GPUs found (ws-infer::multigpu, ws-infer::topology) and prints which device gets which layers; no multi-GPU machine was available, and the native engine uses one device",
         [MultiGpu]
     ),
     lever!(
@@ -1181,7 +1181,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Research,
         I,
-        "ws-moe::precision::RefinementCache",
+        "ws-moe::precision keeps the refinements worth most per byte within the budget (ws-runtime::loader::StreamedExperts)",
         [Moe]
     ),
     lever!(
@@ -1190,7 +1190,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Speculation,
         S::Core,
         I,
-        "ws-spec::adaptive",
+        "ws-spec::adaptive per sequence in ws-runtime::batch",
         [Resident]
     ),
     lever!(
@@ -1198,8 +1198,8 @@ pub static LEVERS: [Lever; 120] = [
         "Cache-aware batch admission and SLO scheduler",
         Ly::Orchestration,
         S::Core,
-        P,
-        "ws-workflow::sched (SLO-aware admission + simulator); the runtime applies the plan",
+        I,
+        "ws-workflow::sched counts only what the cache does not already hold when it slices prompts (ws-runtime::batch)",
         [Concurrent]
     ),
     lever!(
@@ -1208,7 +1208,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Compression,
         S::Research,
         P,
-        "ws-quant::sparsity 2:4 packing; sparse tensor-core dispatch needs a GPU runtime",
+        "ws-quant::sparsity prunes 2:4; matrices with that pattern go to the device in a 22-byte block with their own kernels (WGSL, CUDA, HIP), half the multiplications; no use of the vendors' sparse tensor cores, no speed measured on hardware",
         [Gpu]
     ),
     lever!(
@@ -1216,8 +1216,8 @@ pub static LEVERS: [Lever; 120] = [
         "Activation sparsity / conditional compute",
         Ly::Compression,
         S::Research,
-        P,
-        "ws-quant::activation (block skipping with energy-bounded threshold); FFN integration is the runtime's",
+        I,
+        "--ffn-drop: ws-quant::activation silences weak blocks and the packed kernels skip silent ones; on Gemma 3 270M it saved no time and changed the output",
         []
     ),
     lever!(
@@ -1225,8 +1225,8 @@ pub static LEVERS: [Lever; 120] = [
         "Architecture-specific sparse/MLA/SSM attention dispatch",
         Ly::Kernel,
         S::Conditional,
-        P,
-        "detection only (ws-foundry::meb)",
+        I,
+        "see 110: latent attention over a compressed cache, state-space and hybrid layers in ws-runtime",
         [SpecialAttention]
     ),
     lever!(
@@ -1243,8 +1243,8 @@ pub static LEVERS: [Lever; 120] = [
         "Quant artifact kernel-fit validator",
         Ly::Quantization,
         S::Core,
-        P,
-        "ws-quant::tournament measures kernel time per artifact",
+        I,
+        "compete rejects variants that are slower or worse than another (ws-quant::tournament), measured on this machine",
         []
     ),
 ];

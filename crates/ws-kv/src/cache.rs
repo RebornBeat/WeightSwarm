@@ -117,6 +117,15 @@ impl<H: Clone> PrefixCache<H> {
         }
     }
 
+    /// Every block's handle with the tier it belongs in, so that the owner of the data can move it there.
+    pub fn placement(&self) -> impl Iterator<Item = (&H, usize)> {
+        self.blocks.values().map(|b| (&b.handle, b.tier))
+    }
+
+    pub fn get(&self, h: &BlockHash) -> Option<&H> {
+        self.blocks.get(h).map(|b| &b.handle)
+    }
+
     /// Handles for a match, in prefix order.
     pub fn handles(&self, m: &Match) -> Vec<H> {
         m.hashes

@@ -16,6 +16,8 @@ Companion docs: `CHECKLIST.md` (ledger of findings, verified results and remaini
 | `ws-core` | Content ids (BLAKE3), frozen-format content-defined chunker, manifests (deterministic, validated, path-safe), Ed25519 signing, safetensors + GGUF parsers, importer that cuts chunks on tensor boundaries |
 | `ws-store` | Crash-safe on-disk object store (L3), zero-copy link index over the user's own files, RAM LRU (L2), `ObjectSource` abstraction, GC with pin-protected eviction, **web seeds** (HTTPS range sources with token isolation across redirects) |
 | `ws-provider` | The weight provider: verified, single-flight, priority-laned (inference › prefetch › background › seeding) tensor streaming with deadlines, cancellation, residency states, prefetch, verify and exact export |
+| `ws-mount` | Read-only FUSE view of a stored model (`weightswarm mount <ref> <dir>`): unmodified engines read verified bytes on demand; sequential-read readahead on the prefetch lane; also an inode-tree API usable without FUSE |
+| `ws-bench` | The engine-comparison harness behind `weightswarm matrix`: streaming OpenAI-API client (TTFT, inter-token latency, usage), process-group management and /proc sampling, engine presets, provisioning (direct / export / mount), workloads, interleaved paired analysis, redaction, report writer |
 | `ws-ffi` | C ABI (`include/weightswarm.h`) for llama.cpp-style runtimes; tested with real C compiled against the header |
 | `ws-erasure` | Reed-Solomon over GF(2^16) with Merkle-committed, self-verifying fragments (so a bad fragment is rejected *before* it can poison a decode) |
 | `ws-net` | QUIC transport with Ed25519 node identity (mutual TLS, `NodeId = H(pubkey)`), postcard wire protocol, peer scoring, Kademlia DHT with authenticated provider records and disjoint-path lookups |
@@ -152,29 +154,43 @@ weightswarm check model --tokens 2,651,6037,576 --expect expected.json --toleran
 `check` fails if the top-1 token differs or any listed logit is off by more than
 the tolerance (use a looser one for bf16/quantized files).
 
-**Not built — these need things this repository does not contain:**
+**Not built, or built and not proven:** `CHECKLIST.md` §0.8 (end) is the current list. In short: no GPU number exists, since CUDA and ROCm code
+has never met a driver and wgpu ran only on a software device; the swarm was tested with tens of nodes on one machine; latent attention,
+encoders and most hybrids (all but Falcon-H1) were compared with transformers on tiny random models only.
 
-* **GPU kernels and runtime integration.** There is no CUDA/Metal/ROCm code
-  and no llama.cpp/vLLM plugin; `ws-ffi` provides the weight-provider ABI a
-  plugin would call. Levers that need a runtime (graph capture, H2D
-  staging rings, EAGLE/Medusa heads) are listed as *planned* in the
-  registry. Scheduling, KV-format and route-prediction logic is built and
-  tested against simulators and synthetic routers, but a runtime must feed
-  it real hidden states and apply its plans.
-* **Measured results on real accelerators.** Performance figures for GPUs in
-  `ws-infer` are roofline predictions from spec-sheet numbers, labelled as
-  such. The CPU kernels, the simulator and the autotuner are measured here;
-  nothing claims a speedup over vLLM/SGLang/TensorRT-LLM.
-* **Large-scale network behaviour.** The swarm is tested with tens of
-  in-process nodes and multi-process daemons on loopback, not with real
-  NATs, churn at scale, or adversarial peers at scale.
-* **Telemetry at scale.** Reports flow over the swarm (one vote per
-  authenticated node, validated, rate-limited, optional strict-privacy
-  switch) and priors resist a lone liar; Sybil-resistance beyond that
-  depends on the invite-tree credentials and is untested at scale.
+## Added on 2026-12-23
 
-`weightswarm levers --filter planned` is the authoritative list.
+| What | Where |
+|---|---|
+| Packed CPU kernels (AVX2, AVX-512 VNNI, AMX; `--prepack`), vectorised softmax and activations | `ws-quant::{prepack, vmath}` |
+| Several models, adapters, cascades in one server | `ws-runtime::fleet` |
+| Context bridge: memory, disk, workgroup | `ws-kv::cache`, `ws-runtime::{batch, spill, workgroup}` |
+| Per-layer KV formats (`--kv plan:SIZE`) | `ws-kv::quant`, `ws-runtime::kv` |
+| Encoders and embeddings | `ws-runtime::{encoder, wordpiece}`, `embed`, `/v1/embeddings` |
+| DeepSeek latent attention, YaRN | `ws-runtime::model` (`Mla`, `Latent`) |
+| Sparse attention that picks its positions (DeepSeek V3.2, GLM-5) | `config::SparseIndex`, `model::{Indexer, choose}`; index keys in extra cache layers (`KvCache::index_layer`) |
+| Layers that run several times (GLM-5.4) | `config::LoopBlock`, `Config::{slots, slot}`, `model::enter_round`, two cache banks in `Attend::head` |
+| 8-bit float checkpoints with block scales (GLM, DeepSeek) | `loader::{read_fp8, decode_fp8}` |
+| Huge published checkpoints by byte range | `cargo run --release -p ws-runtime --example from_hub` |
+| Sixteen more families | `config::from_hf_json`; `scripts/verify_families.py`, `scripts/verify_glm.py` |
+| Hybrids: Granite 4, Bamba, Falcon-H1, Jamba | `ws-runtime::mamba` (`HybridConfig`, `HybridBlock`), `loader::load_hybrid` |
+| BitNet | `ws-quant::ternary::BitMatrix`, `config::BitWeights`, `Matrix::Bits` |
+| Speech (Whisper) | `ws-runtime::speech`, `transcribe` |
+| Merged and dropped experts | `quantize --merge-experts`, `ws-cli::merge_cmd`, `config::Moe::alias` |
+| Declared workflows | `ws-workflow::graph`, `serve --workflow` |
+| Chats that outgrow the window | `ws-runtime::compact`, `serve --compact-context` |
+| Threads per kind of pass, temperature limit | `ws-runtime::pace`, `ws-infer::thermal` |
+| 2:4-sparse and ternary device kernels | `ws_gpu::{Weights::Sparse, Weights::Ternary, pack_sparse}` |
+| Pictures | `ws-runtime::vision` |
+| GGUF text-splitting rules | `ws-runtime::presplit` |
+| Nested experts | `quantize --refine`, `ws-runtime::loader::REFINE` |
+| Expert use shared through the swarm | `ws-telemetry::aggregate::UsageBook` |
+| Swarm simulator | `ws-swarm::sim`, `simulate` |
+| Session calls | `ws-ffi::session`, `integrations/python` |
 
+Invariants these rest on: batched, single and chunked decoding give the same bits, also with speculation inside the batch; context blocks are named by
+everything that decides their numbers; the rows of a picture have token numbers of their own (from 2³¹) that are never used twice in a process and
+never leave it.
 
 ## Observability and int8 notes (latest)
 
@@ -222,3 +238,20 @@ Native-GPU extras: `src/native/cache.rs` (compiled image cache), `src/native/rin
 ## Int8 matmul kernels (2026-12-22)
 
 `ws-quant::int8`: `quantize_acts` (per-32 block symmetric int8 with f32 scale) then `dot_portable` (definition) ≡ `avx2::{dot_n,dot_2xn}` ≡ `vnni::{dot_n,dot_2xn}` bit for bit (macro `int8_kernels!` generates both from one body; only the integer block sum differs: maddubs+madd vs dpbusd). Per block `d = weight_scale × act_scale` (f32), per lane `acc = fma(p as f32, d, acc)`, reduced `((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7))`. `matmul_impl` walks inputs in 64-wide tiles, weight rows in pairs, inputs in fours. `ws-cli` enables it by default for run/chat/serve (`--float-act` to opt out). Tests: `the_avx2_kernel_gives_the_portable_kernels_bits_for_every_batch_remainder`, `the_vnni_kernel_gives_the_avx2_kernels_bits` (skips on CPUs without VNNI), `batched_single_and_chunked_calls_agree_bit_for_bit`, extremes, zero blocks.
+
+## Comparing engines: `weightswarm matrix`
+
+```
+weightswarm matrix --gguf model.gguf [--hf-dir DIR] [--reps 5] [--ablation] [--out DIR]
+weightswarm matrix --list-engines          # what is installed, and why anything is missing
+weightswarm redact FILE...                 # scrub tokens, user name, home, host, IPs from any text file
+scripts/tester.sh --gguf model.gguf        # the whole thing for outside testers; see docs/TESTING_GUIDE.md
+weightswarm mount <ref> /mnt/ws            # any engine can read the model as a file (FUSE)
+```
+
+Arms, workloads and statistics are described in `docs/TESTING_GUIDE.md` §1. Results of runs made while building this are in
+`docs/results/`; each states its sample size and machine. Integrations: `integrations/python/weightswarm.py`,
+`integrations/llama.cpp/` (see its README).
+
+`serve` accepts the same draft heads as `run`: `--medusa FILE`, `--mtp`, `--eagle REF`, `--dflash REF` (at most one; JSON mode is
+refused while any speculative mode is on, as before).

@@ -34,6 +34,9 @@ ws-gpu.workspace = true
 ws-foundry.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
+ws-workflow.workspace = true
+ws-mount.workspace = true
+ws-bench.workspace = true
 
 [dev-dependencies]
 ws-store = { workspace = true, features = ["testing"] }

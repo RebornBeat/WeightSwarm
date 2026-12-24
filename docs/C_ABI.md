@@ -54,11 +54,27 @@ background download never delays a token that is waiting on a weight:
 | `ws_tensor_info_get(p, name, &info)` | Offset, byte length, file index, shape (up to 8 dims) and dtype string (`"F16"`, `"Q4_K"`, …). |
 | `ws_tensor_read(p, name, dst, dst_len, lane, deadline_ms)` | Read a whole tensor. `dst_len` must equal `byte_len` exactly. `deadline_ms` 0 = none. |
 | `ws_range_read(p, file, offset, len, dst, dst_len, lane, deadline_ms)` | Read any byte range of a manifest file. |
+| `ws_file_size_get(p, file, &out)` | Size in bytes of a manifest file (`WS_NOT_FOUND` if the manifest has no such file). |
 | `ws_tensor_residency(p, name, &res)` | `MISSING`, `FETCHING`, `LOCAL` (on disk) or `RESIDENT` (in RAM), with chunk counts. |
 | `ws_prefetch_start(p, names, n, lane)` | Start fetching the named tensors in order; returns a handle. |
 | `ws_prefetch_progress(h, &requested, &completed, &failed)` | Counters (any pointer may be `NULL`); returns 1 when finished. |
 | `ws_prefetch_cancel(h)` / `ws_prefetch_free(h)` | Cancel; release (freeing does **not** cancel). |
 | `ws_provider_stats_json(p)` | JSON statistics; release with `ws_string_free`. |
+
+### Sessions (the runtime side)
+
+For an engine that wants WeightSwarm to plan, watch and draft as well as read. The header documents every argument.
+
+| Function | Purpose |
+|---|---|
+| `ws_manifest_json(p)` | The manifest as JSON. |
+| `ws_recommend_config_json(...)` | What the planner would run on this machine for a stored model, as JSON. |
+| `ws_session_begin(...)` / `ws_session_end` | Open and close a session on a stored model. |
+| `ws_session_provider(s)` | The provider of the current model, for tensor reads. |
+| `ws_session_swap(...)` | Change to another stored model; the old one stays readable until released. |
+| `ws_session_attach_speculator(...)` / `ws_session_speculator(s)` | Name a draft model and get its provider. |
+| `ws_route_begin(...)` / `ws_route_stats(...)` | Report which experts a pass used, so the next ones are read ahead. |
+| `ws_session_json(s)` | Counters of the session. |
 
 ## Example: stream a tensor into a staging buffer
 
@@ -92,3 +108,11 @@ int main(void) {
 ```
 
 Link against `libws_ffi` (`cargo build --release -p ws-ffi` produces it under `target/release/`).
+
+## Ready-made bindings
+
+* `integrations/python/weightswarm.py`: ctypes wrapper (`Store`, `Provider`, numpy-friendly `read_tensor_into`), tested in CI.
+  Also `Session` (the calls above).
+* `integrations/python/weightswarm_loader.py`: loads a stored model straight into transformers (run for real), vLLM and SGLang (hooks tested
+  against stand-ins only). `pip install ./integrations/python`.
+* `integrations/llama.cpp/ws_file.{h,c}`: a `pread`-shaped reader (`ws_file_open` / `ws_file_pread` / `ws_file_size`) for the file layer of llama.cpp-style loaders, with a patch guide.

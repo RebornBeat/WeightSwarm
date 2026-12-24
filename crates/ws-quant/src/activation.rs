@@ -72,22 +72,56 @@ pub fn matvec_active(m: &QuantMatrix, x: &[f32], active: &[bool], y: &mut [f32])
     }
 }
 
+/// Each block's largest magnitude and energy, quietest first.
+fn by_loudness(x: &[f32]) -> Vec<(f32, f64, usize)> {
+    let mut v: Vec<(f32, f64, usize)> = x
+        .chunks(BLOCK)
+        .enumerate()
+        .map(|(i, b)| {
+            (
+                b.iter().fold(0f32, |m, v| m.max(v.abs())),
+                crate::vmath::sum_squares(b),
+                i,
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v
+}
+
 /// The largest threshold whose dropped energy stays within `max_energy_dropped`.
 pub fn choose_threshold(x: &[f32], max_energy_dropped: f64) -> f32 {
-    let mut maxima: Vec<f32> = x
-        .chunks(BLOCK)
-        .map(|b| b.iter().fold(0f32, |m, v| m.max(v.abs())))
-        .collect();
-    maxima.sort_by(f32::total_cmp);
-    let mut best = 0.0f32;
-    for cand in maxima {
-        if active_blocks(x, cand).1.energy_dropped <= max_energy_dropped {
-            best = cand;
-        } else {
+    let blocks = by_loudness(x);
+    let budget = blocks.iter().map(|b| b.1).sum::<f64>() * max_energy_dropped;
+    let (mut best, mut dropped) = (0.0f32, 0.0);
+    let mut i = 0;
+    while i < blocks.len() {
+        // blocks with the same maximum fall under the same threshold
+        let top = blocks[i].0;
+        let j = i + blocks[i..].iter().take_while(|b| b.0 == top).count();
+        dropped += blocks[i..j].iter().map(|b| b.1).sum::<f64>();
+        if dropped > budget {
             break;
         }
+        best = top;
+        i = j;
     }
     best
+}
+
+/// Zeroes the quietest 32-wide blocks of `x`, up to `max_energy_dropped` of its energy. The int8 kernels pass over weight
+/// blocks whose inputs are all zero. Returns (blocks that are zero now, all blocks).
+pub fn silence(x: &mut [f32], max_energy_dropped: f64) -> (usize, usize) {
+    let t = choose_threshold(x, max_energy_dropped);
+    let (mut zero, mut all) = (0, 0);
+    for b in x.chunks_mut(BLOCK) {
+        all += 1;
+        if b.iter().all(|v| v.abs() <= t) {
+            b.fill(0.0);
+            zero += 1;
+        }
+    }
+    (zero, all)
 }
 
 #[cfg(test)]
@@ -207,5 +241,10 @@ mod tests {
             0.0
         );
         assert_eq!(choose_threshold(&[0.0; 64], 0.5), 0.0);
+        // silencing drops what the threshold says and nothing louder
+        let mut y = x.clone();
+        let (zero, all) = silence(&mut y, 0.01);
+        assert_eq!((zero, all), (info.blocks_skipped, info.blocks_total));
+        assert_eq!(y[2 * BLOCK..3 * BLOCK], x[2 * BLOCK..3 * BLOCK]);
     }
 }

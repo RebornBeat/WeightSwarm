@@ -42,16 +42,23 @@ async fn request(addr: std::net::SocketAddr, raw: &str) -> Resp {
 }
 
 fn dechunk(mut b: &str) -> String {
+    // strict, as real clients are: every size must be exact and the last chunk must be the empty one
     let mut out = String::new();
-    while let Some((len, rest)) = b.split_once("\r\n") {
-        let n = usize::from_str_radix(len.trim(), 16).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
+    loop {
+        let (len, rest) = b.split_once("\r\n").expect("a chunk size line");
+        let n = usize::from_str_radix(len.trim(), 16).expect("a hexadecimal chunk size");
         out.push_str(&rest[..n]);
+        assert_eq!(
+            &rest[n..n + 2],
+            "\r\n",
+            "a chunk's size does not match its data"
+        );
         b = &rest[n + 2..];
+        if n == 0 {
+            assert!(b.is_empty(), "data after the last chunk");
+            return out;
+        }
     }
-    out
 }
 
 fn post(path: &str, body: &str, extra: &str) -> String {
@@ -74,15 +81,25 @@ struct Fixture {
 }
 
 async fn start(cfg: ServerConfig) -> Fixture {
+    start_with(move |_| cfg).await
+}
+
+/// Like `start`, but the server configuration may depend on the model's configuration (draft heads must match it).
+async fn start_with(make: impl FnOnce(&Config) -> ServerConfig) -> Fixture {
+    start_long(tiny_config().max_seq, make).await
+}
+
+async fn start_long(max_seq: usize, make: impl FnOnce(&Config) -> ServerConfig) -> Fixture {
     let corpus = "the quick brown fox jumps over the lazy dog. the dog barks; the fox runs away. "
         .repeat(12);
     let tok = Arc::new(Tokenizer::train(&corpus, 200, &["<|endoftext|>"]).unwrap());
     let mc = Config {
         vocab: tok.vocab_size(),
+        max_seq,
         ..tiny_config()
     };
     let model = Arc::new(random_tensors(&mc, 9, Scheme::Hf).model(None, 1));
-    let server = Server::new(model.clone(), tok.clone(), cfg);
+    let server = Server::new(model.clone(), tok.clone(), make(&mc));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -174,12 +191,63 @@ async fn streaming_delivers_the_same_text_as_a_plain_response() {
 }
 
 #[tokio::test]
+async fn streaming_usage_chunk_appears_only_when_asked_and_matches_the_plain_counts() {
+    let f = start(ServerConfig::default()).await;
+    let plain_body = r#"{"prompt":"the lazy dog","max_tokens":9,"temperature":0}"#;
+    let plain = json(&request(f.addr, &post("/v1/completions", plain_body, "")).await);
+    let usage_of = |body: &str| -> Option<serde_json::Value> {
+        body.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .find(|v| v.get("usage").is_some())
+            .map(|v| v["usage"].clone())
+    };
+    let without = r#"{"prompt":"the lazy dog","max_tokens":9,"temperature":0,"stream":true}"#;
+    assert!(
+        usage_of(
+            &request(f.addr, &post("/v1/completions", without, ""))
+                .await
+                .body
+        )
+        .is_none()
+    );
+    let with = r#"{"prompt":"the lazy dog","max_tokens":9,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}"#;
+    let r = request(f.addr, &post("/v1/completions", with, "")).await;
+    let u = usage_of(&r.body).expect("usage chunk");
+    assert_eq!(u["prompt_tokens"], plain["usage"]["prompt_tokens"]);
+    assert_eq!(u["completion_tokens"], plain["usage"]["completion_tokens"]);
+    assert!(r.body.contains("data: [DONE]"));
+}
+
+#[tokio::test]
 async fn chat_completions_stream_a_role_then_content() {
     let f = start(ServerConfig::default()).await;
     let msgs = r#"{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"the fox"}],"max_tokens":10,"temperature":0}"#;
     let plain = json(&request(f.addr, &post("/v1/chat/completions", msgs, "")).await);
     assert_eq!(plain["object"], "chat.completion");
     assert_eq!(plain["choices"][0]["message"]["role"], "assistant");
+    // the same text as a list of parts
+    let parts = msgs.replace(
+        r#""content":"the fox""#,
+        r#""content":[{"type":"text","text":"the "},{"type":"text","text":"fox"}]"#,
+    );
+    let listed = json(&request(f.addr, &post("/v1/chat/completions", &parts, "")).await);
+    assert_eq!(
+        listed["choices"][0]["message"],
+        plain["choices"][0]["message"]
+    );
+    // a picture for a model that has no eyes
+    let picture = msgs.replace(
+        r#""content":"the fox""#,
+        r#""content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]"#,
+    );
+    let r = request(f.addr, &post("/v1/chat/completions", &picture, "")).await;
+    assert!(
+        r.status == 400 && r.body.contains("does not take pictures"),
+        "{}",
+        r.body
+    );
     let streamed = request(
         f.addr,
         &post(
@@ -588,9 +656,17 @@ async fn json_mode_returns_only_valid_json_and_bad_formats_are_refused() {
         .status,
         400
     );
-    // speculative serving cannot honour it, and says so rather than ignoring it
+    // n-gram speculation runs in the batching engine, which can; look-ahead decoding cannot, and says so
     let spec = start(ServerConfig {
         speculative: Some(3),
+        ..Default::default()
+    })
+    .await;
+    let body = r#"{"prompt":"x","max_tokens":60,"response_format":{"type":"json_object"}}"#;
+    let r = request(spec.addr, &post("/v1/completions", body, "")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let spec = start(ServerConfig {
+        lookahead: Some(Default::default()),
         ..Default::default()
     })
     .await;
@@ -719,4 +795,329 @@ async fn latency_queue_and_process_metrics_are_recorded_for_plain_and_streamed_r
     if cfg!(target_os = "linux") {
         assert!(prom.contains("weightswarm_process_major_page_faults_total "));
     }
+}
+
+fn lcg(seed: u64) -> impl FnMut() -> f32 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+fn mtp_head(cfg: &Config) -> ws_runtime::mtp::MtpHead {
+    use ws_runtime::Matrix;
+    let mut one = cfg.clone();
+    one.layers = 1;
+    let donor = random_tensors(&one, 5, Scheme::Hf).model(None, 1);
+    let layer = donor.source.get(0).unwrap();
+    let mut r = lcg(5);
+    let mut norm = || (0..cfg.dim).map(|_| 1.0 + 0.1 * r()).collect::<Vec<f32>>();
+    let (tn, hn, fnorm) = (norm(), norm(), norm());
+    let mut r = lcg(6);
+    let proj = Matrix::from_f32(
+        cfg.dim,
+        2 * cfg.dim,
+        (0..cfg.dim * 2 * cfg.dim).map(|_| r() * 0.2).collect(),
+    );
+    ws_runtime::mtp::MtpHead::new(cfg, tn, hn, proj, layer, fnorm, 1).unwrap()
+}
+
+fn dflash_draft(main: &Config) -> ws_runtime::dflash::DFlashDraft {
+    use ws_runtime::Matrix;
+    use ws_runtime::dflash::{DFlashConfig, DFlashDraft};
+    let mut dcfg = main.clone();
+    dcfg.layers = 2;
+    dcfg.arch.qk_norm = true;
+    let donor = random_tensors(&dcfg, 8, Scheme::Hf).model(None, 1);
+    let layers = (0..2).map(|i| donor.source.get(i).unwrap()).collect();
+    let ids = vec![0usize, 1];
+    let mut r = lcg(8);
+    let fc = Matrix::from_f32(
+        main.dim,
+        ids.len() * main.dim,
+        (0..main.dim * ids.len() * main.dim)
+            .map(|_| r() * 0.15)
+            .collect(),
+    );
+    let mut norm = || (0..main.dim).map(|_| 1.0 + 0.1 * r()).collect::<Vec<f32>>();
+    let (hn, n) = (norm(), norm());
+    let d = DFlashConfig {
+        block_size: 4,
+        mask_token: (main.vocab - 1) as u32,
+        target_layer_ids: ids,
+    };
+    DFlashDraft::new(main, dcfg, layers, fc, hn, n, &d, 1).unwrap()
+}
+
+#[tokio::test]
+async fn draft_head_serving_matches_plain_serving() {
+    use ws_runtime::server::DraftHead;
+    let plain = start(ServerConfig::default()).await;
+    let medusa = start_with(|mc| {
+        let mut h = ws_runtime::medusa::MedusaHeads::zeros(mc.dim, 3);
+        let mut r = lcg(2);
+        for head in h.heads.iter_mut() {
+            for w in head.w.iter_mut() {
+                *w = r() * 0.1;
+            }
+        }
+        ServerConfig {
+            draft: Some(DraftHead::Medusa {
+                heads: Arc::new(h),
+                gamma: 3,
+            }),
+            ..Default::default()
+        }
+    })
+    .await;
+    let ngram = start(ServerConfig {
+        speculative: Some(4),
+        ..Default::default()
+    })
+    .await;
+    let mtp = start_with(|mc| ServerConfig {
+        draft: Some(DraftHead::Mtp {
+            head: Arc::new(mtp_head(mc)),
+            gamma: 3,
+        }),
+        ..Default::default()
+    })
+    .await;
+    let dflash = start_with(|mc| ServerConfig {
+        draft: Some(DraftHead::DFlash(Arc::new(dflash_draft(mc)))),
+        ..Default::default()
+    })
+    .await;
+    // a separate small model, and the served model's own first layer
+    let by_model = |seed: Option<u64>| {
+        start_with(move |mc| {
+            let small = Config {
+                layers: 1,
+                ..mc.clone()
+            };
+            let (model, depth) = match seed {
+                Some(s) => (random_tensors(&small, s, Scheme::Hf).model(None, 1), None),
+                None => (random_tensors(mc, 9, Scheme::Hf).model(None, 1), Some(1)),
+            };
+            let d = ws_runtime::engine::DraftModel {
+                model: Arc::new(model),
+                depth,
+                gamma: 3,
+            };
+            ServerConfig {
+                draft: Some(DraftHead::Model(d)),
+                ..Default::default()
+            }
+        })
+    };
+    let small = by_model(Some(77)).await;
+    let early = by_model(None).await;
+    for body in [
+        r#"{"prompt":"the fox the fox the fox the fox","max_tokens":24,"temperature":0}"#,
+        r#"{"prompt":"the quick brown","max_tokens":20,"temperature":0}"#,
+    ] {
+        let want = json(&request(plain.addr, &post("/v1/completions", body, "")).await);
+        for (name, f) in [
+            ("ngram", &ngram),
+            ("medusa", &medusa),
+            ("mtp", &mtp),
+            ("dflash", &dflash),
+            ("draft model", &small),
+            ("early exit", &early),
+        ] {
+            let got = json(&request(f.addr, &post("/v1/completions", body, "")).await);
+            assert_eq!(
+                want["choices"][0]["text"], got["choices"][0]["text"],
+                "{name}: {body}"
+            );
+            assert_eq!(
+                want["usage"]["completion_tokens"], got["usage"]["completion_tokens"],
+                "{name} {want} {got}"
+            );
+        }
+    }
+    // JSON mode needs the batched engine, like with the other speculative modes
+    let r = request(mtp.addr, &post("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#, "")).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+}
+
+async fn listen(server: Arc<Server>) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(serve(listener, server, async move {
+        let _ = rx.await;
+    }));
+    (addr, tx)
+}
+
+#[tokio::test]
+async fn embeddings_are_the_pooled_hidden_states_in_every_input_form() {
+    let f = start(ServerConfig::default()).await;
+    let ask = |body: serde_json::Value| {
+        let raw = post("/v1/embeddings", &body.to_string(), "");
+        async move { request(f.addr, &raw).await }
+    };
+    let vec_of = |v: &serde_json::Value| -> Vec<f32> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect()
+    };
+    let toks = f.tok.encode_prompt("the quick fox");
+    let rows = f
+        .engine_model
+        .forward_hidden(
+            &toks,
+            &mut ws_runtime::KvCache::new(&f.engine_model.cfg, KvFormat::F32),
+        )
+        .unwrap();
+    let want =
+        |p: ws_runtime::encoder::Pooling| ws_runtime::encoder::finish(p.apply(&rows), None, true);
+    use ws_runtime::encoder::Pooling;
+    let r = json(&ask(serde_json::json!({"input": ["the quick fox", "the dog"]})).await);
+    assert_eq!(r["data"].as_array().unwrap().len(), 2);
+    assert_eq!(vec_of(&r["data"][0]["embedding"]), want(Pooling::Mean));
+    assert!(r["usage"]["prompt_tokens"].as_u64().unwrap() > toks.len() as u64);
+    // one text, its token ids, and a list of token lists are the same thing
+    for input in [
+        serde_json::json!("the quick fox"),
+        serde_json::json!(toks),
+        serde_json::json!([toks]),
+    ] {
+        let r = json(&ask(serde_json::json!({"input": input, "pooling": "last"})).await);
+        assert_eq!(vec_of(&r["data"][0]["embedding"]), want(Pooling::Last));
+    }
+    let r = json(
+        &ask(serde_json::json!({"input": "the quick fox", "dimensions": 4, "encoding_format": "base64"})).await,
+    );
+    let b64 = r["data"][0]["embedding"].as_str().unwrap();
+    assert_eq!(b64.len(), 4 * 16usize.div_ceil(3), "four floats");
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"input": []}),
+        serde_json::json!({"input": [[]]}),
+        serde_json::json!({"input": [1, "a"]}),
+        serde_json::json!({"input": "x", "dimensions": 0}),
+        serde_json::json!({"input": "x", "dimensions": 1_000_000}),
+        serde_json::json!({"input": "x", "encoding_format": "xml"}),
+        serde_json::json!({"input": "x", "pooling": "max"}),
+        serde_json::json!({"input": [4_000_000_000u32]}),
+    ] {
+        assert_eq!(ask(bad.clone()).await.status, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_recurrent_model_answers_the_same_endpoints_and_resumes_conversations() {
+    let corpus = "the quick brown fox jumps over the lazy dog. ".repeat(12);
+    let tok = Arc::new(Tokenizer::train(&corpus, 200, &["<|endoftext|>"]).unwrap());
+    let model = Arc::new(ws_runtime::mamba::testing::tiny(tok.vocab_size()));
+    let server = Server::recurrent(model.clone(), tok.clone(), ServerConfig::default());
+    let (addr, _stop) = listen(server.clone()).await;
+    let complete = |prompt: String, stream: bool| {
+        let body = serde_json::json!({"prompt": prompt, "max_tokens": 12, "temperature": 0, "stream": stream});
+        let raw = post("/v1/completions", &body.to_string(), "");
+        async move { request(addr, &raw).await }
+    };
+    let stop: Vec<u32> = tok.token_id("<|endoftext|>").into_iter().collect();
+    let expect = |prompt: &str| {
+        let (out, _) = ws_runtime::mamba::generate(
+            &model,
+            &tok.encode_prompt(prompt),
+            12,
+            &stop,
+            &mut Sampler::new(SamplerConfig::greedy()),
+            &mut |_| true,
+        )
+        .unwrap();
+        tok.decode(
+            &out.into_iter()
+                .filter(|t| !stop.contains(t))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let r = json(&complete("the quick".into(), false).await);
+    let first = r["choices"][0]["text"].as_str().unwrap().to_string();
+    assert_eq!(first, expect("the quick"));
+    let streamed: String = complete("the quick".into(), true)
+        .await
+        .body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["choices"][0]["text"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(streamed, first);
+    let r = json(&complete("the quick brown fox".into(), false).await);
+    assert_eq!(r["choices"][0]["text"], expect("the quick brown fox"));
+    // the same words again, continued: only the new part is read
+    let again = format!("the quick brown fox{}", expect("the quick brown fox"));
+    if tok
+        .encode_prompt(&again)
+        .starts_with(&tok.encode_prompt("the quick brown fox"))
+    {
+        let r = json(&complete(format!("{again} dog"), false).await);
+        assert_eq!(r["choices"][0]["text"], expect(&format!("{again} dog")));
+    }
+    let raw = post("/v1/embeddings", r#"{"input":"x"}"#, "");
+    assert_eq!(request(addr, &raw).await.status, 400);
+}
+
+#[tokio::test]
+async fn a_chat_that_no_longer_fits_is_summarised_once_and_goes_on() {
+    let f = start_long(1024, |_| ServerConfig {
+        compact: true,
+        ..Default::default()
+    })
+    .await;
+    let limit = f.engine_model.cfg.max_seq;
+    let mut chat = vec![serde_json::json!({"role": "system", "content": "the dog"})];
+    for i in 0..44 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        chat.push(serde_json::json!({"role": role, "content": format!("the quick brown fox {i} jumps over the lazy dog and runs away")}));
+    }
+    let ask = |chat: &[serde_json::Value], stream: bool| {
+        serde_json::json!({"messages": chat, "max_tokens": 8, "temperature": 0, "stream": stream})
+            .to_string()
+    };
+    let send = async |body: String| request(f.addr, &post("/v1/chat/completions", &body, "")).await;
+    // short chats are left alone
+    let r = send(ask(&chat[..3], false)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(json(&r).get("compacted").is_none());
+    chat.push(serde_json::json!({"role": "user", "content": "the fox"}));
+    let whole = chat
+        .iter()
+        .map(|m| f.tok.encode(m["content"].as_str().unwrap()).len())
+        .sum::<usize>();
+    assert!(whole > limit, "{whole} tokens for a window of {limit}");
+    let r = send(ask(&chat, false)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = json(&r);
+    assert!(v["compacted"]["messages"].as_u64().unwrap() >= 2, "{v}");
+    assert!(v["compacted"]["prompt_tokens_before"].as_u64().unwrap() as usize > limit);
+    assert!((v["usage"]["prompt_tokens"].as_u64().unwrap() as usize) < limit);
+    // asked again, the notes are remembered: only the answer itself is generated
+    let before = f.server.metrics();
+    let r = send(ask(&chat, true)).await;
+    assert!(r.body.contains("\"compacted\"") && r.body.contains("[DONE]"));
+    let after = f.server.metrics();
+    assert_eq!(after.compacted, before.compacted + 1);
+    assert!(after.generated_tokens - before.generated_tokens <= 8);
+    // a single message that is too long is still refused
+    let long = vec![serde_json::json!({"role": "user", "content": "the lazy dog ".repeat(limit)})];
+    assert_eq!(send(ask(&long, false)).await.status, 400);
+    // and without the option nothing is summarised
+    let f = start_long(1024, |_| ServerConfig::default()).await;
+    let r = request(
+        f.addr,
+        &post("/v1/chat/completions", &ask(&chat, false), ""),
+    )
+    .await;
+    assert_eq!(r.status, 400);
 }

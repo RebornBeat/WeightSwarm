@@ -52,7 +52,7 @@ impl<'a> Cur<'a> {
     }
     fn string(&mut self) -> Result<String> {
         let n = self.u64()? as usize;
-        if n > 1 << 24 {
+        if n > 1 << 28 {
             return Err(bad("string is implausibly long"));
         }
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
@@ -288,6 +288,7 @@ impl Header {
                 .unwrap_or(need("feed_forward_length")?);
             let dense_lead = self.u64(&key("leading_dense_block_count")).unwrap_or(0) as usize;
             arch.moe = Some(crate::config::Moe {
+                alias: Vec::new(),
                 experts: experts as usize,
                 top_k,
                 norm_topk: self
@@ -299,6 +300,8 @@ impl Header {
                     .filter(|n| *n > 0)
                     .map(|v| v as usize),
                 shared_gated: arch_name == "qwen2moe",
+                gate: Default::default(),
+                scale: 1.0,
                 layout: crate::config::MoeLayout::Gguf,
                 layers: (0..layers_n).map(|i| i >= dense_lead).collect(),
             });

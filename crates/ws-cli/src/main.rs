@@ -6,11 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod compete_cmd;
 mod delta_cmd;
+mod embed_cmd;
 mod expertpack;
 mod foundry_cmd;
+mod lora_cmd;
+mod matrix_cmd;
+mod merge_cmd;
 mod plan_cmd;
 mod run_cmd;
+mod sim_cmd;
+mod swarm_cmd;
+mod transcribe_cmd;
 mod web_cmd;
 
 use clap::{Parser, Subcommand};
@@ -42,6 +50,18 @@ struct Cli {
     /// With --stream-budget: memory for the expert cache of mixture-of-experts models (default: the stream budget).
     #[arg(long, global = true, value_parser = parse_size)]
     expert_budget: Option<u64>,
+    /// With --stream-budget: hold a mixture's little-used experts in this smaller format (e.g. q4_0), so that more of them
+    /// fit. The most influential ones keep full precision within half the expert budget. The output is then approximate.
+    #[arg(long, global = true, value_name = "FORMAT")]
+    expert_low_precision: Option<String>,
+    /// Time the loaded model with different numbers of threads, separately for prompts and for single tokens, and use the
+    /// best: the fastest, or the one that takes least energy per token (needs readable RAPL counters). Remembered per
+    /// model and machine
+    #[arg(long, global = true, value_name = "speed|energy", value_parser = run_cmd::parse_aim)]
+    tune_threads: Option<ws_runtime::pace::Aim>,
+    /// Use fewer threads while the processor is at least this hot (°C)
+    #[arg(long, global = true, value_name = "CELSIUS")]
+    max_temperature: Option<f64>,
     /// Fold --adapter into the weights at load time instead of applying it on every token.
     #[arg(long, global = true)]
     merge_adapter: bool,
@@ -80,6 +100,26 @@ struct Cli {
     /// weight-streaming rate of the int8 path on the benchmark machine.
     #[arg(long, global = true, env = "WEIGHTSWARM_FLOAT_ACT")]
     float_act: bool,
+    /// Rearrange Q8_0/Q4_0 weights in memory for this CPU's int8 instructions (AVX2, AVX-512 VNNI, AMX).
+    ///
+    /// Faster prompts and decoding, for a copy of the weights in memory instead of a view of the file.
+    #[arg(
+        long,
+        global = true,
+        env = "WEIGHTSWARM_PREPACK",
+        value_enum,
+        default_value_t
+    )]
+    prepack: run_cmd::Prepack,
+    /// Skip feed-forward weights whose inputs are quiet, dropping at most this share of each activation's energy
+    /// (0.01 = 1%). An approximation; pays only for models whose activations are sparse in whole blocks. Blocks that are
+    /// exactly zero are always skipped.
+    #[arg(long, global = true, default_value_t = 0.0, value_parser = parse_share)]
+    ffn_drop: f64,
+    /// Keep chunks that no longer fit in the memory cache compressed in this much more memory (e.g. 4GB). Helps when they
+    /// would otherwise come over the network or from a slow disk; costs CPU time.
+    #[arg(long, global = true, env = "WEIGHTSWARM_COMPRESSED_RAM", value_parser = parse_size)]
+    compressed_ram: Option<u64>,
     /// Connections kept per peer (default 1). More than one gives parallel transfers independent congestion
     /// windows on lossy or long paths; extra connections open only while the existing ones are busy.
     #[arg(
@@ -113,17 +153,34 @@ struct Cli {
     /// imported with `import`). Output is unchanged; passes are fewer when the drafter guesses well.
     #[arg(long, global = true, env = "WEIGHTSWARM_DFLASH")]
     dflash: Option<String>,
+    /// Draft with this smaller stored model (same tokenizer). Output is unchanged. The draft length adapts to how often
+    /// drafts are accepted, up to --mtp-gamma. `auto` picks the largest stored model with the same tokens that is at most a
+    /// third of the size (run and serve).
+    #[arg(long, global = true, value_name = "REFERENCE")]
+    draft_model: Option<String>,
+    /// Draft with the model's own first N layers. Output is unchanged.
+    #[arg(long, global = true, value_name = "N")]
+    early_exit: Option<usize>,
     /// Tokens the MTP head drafts per pass.
     #[arg(long, global = true, default_value_t = 3)]
     mtp_gamma: usize,
     /// With --gpu: smallest matrix (in weights) worth offloading.
     #[arg(long, global = true, default_value_t = 65536)]
     gpu_min: usize,
+    /// With --gpu: run `run` with the layers, KV cache and activations all on the device
+    /// (norms, rotary, attention, feed-forward as device kernels), reading back only the final hidden state per
+    /// token. Plain decoding only, for dense gated-FFN models; a model outside that is refused with the reason.
+    /// CUDA, ROCm, Vulkan, Metal and DX12. The matrices must all be on the device, so --gpu-min is ignored.
+    /// Tested on a software Vulkan device and a CUDA emulation, not yet on real GPUs.
+    #[arg(long, global = true, env = "WEIGHTSWARM_GPU_RESIDENT")]
+    gpu_resident: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
+// parsed once per run; its size does not matter
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Index a model file or directory and register its manifest.
     Import {
@@ -152,6 +209,9 @@ enum Cmd {
     List {
         #[arg(long)]
         json: bool,
+        /// Show models that were removed instead.
+        #[arg(long)]
+        removed: bool,
     },
     /// Show one manifest.
     Show {
@@ -171,8 +231,27 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         threshold: usize,
     },
+    /// Run one model through every installed engine standalone, fed by WeightSwarm (export / FUSE mount),
+    /// with WeightSwarm's planned acceleration, and on the native engine; compare them all on this machine.
+    Matrix(matrix_cmd::MatrixArgs),
+    /// Remove access tokens, bearer headers, your user name, home path, host name and IP addresses from text files before you
+    /// send them to someone (the `matrix` report bundle is already redacted; use this for anything else, e.g. a hardware report).
+    Redact(matrix_cmd::RedactArgs),
     /// Reconstruct the model's files into a directory.
     Export { reference: String, dest: PathBuf },
+    /// Mount a stored model as a read-only directory (FUSE): any runtime that opens model files
+    /// (llama.cpp, vLLM, transformers, ExLlama, MLX, Ollama imports...) then reads them through the
+    /// provider, hash-verified on demand, without a full copy. Runs until interrupted.
+    Mount {
+        reference: String,
+        mountpoint: PathBuf,
+        /// Read-ahead on the prefetch lane for sequential readers, in MiB (0 disables).
+        #[arg(long, default_value_t = 32)]
+        readahead_mib: u64,
+        /// RAM cache for verified chunks, e.g. 1GiB.
+        #[arg(long)]
+        ram_budget: Option<String>,
+    },
     /// Read one tensor through the provider.
     Tensor {
         reference: String,
@@ -250,6 +329,9 @@ enum Cmd {
         reference: String,
         #[arg(long)]
         prompt: String,
+        /// A picture for models that take them (repeatable). It goes where the prompt says `<image>`, otherwise in front.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
         #[arg(long, default_value_t = 64)]
         max_new: usize,
         /// 0 for greedy decoding.
@@ -267,7 +349,8 @@ enum Cmd {
         /// Re-quantize on load: q8_0, q5_0, q4_0, ...
         #[arg(long)]
         quantize: Option<String>,
-        /// KV cache format: f32 or q8_0.
+        /// Attention cache format: f32, f16, q8_0, q5_0, q4_0, fp8, fp8_e5m2, tiled, or `plan:SIZE` to measure which
+        /// layers tolerate which precision and fit a full context into SIZE.
         #[arg(long, default_value = "f32")]
         kv: String,
         /// tokenizer.json (defaults to the one stored with the model).
@@ -340,12 +423,74 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Measure stored variants of one model against their reference on this machine and name a winner.
+    ///
+    /// A contender is a stored model, or `NAME=FORMAT` to quantize one while loading.
+    Compete {
+        /// The model the others are judged by, normally the full-precision one.
+        reference: String,
+        #[arg(required = true)]
+        contenders: Vec<String>,
+        /// Text to score on. A few hundred tokens of your own kind of input is best.
+        #[arg(long, conflicts_with = "tokens", required_unless_present = "tokens")]
+        text: Option<PathBuf>,
+        /// Comma-separated token ids to score on.
+        #[arg(long, value_delimiter = ',')]
+        tokens: Vec<u32>,
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+        /// Largest mean KL divergence from the reference, in nats.
+        #[arg(long)]
+        max_kl: Option<f64>,
+        /// Largest size of the weights in memory.
+        #[arg(long, value_parser = parse_size)]
+        max_size: Option<u64>,
+        #[arg(long)]
+        heads: Option<usize>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an embedding vector for each text, one JSON array per line.
+    ///
+    /// Works with text encoders (BERT, RoBERTa, XLM-R families: MiniLM, BGE, E5, ...) and, from their hidden states,
+    /// with decoder models.
+    Embed {
+        reference: String,
+        #[arg(required = true)]
+        texts: Vec<String>,
+        /// mean, cls or last. Default: what the model's own files say, else mean.
+        #[arg(long)]
+        pooling: Option<String>,
+        /// Keep only the first N values.
+        #[arg(long)]
+        dimensions: Option<usize>,
+        /// Print the cosine similarity between every pair of texts instead of the vectors.
+        #[arg(long)]
+        similarity: bool,
+        #[arg(long)]
+        quantize: Option<String>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
+    /// Write down what is said in WAV recordings, with a stored Whisper model.
+    Transcribe(transcribe_cmd::TranscribeArgs),
     /// Compare a model's logits on fixed token ids with another implementation's.
     Check {
         reference: String,
         /// Comma-separated token ids.
         #[arg(long, value_delimiter = ',', required = true)]
         tokens: Vec<u32>,
+        /// A picture that takes the place of the next image token (repeatable).
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
         /// JSON `{"top": [[token, logit], ...]}` from the reference implementation.
         #[arg(long)]
         expect: Option<PathBuf>,
@@ -383,6 +528,8 @@ enum Cmd {
         top_p: f32,
         #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// Attention cache format: f32, f16, q8_0, q5_0, q4_0, fp8, fp8_e5m2, tiled, or `plan:SIZE` to measure which
+        /// layers tolerate which precision and fit a full context into SIZE.
         #[arg(long, default_value = "f32")]
         kv: String,
         #[arg(long)]
@@ -416,6 +563,8 @@ enum Cmd {
         name: Option<String>,
         #[arg(long, default_value_t = 4)]
         max_concurrent: usize,
+        /// Attention cache format: f32, f16, q8_0, q5_0, q4_0, fp8, fp8_e5m2, tiled, or `plan:SIZE` to measure which
+        /// layers tolerate which precision and fit a full context into SIZE.
         #[arg(long, default_value = "f32")]
         kv: String,
         #[arg(long)]
@@ -442,6 +591,8 @@ enum Cmd {
         /// Layers to prefetch ahead while streaming.
         #[arg(long, default_value_t = 2)]
         prefetch: usize,
+        #[command(flatten)]
+        serving: run_cmd::ServingOpts,
     },
     /// Compressed differences between a fine-tune and its base.
     Delta {
@@ -506,6 +657,11 @@ enum Cmd {
         #[arg(long)]
         head_dim: Option<u32>,
         #[arg(long)]
+        /// Prefer the speeds measured by this `matrix` run (its results.json) over predictions. Without it, runs of
+        /// `matrix --home` in this store are used.
+        #[arg(long)]
+        measured: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
     },
     /// Build, verify and benchmark expert packs (aligned per-expert blocks).
@@ -523,6 +679,27 @@ enum Cmd {
         /// Mixed precision: pick the best format per tensor within this size.
         #[arg(long, value_parser = parse_size)]
         budget: Option<u64>,
+        /// Keep only the two largest of every four weights in a row (the 2:4 pattern GPU sparse cores expect).
+        /// Lossy and experimental: without retraining it usually costs a lot of quality.
+        #[arg(long)]
+        prune_2_4: bool,
+        /// Mixture-of-experts models: also store what rounding an expert to --format left over, in this format. The
+        /// experts then run from the small base, and `--stream-budget` runs add the refinements of the most used ones.
+        #[arg(long, value_name = "FORMAT", requires = "format")]
+        refine: Option<String>,
+        /// Mixture-of-experts models: average experts whose weights are at least this alike (cosine, 0 to 1) and store one
+        /// for all of them. Changes the model: compare with `compete`. Only this engine runs the result.
+        #[arg(long, value_name = "SIMILARITY")]
+        merge_experts: Option<f64>,
+        /// Also leave out experts that got less than this share of their layer's use; the most similar one stands in.
+        /// Needs statistics from earlier `--stream-budget` runs or from the swarm.
+        #[arg(
+            long,
+            value_name = "SHARE",
+            requires = "merge_experts",
+            default_value_t = 0.0
+        )]
+        drop_experts: f64,
         /// Output .gguf path.
         #[arg(long)]
         out: PathBuf,
@@ -531,6 +708,8 @@ enum Cmd {
         #[arg(long)]
         revision: Option<String>,
     },
+    /// Simulate a swarm under churn to judge erasure-code and repair settings.
+    Simulate(sim_cmd::SimArgs),
     /// Run a swarm node: serve what this store holds and help other peers.
     Node {
         /// UDP address to listen on.
@@ -552,6 +731,30 @@ enum Cmd {
         /// any, plans from anyone are accepted (private swarms only).
         #[arg(long = "trust")]
         trust: Vec<String>,
+        /// This node's invitation (`weightswarm invite create`), presented to the seeds for standing.
+        #[arg(long)]
+        credential: Option<PathBuf>,
+        /// Minutes between rounds of upkeep: auditing and repairing known objects, challenging holders, spreading what is
+        /// in demand (0: only answer requests).
+        #[arg(long, default_value_t = 10)]
+        upkeep_minutes: u64,
+        /// Fragments to keep beyond those needed to rebuild an object, in percent.
+        #[arg(long, default_value_t = 20)]
+        repair_margin: u32,
+        /// Report this machine's measured speeds (see `matrix --home`) to the swarm, and fetch what others measured for
+        /// `plan`. Off unless given. Never sends prompts, outputs, paths or names of anything but published models.
+        #[arg(long)]
+        share_measurements: bool,
+    },
+    /// Invitations: who may join with standing.
+    Invite {
+        #[command(subcommand)]
+        cmd: swarm_cmd::InviteCmd,
+    },
+    /// Curation lists: which models the network keeps, chosen by score and signed by a committee.
+    Curate {
+        #[command(subcommand)]
+        cmd: swarm_cmd::CurateCmd,
     },
     /// Fetch a model by manifest root from the swarm into the local store.
     Pull {
@@ -570,12 +773,22 @@ enum Cmd {
         /// Skip downloading the weights; fetch only the manifest (and plan).
         #[arg(long)]
         manifest_only: bool,
+        /// Fetch it even though it was removed from this store before.
+        #[arg(long)]
+        restore: bool,
     },
     /// Erasure-code a stored model and distribute fragments to peers.
     Publish {
         reference: String,
         #[arg(long = "seed", required = true)]
         seeds: Vec<String>,
+        /// Use the redundancy of this curation tier instead of -k/-n: A (150 of 300), B (150 of 225), C (100 of 120).
+        /// Needs a swarm with enough nodes to spread that many fragments.
+        #[arg(long, value_parser = parse_tier, conflicts_with_all = ["k", "n"])]
+        tier: Option<ws_erasure::Tier>,
+        /// Publish although the manifest names no licence known to permit redistribution, because you hold that right.
+        #[arg(long)]
+        i_have_the_rights: bool,
         /// Reconstruction threshold k.
         #[arg(long, default_value_t = 4)]
         k: u16,
@@ -599,6 +812,22 @@ enum DeltaCmd {
         target: String,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Write the difference of `target` from `base` as a LoRA adapter (PEFT layout), if it is low-rank.
+    Lora {
+        base: String,
+        target: String,
+        /// Directory for adapter_model.safetensors and adapter_config.json.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 64)]
+        max_rank: usize,
+        /// Largest relative error of each update.
+        #[arg(long, default_value_t = 0.02)]
+        tolerance: f64,
+        /// Write the low-rank updates even if other changed tensors are left out.
+        #[arg(long)]
+        partial: bool,
     },
     /// Rebuild the target model's files from a delta and its base.
     Apply {
@@ -702,7 +931,29 @@ enum PackCmd {
     },
 }
 
-fn parse_size(s: &str) -> std::result::Result<u64, String> {
+/// Resolves on SIGINT or SIGTERM.
+async fn wait_for_shutdown() {
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    match term {
+        Some(mut t) => {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {} _ = t.recv() => {} }
+        }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn parse_tier(s: &str) -> std::result::Result<ws_erasure::Tier, String> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "A" => Ok(ws_erasure::Tier::A),
+        "B" => Ok(ws_erasure::Tier::B),
+        "C" => Ok(ws_erasure::Tier::C),
+        _ => Err(format!("'{s}' is not a tier; use A, B or C")),
+    }
+}
+
+pub(crate) fn parse_size(s: &str) -> std::result::Result<u64, String> {
     let t = s.trim().to_ascii_lowercase();
     let t = t.trim_end_matches('b').trim_end_matches('i');
     let (num, mult) = match t.chars().last() {
@@ -841,10 +1092,20 @@ async fn start_swarm(
     trust: ws_swarm::TrustPolicy,
     lan: bool,
     upload: Option<u64>,
+    credential: Option<PathBuf>,
+    telemetry: bool,
 ) -> Result<std::sync::Arc<ws_swarm::Swarm>> {
     let identity = load_identity(home)?;
     let mut cfg = ws_swarm::SwarmConfig::new(home.to_path_buf(), trust);
     cfg.listen = listen;
+    cfg.telemetry_enabled = telemetry;
+    cfg.credential = match credential {
+        Some(p) => Some(
+            ws_swarm::trust::Credential::from_bytes(&std::fs::read(p)?)
+                .map_err(|e| Error::Store(e.to_string()))?,
+        ),
+        None => None,
+    };
     cfg.node.connections_per_peer = CONNECTIONS_PER_PEER.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(u) = upload {
         cfg.upload_bps = u;
@@ -864,6 +1125,9 @@ async fn quantize_model(
     source: &ObjectId,
     format: Option<&str>,
     budget: Option<u64>,
+    prune: bool,
+    refine: Option<&str>,
+    merged: Option<merge_cmd::Merged>,
     out: &Path,
     name: Option<String>,
     revision: Option<String>,
@@ -882,8 +1146,33 @@ async fn quantize_model(
         None => None,
     };
 
-    // classify tensors: 2-D float matrices with block-aligned rows are
-    // quantizable; everything else is carried as F32
+    let refine = match refine {
+        Some(f) => {
+            Some(Format::parse(f).ok_or_else(|| Error::Store(format!("unknown format '{f}'")))?)
+        }
+        None => None,
+    };
+    let mut refined = 0usize;
+
+    let gguf = src
+        .files
+        .iter()
+        .find(|f| f.kind == ws_core::manifest::FileKind::Gguf);
+    if gguf.is_some() && src.files.len() > 1 {
+        return Err(Error::Store(
+            "a GGUF model in several files must be merged into one first".into(),
+        ));
+    }
+    if merged.is_some() && gguf.is_some() {
+        return Err(Error::Store(
+            "--merge-experts needs the original safetensors model".into(),
+        ));
+    }
+    let is_float = |d: &str| matches!(d, "F32" | "F16" | "BF16");
+
+    // classify tensors: float matrices with block-aligned rows are
+    // quantizable; everything else is carried as F32. From a GGUF file, tensors
+    // that are already quantized are carried as they are.
     struct Plan {
         name: String,
         shape: Vec<u64>,
@@ -893,23 +1182,36 @@ async fn quantize_model(
     let plans: Vec<Plan> = src
         .tensors
         .iter()
-        .filter(|t| src.files[t.file as usize].kind == ws_core::manifest::FileKind::Safetensors)
-        .map(|t| Plan {
-            name: t.name.clone(),
-            shape: t.shape.clone(),
-            dtype: t.dtype.clone(),
-            quantizable: t.shape.len() == 2
-                && t.shape[1] % 32 == 0
-                && matches!(t.dtype.as_str(), "F32" | "F16" | "BF16"),
+        .filter(|t| src.files[t.file as usize].kind != ws_core::manifest::FileKind::Opaque)
+        .filter(|t| merged.as_ref().is_none_or(|m| !m.gone.contains(&t.name)))
+        .map(|t| {
+            let mut shape = t.shape.clone();
+            let hf = gguf.is_none() || src.tensor("model.embed_tokens.weight").is_some();
+            if !hf {
+                shape.reverse(); // GGUF lists the fastest dimension first
+            }
+            // the token table and the matrices of layers, not the norms a GGUF file may hold in 2-D
+            let wide = shape.len() == 2 || (!hf && shape.len() == 3 && t.name.contains("_exps"));
+            Plan {
+                name: t.name.clone(),
+                // tables that are added to or exponentiated, not multiplied with, stay exact
+                quantizable: wide
+                    && !t.name.contains("position_embedding")
+                    && !t.name.ends_with("A_log")
+                    && shape[shape.len() - 1].is_multiple_of(32)
+                    && is_float(&t.dtype),
+                shape,
+                dtype: t.dtype.clone(),
+            }
         })
         .collect();
     if plans.is_empty() {
         return Err(Error::Store(
-            "source model has no safetensors tensors to quantize".into(),
+            "source model has no tensors to quantize".into(),
         ));
     }
     for p in plans.iter().filter(|p| !p.quantizable) {
-        if !matches!(p.dtype.as_str(), "F32" | "F16" | "BF16") {
+        if !is_float(&p.dtype) && Format::parse(&p.dtype).is_none() {
             return Err(Error::Store(format!(
                 "tensor '{}' has unsupported dtype {}",
                 p.name, p.dtype
@@ -929,7 +1231,10 @@ async fn quantize_model(
         for p in &plans {
             let elems: u64 = p.shape.iter().product();
             if !p.quantizable {
-                fixed_bytes += elems * 4;
+                fixed_bytes += match src.tensor(&p.name) {
+                    Some(t) if !is_float(&p.dtype) => t.len,
+                    _ => elems * 4,
+                };
                 continue;
             }
             let view = provider
@@ -937,7 +1242,7 @@ async fn quantize_model(
                 .await?;
             let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes())
                 .ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
-            let cols = p.shape[1] as usize;
+            let cols = p.shape[p.shape.len() - 1] as usize;
             // estimate error on a row sample to keep planning cheap
             let rows = data.len() / cols;
             let step = (rows / 64).max(1);
@@ -985,17 +1290,58 @@ async fn quantize_model(
     // quantize and collect output tensors
     let mut outs = Vec::new();
     let mut tally: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    let mut pruned: Vec<f64> = Vec::new();
     for p in &plans {
         let view = provider
             .read_tensor(&p.name, ReadOptions::lane(Lane::Background))
             .await?;
-        let data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes())
+        if let Some(format) = Format::parse(&p.dtype).filter(|_| !is_float(&p.dtype)) {
+            *tally.entry(format.name()).or_default() += 1;
+            outs.push(OutTensor {
+                name: p.name.clone(),
+                shape: p.shape.clone(),
+                format,
+                data: view.data.to_bytes().to_vec(),
+            });
+            continue;
+        }
+        let mut data = ws_quant::convert::decode_float(&p.dtype, &view.data.to_bytes())
             .ok_or_else(|| Error::Store(format!("cannot decode {}", p.name)))?;
+        if let Some(from) = merged.as_ref().and_then(|m| m.mean.get(&p.name)) {
+            let mut sum = vec![0f64; data.len()];
+            for (other, share) in from {
+                let v = provider
+                    .read_tensor(other, ReadOptions::lane(Lane::Background))
+                    .await?;
+                let dtype = src.tensor(other).map_or("", |t| t.dtype.as_str());
+                let x = ws_quant::convert::decode_float(dtype, &v.data.to_bytes())
+                    .filter(|x| x.len() == sum.len())
+                    .ok_or_else(|| Error::Store(format!("cannot average {other}")))?;
+                sum.iter_mut()
+                    .zip(x)
+                    .for_each(|(s, x)| *s += share * f64::from(x));
+            }
+            data = sum.into_iter().map(|s| s as f32).collect();
+        }
+        // like the sparse recipes for GPUs: layer matrices only, not the token tables
+        if prune
+            && p.quantizable
+            && p.shape.len() == 2
+            && !p.name.starts_with("token_embd")
+            && !p.name.contains("embed")
+            && !p.name.contains("lm_head")
+        {
+            let (rows, cols) = (p.shape[0] as usize, p.shape[1] as usize);
+            if let Some(s) = ws_quant::sparsity::prune(&data, rows, cols) {
+                pruned.push(ws_quant::sparsity::pruning_error(&data, &s));
+                data = s.to_dense();
+            }
+        }
         let (fmt, bytes) = if p.quantizable {
             let f = chosen[&p.name];
             (
                 f,
-                QuantMatrix::quantize(f, &data, p.shape[1] as usize, None).data,
+                QuantMatrix::quantize(f, &data, p.shape[p.shape.len() - 1] as usize, None).data,
             )
         } else {
             (
@@ -1007,6 +1353,19 @@ async fn quantize_model(
             )
         };
         *tally.entry(fmt.name()).or_default() += 1;
+        let rest = refine.filter(|_| p.quantizable && p.name.contains(".experts."));
+        if let Some(r) = rest {
+            let cols = p.shape[1] as usize;
+            let nested = ws_moe::precision::NestedExpert::build(&data, cols, fmt, r);
+            refined += 1;
+            *tally.entry(r.name()).or_default() += 1;
+            outs.push(OutTensor {
+                name: format!("{}{}", p.name, ws_runtime::loader::REFINE),
+                shape: p.shape.clone(),
+                format: r,
+                data: nested.refinement.data.to_vec(),
+            });
+        }
         outs.push(OutTensor {
             name: p.name.clone(),
             shape: p.shape.clone(),
@@ -1014,26 +1373,93 @@ async fn quantize_model(
             data: bytes.to_vec(),
         });
     }
+    if refine.is_some() && refined == 0 {
+        return Err(Error::Store(
+            "--refine: this model has no experts stored one by one that can be quantized".into(),
+        ));
+    }
     let total: u64 = outs.iter().map(|t| t.data.len() as u64).sum();
-    let weights: u64 = outs.iter().map(|t| t.shape.iter().product::<u64>()).sum();
+    let weights: u64 = outs
+        .iter()
+        .filter(|t| !t.name.ends_with(ws_runtime::loader::REFINE))
+        .map(|t| t.shape.iter().product::<u64>())
+        .sum();
     let model_name = name.unwrap_or_else(|| format!("{}-quant", src.name));
-    let meta = vec![
-        (
-            "general.architecture".to_string(),
-            Meta::Str(
-                src.architecture
-                    .family
-                    .clone()
-                    .unwrap_or_else(|| "unknown".into()),
-            ),
-        ),
-        ("general.name".to_string(), Meta::Str(model_name.clone())),
-        ("general.quantization_version".to_string(), Meta::U32(2)),
-        (
-            "general.source_manifest".to_string(),
-            Meta::Str(source.to_hex()),
-        ),
-    ];
+    let meta = match gguf {
+        // the same model for the same engines: everything the source says about itself, but not its precision
+        Some(f) => {
+            let mut want = 4u64 << 20;
+            let kept = loop {
+                let len = f.size.min(want);
+                let head = provider
+                    .read_range(&f.path, 0, len, ReadOptions::lane(Lane::Background))
+                    .await?
+                    .to_bytes();
+                match ws_quant::gguf::metadata(&head) {
+                    Some(m) => break m,
+                    None if len < f.size => want *= 4,
+                    None => return Err(Error::Store("the GGUF metadata cannot be read".into())),
+                }
+            };
+            let mut m: Vec<(String, Meta)> = kept
+                .into_iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "general.file_type"
+                            | "general.quantization_version"
+                            | "general.alignment"
+                            | "general.name"
+                    )
+                })
+                .collect();
+            m.push(("general.name".into(), Meta::Str(model_name.clone())));
+            m.push(("general.quantization_version".into(), Meta::U32(2)));
+            m
+        }
+        None => {
+            let mut m = vec![
+                (
+                    "general.architecture".to_string(),
+                    Meta::Str(
+                        src.architecture
+                            .family
+                            .clone()
+                            .unwrap_or_else(|| "unknown".into()),
+                    ),
+                ),
+                ("general.name".to_string(), Meta::Str(model_name.clone())),
+                ("general.quantization_version".to_string(), Meta::U32(2)),
+                (
+                    "general.source_manifest".to_string(),
+                    Meta::Str(source.to_hex()),
+                ),
+            ];
+            // the tensors keep their names and the model its own description, so the artifact runs by itself
+            m.push((
+                ws_core::format::LAYOUT.to_string(),
+                Meta::Str("row-major".into()),
+            ));
+            for f in &src.files {
+                let text = [".json", ".jinja", ".txt"]
+                    .iter()
+                    .any(|e| f.path.ends_with(e));
+                if !text || f.path.contains('/') || f.path.ends_with(".index.json") {
+                    continue;
+                }
+                if let Some(mut t) = ws_runtime::encoder::side_file(provider, &f.path).await {
+                    if let Some(g) = merged.as_ref().filter(|_| f.path == "config.json") {
+                        let mut v: serde_json::Value = serde_json::from_str(&t)?;
+                        v[ws_runtime::config::EXPERT_ALIAS] = serde_json::to_value(&g.alias)?;
+                        t = v.to_string();
+                    }
+                    let key = format!("{}{}", ws_core::format::EMBEDDED_FILE, f.path);
+                    m.push((key, Meta::Str(t)));
+                }
+            }
+            m
+        }
+    };
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1045,7 +1471,9 @@ async fn quantize_model(
         (Some(f), _) => f.name().to_lowercase(),
         (None, Some(b)) => format!("mixed-{}", b >> 20),
         _ => "quant".into(),
-    });
+    } + if prune { "-2of4" } else { "" }
+        + if refine.is_some() { "-nested" } else { "" }
+        + if merged.is_some() { "-merged" } else { "" });
     let opts = ImportOptions {
         name: model_name,
         revision,
@@ -1074,11 +1502,22 @@ async fn quantize_model(
             .collect(),
     })?;
     let mix: Vec<String> = tally.iter().map(|(k, v)| format!("{v}×{k}")).collect();
+    let pruning = if pruned.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\npruned      {} matrices to 2:4; relative weight error {:.1}% on average, {:.1}% at worst",
+            pruned.len(),
+            100.0 * pruned.iter().sum::<f64>() / pruned.len() as f64,
+            100.0 * pruned.iter().fold(0f64, |m, e| m.max(*e))
+        )
+    };
     Ok(format!(
-        "root        {root}\nvariant of  {source}\nformats     {}\nsize        {} ({:.2} effective bits/weight)\nwritten     {}",
+        "root        {root}\nvariant of  {source}\nformats     {}\nsize        {} ({:.2} effective bits/weight){pruning}{}\nwritten     {}",
         mix.join(" "),
         human(total),
         total as f64 * 8.0 / weights as f64,
+        merged.map_or(String::new(), |m| m.summary),
         out.display()
     ))
 }
@@ -1098,6 +1537,13 @@ fn free_bytes(path: &Path) -> Option<u64> {
         .parse::<u64>()
         .ok()
         .map(|k| k * 1024)
+}
+
+fn parse_share(s: &str) -> std::result::Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..1.0).contains(v))
+        .ok_or_else(|| "a share between 0 and 1 (exclusive)".into())
 }
 
 fn meminfo_kib(key: &str) -> Option<u64> {
@@ -1194,11 +1640,23 @@ fn doctor_report(home: &Path, store: &ObjectStore) -> Result<String> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Cmd::Matrix(a) = cli.cmd {
+        // the matrix uses its own isolated store unless --home is given; it must not touch the user's default one
+        let h = cli.home.clone();
+        return tokio::task::spawn_blocking(move || matrix_cmd::run(a, h))
+            .await
+            .map_err(|e| Error::Store(e.to_string()))?;
+    }
+    if let Cmd::Redact(a) = cli.cmd {
+        return matrix_cmd::redact_files(a);
+    }
     let home = cli
         .home
         .clone()
         .unwrap_or_else(ws_store::fsutil::default_home);
     let store = ObjectStore::open(&home)?;
+    run_cmd::set_expert_options(cli.expert_low_precision.clone(), &home);
+    run_cmd::set_pace(cli.tune_threads, cli.max_temperature, &home)?;
 
     let ctx = cli.ctx;
     let expert_budget = cli.expert_budget;
@@ -1212,6 +1670,20 @@ async fn run(cli: Cli) -> Result<()> {
         None => None,
     };
     let eagle = match &cli.eagle {
+        Some(r) => Some(WeightProvider::open_local(
+            &store,
+            &store.resolve(r)?,
+            ProviderConfig::default(),
+        )?),
+        None => None,
+    };
+    let draft_model = match &cli.draft_model {
+        Some(r) if r == "auto" => match &cli.cmd {
+            Cmd::Run { reference, .. } | Cmd::Serve { reference, .. } => {
+                run_cmd::find_draft(&store, &store.resolve(reference)?).await?
+            }
+            _ => None,
+        },
         Some(r) => Some(WeightProvider::open_local(
             &store,
             &store.resolve(r)?,
@@ -1379,7 +1851,18 @@ async fn run(cli: Cli) -> Result<()> {
             println!("time        {:.2}s", started.elapsed().as_secs_f64());
         }
 
-        Cmd::List { json } => {
+        Cmd::List { json, removed } => {
+            if removed {
+                let t = store.tombstones()?;
+                if json {
+                    print_json(&t)?;
+                } else {
+                    for t in t {
+                        println!("{}  {}@{}", t.root, t.name, t.revision);
+                    }
+                }
+                return Ok(());
+            }
             let mut rows = Vec::new();
             for (root, env) in store.list_manifests()? {
                 let m = &env.manifest;
@@ -1513,6 +1996,65 @@ async fn run(cli: Cli) -> Result<()> {
                 return Err(Error::Unavailable(rep.unavailable[0]));
             }
             println!("result      ok");
+        }
+
+        Cmd::Matrix(_) | Cmd::Redact(_) => {
+            unreachable!("`matrix` and `redact` return before the store is opened")
+        }
+
+        Cmd::Mount {
+            reference,
+            mountpoint,
+            readahead_mib,
+            ram_budget,
+        } => {
+            let root = store.resolve(&reference)?;
+            let mut cfg = ProviderConfig::default();
+            if let Some(b) = ram_budget {
+                cfg.ram_budget = parse_size(&b).map_err(Error::Store)?;
+            }
+            let provider = WeightProvider::open_local(&store, &root, cfg)?;
+            std::fs::create_dir_all(&mountpoint)?;
+            let opts = ws_mount::MountOptions {
+                readahead: readahead_mib << 20,
+                ..Default::default()
+            };
+            let mounted = ws_mount::mount(
+                provider,
+                tokio::runtime::Handle::current(),
+                &mountpoint,
+                opts,
+            )
+            .map_err(|e| {
+                Error::Store(format!(
+                    "cannot mount at {}: {e} (needs FUSE: /dev/fuse and fusermount)",
+                    mountpoint.display()
+                ))
+            })?;
+            println!(
+                "mounted {} at {} (read-only; Ctrl-C or `fusermount -u` to stop)",
+                reference,
+                mountpoint.display()
+            );
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            wait_for_shutdown().await;
+            let (r, b, e) = (
+                mounted
+                    .stats
+                    .reads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                mounted
+                    .stats
+                    .bytes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                mounted
+                    .stats
+                    .errors
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            drop(mounted);
+            println!("unmounted: {r} reads, {} served, {e} errors", human(b));
         }
 
         Cmd::Export { reference, dest } => {
@@ -1663,6 +2205,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Run {
             reference,
             prompt,
+            images,
             max_new,
             temperature,
             top_k,
@@ -1682,16 +2225,19 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            let _mark = ws_store::activity::InferenceMark::new(&home);
             run_cmd::run(
                 &provider,
                 run_cmd::RunArgs {
                     dflash,
                     eagle,
+                    draft_model,
                     ctx,
                     expert_budget,
                     adapter: run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter)
                         .await?,
                     prompt,
+                    images,
                     max_new,
                     temperature,
                     top_k,
@@ -1769,9 +2315,89 @@ async fn run(cli: Cli) -> Result<()> {
             .await?;
         }
 
+        Cmd::Compete {
+            reference,
+            contenders,
+            text,
+            tokens,
+            max_tokens,
+            max_kl,
+            max_size,
+            heads,
+            tokenizer,
+            config,
+            threads,
+            json,
+        } => {
+            compete_cmd::run(
+                &store,
+                compete_cmd::CompeteArgs {
+                    reference,
+                    contenders,
+                    text,
+                    tokens,
+                    max_tokens,
+                    limits: ws_quant::tournament::Constraints {
+                        max_output_error: max_kl,
+                        max_bytes: max_size,
+                    },
+                    heads,
+                    config,
+                    tokenizer,
+                    threads,
+                    ctx,
+                    json,
+                },
+            )
+            .await?;
+        }
+
+        Cmd::Simulate(a) => sim_cmd::run(a)?,
+        Cmd::Transcribe(a) => {
+            let root = store.resolve(&a.reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            transcribe_cmd::run(&provider, a).await?;
+        }
+        Cmd::Embed {
+            reference,
+            texts,
+            pooling,
+            dimensions,
+            similarity,
+            quantize,
+            tokenizer,
+            threads,
+        } => {
+            let root = store.resolve(&reference)?;
+            let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            embed_cmd::run(
+                &provider,
+                embed_cmd::EmbedArgs {
+                    texts,
+                    pooling,
+                    dimensions,
+                    similarity,
+                    load: run_cmd::LoadArgs {
+                        heads: None,
+                        quantize,
+                        tokenizer,
+                        config: None,
+                        threads,
+                        stream_budget: None,
+                        prefetch: 0,
+                        ctx,
+                        expert_budget: None,
+                        adapter: None,
+                    },
+                },
+            )
+            .await?;
+        }
+
         Cmd::Check {
             reference,
             tokens,
+            images,
             expect,
             top,
             tolerance,
@@ -1788,6 +2414,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &provider,
                 run_cmd::CheckArgs {
                     tokens,
+                    images,
                     expect,
                     top,
                     tolerance,
@@ -1830,6 +2457,7 @@ async fn run(cli: Cli) -> Result<()> {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             let adapter = run_cmd::open_adapter(&store, adapter.as_deref(), merge_adapter).await?;
+            let _mark = ws_store::activity::InferenceMark::new(&home);
             run_cmd::chat(
                 &provider,
                 run_cmd::ChatArgs {
@@ -1874,10 +2502,12 @@ async fn run(cli: Cli) -> Result<()> {
             adapter,
             stream_budget,
             prefetch,
+            serving,
         } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
             run_cmd::serve(
+                &store,
                 &provider,
                 &reference,
                 run_cmd::ServeArgs {
@@ -1888,6 +2518,10 @@ async fn run(cli: Cli) -> Result<()> {
                     kv,
                     speculative,
                     lookahead: run_cmd::parse_lookahead(lookahead.as_deref())?,
+                    eagle,
+                    draft_model,
+                    dflash,
+                    serving,
                     load: run_cmd::LoadArgs {
                         heads,
                         quantize,
@@ -1924,6 +2558,36 @@ async fn run(cli: Cli) -> Result<()> {
                     c.delta_tensors, c.full_tensors
                 );
                 println!("time        {:.2}s", started.elapsed().as_secs_f64());
+            }
+            DeltaCmd::Lora {
+                base,
+                target,
+                out,
+                max_rank,
+                tolerance,
+                partial,
+            } => {
+                let (br, tr) = (store.resolve(&base)?, store.resolve(&target)?);
+                let bp = WeightProvider::open_local(&store, &br, ProviderConfig::default())?;
+                let tp = WeightProvider::open_local(&store, &tr, ProviderConfig::default())?;
+                let r = lora_cmd::extract(&bp, &tp, &out, max_rank, tolerance, partial).await?;
+                let ranks: std::collections::BTreeSet<usize> =
+                    r.updates.iter().map(|(_, k)| *k).collect();
+                println!(
+                    "adapter     {} in {} ({:.2}% of the target's {})",
+                    human(r.bytes),
+                    out.display(),
+                    100.0 * r.bytes as f64 / tp.manifest().total_size().max(1) as f64,
+                    human(tp.manifest().total_size())
+                );
+                println!(
+                    "updates     {} matrices, ranks {ranks:?}; {} tensors unchanged",
+                    r.updates.len(),
+                    r.unchanged
+                );
+                for (n, why) in &r.missed {
+                    println!("left out    {n}: {why}");
+                }
             }
             DeltaCmd::Apply {
                 base,
@@ -2135,6 +2799,8 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Probe { json } => {
             let hw = ws_infer::hardware::probe();
+            let numa = ws_infer::topology::probe_numa();
+            let gpus = plan_cmd::gpu_topology();
             if json {
                 print_json(&hw)?;
             } else {
@@ -2163,6 +2829,20 @@ async fn run(cli: Cli) -> Result<()> {
                         d.spec_source
                     );
                 }
+                for (node, cpus) in &numa.nodes {
+                    println!("numa node   {node}: {} CPUs", cpus.len());
+                }
+                if let Some(t) = &gpus {
+                    for (i, row) in t.links.iter().enumerate() {
+                        let near: Vec<String> = row
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != i)
+                            .map(|(j, l)| format!("gpu{j} {l:?}"))
+                            .collect();
+                        println!("gpu{i} links  {}", near.join(", "));
+                    }
+                }
             }
         }
 
@@ -2180,6 +2860,7 @@ async fn run(cli: Cli) -> Result<()> {
             kv_heads,
             head_dim,
             json,
+            measured,
         } => {
             let root = store.resolve(&reference)?;
             let profile = ws_infer::Profile::parse(&profile)
@@ -2216,6 +2897,18 @@ async fn run(cli: Cli) -> Result<()> {
                 context,
                 quality_floor,
                 backends: plan_cmd::installed_backends(),
+                measured: {
+                    let mut m = ws_telemetry::ProfileStore::open(&plan_cmd::profiles_path(&home))?;
+                    if let Some(f) = &measured {
+                        let res = serde_json::from_slice(&std::fs::read(f)?)?;
+                        let mut only = ws_telemetry::ProfileStore::in_memory();
+                        let n = plan_cmd::record_matrix(&res, &spec, &hw, &mut only)?;
+                        eprintln!("using {n} measured decode runs from {}", f.display());
+                        m = only;
+                    }
+                    m
+                },
+                priors: ws_telemetry::ProfileStore::open(&plan_cmd::priors_path(&home))?,
             };
             println!("{}", plan_cmd::run(&spec, &hw, &opts, json)?);
         }
@@ -2257,18 +2950,36 @@ async fn run(cli: Cli) -> Result<()> {
             reference,
             format,
             budget,
+            prune_2_4,
+            refine,
+            merge_experts,
+            drop_experts,
             out,
             name,
             revision,
         } => {
             let root = store.resolve(&reference)?;
             let provider = WeightProvider::open_local(&store, &root, ProviderConfig::default())?;
+            let merged = match merge_experts {
+                Some(similar) => {
+                    let m = &store.load_envelope(&root)?.manifest;
+                    let usage = run_cmd::expert_usage(&home, &root);
+                    Some(
+                        merge_cmd::merge(&provider, m, similar, drop_experts, usage.as_deref())
+                            .await?,
+                    )
+                }
+                None => None,
+            };
             let rep = quantize_model(
                 &store,
                 &provider,
                 &root,
                 format.as_deref(),
                 budget,
+                prune_2_4,
+                refine.as_deref(),
+                merged,
                 &out,
                 name,
                 revision,
@@ -2284,19 +2995,47 @@ async fn run(cli: Cli) -> Result<()> {
             upload_limit,
             metrics_addr,
             trust,
+            credential,
+            upkeep_minutes,
+            repair_margin,
+            share_measurements,
         } => {
             let seeds: Vec<_> = seeds
                 .iter()
                 .map(|s| parse_contact(s))
                 .collect::<Result<_>>()?;
-            let swarm =
-                start_swarm(&home, listen, trust_policy(&trust, 1)?, lan, upload_limit).await?;
+            let swarm = start_swarm(
+                &home,
+                listen,
+                trust_policy(&trust, 1)?,
+                lan,
+                upload_limit,
+                credential,
+                share_measurements,
+            )
+            .await?;
             let me = swarm.contact();
             println!("listening {}@{}", me.id, me.addr);
             let known = swarm.join(&seeds).await;
             let announced = swarm.announce_all().await?;
             println!("joined: {known} peers known, {announced} announcements");
             let _maintenance = swarm.start_maintenance();
+            let _upkeep = (upkeep_minutes > 0).then(|| {
+                swarm.start_upkeep(ws_swarm::swarm::Upkeep {
+                    every: std::time::Duration::from_secs(upkeep_minutes * 60),
+                    margin_percent: repair_margin,
+                    ..Default::default()
+                })
+            });
+            let _watch = swarm.watch_inference(home.clone());
+            let _sharing = share_measurements.then(|| {
+                swarm_cmd::share_measurements(
+                    swarm.clone(),
+                    store.clone(),
+                    home.clone(),
+                    std::time::Duration::from_secs(6 * 3600),
+                )
+            });
             let _metrics = match metrics_addr {
                 Some(a) => {
                     let (bound, task) = swarm.serve_metrics(a).await.map_err(Error::Io)?;
@@ -2310,6 +3049,10 @@ async fn run(cli: Cli) -> Result<()> {
             swarm.shutdown().await;
         }
 
+        Cmd::Invite { cmd } => swarm_cmd::invite(&home, cmd)?,
+
+        Cmd::Curate { cmd } => swarm_cmd::curate(cmd)?,
+
         Cmd::Pull {
             root,
             seeds,
@@ -2317,8 +3060,15 @@ async fn run(cli: Cli) -> Result<()> {
             trust,
             threshold,
             manifest_only,
+            restore,
         } => {
             let root = ObjectId::from_hex(&root)?;
+            if let Some(t) = store.tombstone(&root).filter(|_| !restore) {
+                return Err(Error::Store(format!(
+                    "{}@{} was removed from this store; add --restore to fetch it again",
+                    t.name, t.revision
+                )));
+            }
             let seeds: Vec<_> = seeds
                 .iter()
                 .map(|s| parse_contact(s))
@@ -2329,6 +3079,8 @@ async fn run(cli: Cli) -> Result<()> {
                 trust_policy(&[], 0)?,
                 false,
                 None,
+                None,
+                false,
             )
             .await?;
             swarm.join(&seeds).await;
@@ -2378,6 +3130,8 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Publish {
             reference,
             seeds,
+            tier,
+            i_have_the_rights,
             k,
             n,
             replication,
@@ -2385,6 +3139,18 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let root = store.resolve(&reference)?;
             let env = store.load_envelope(&root)?;
+            let license = env.manifest.license.as_deref().unwrap_or("");
+            if !i_have_the_rights && !ws_swarm::curation::redistributable(license) {
+                return Err(Error::Store(format!(
+                    "not published: the manifest's licence ({}) is not one known to permit redistributing the weights. Import with --license, or add --i-have-the-rights if you hold them",
+                    if license.is_empty() {
+                        "none given"
+                    } else {
+                        license
+                    }
+                )));
+            }
+            let (k, n) = tier.map_or((k, n), |t| (t.params().k, t.params().n));
             let seeds: Vec<_> = seeds
                 .iter()
                 .map(|s| parse_contact(s))
@@ -2395,6 +3161,8 @@ async fn run(cli: Cli) -> Result<()> {
                 trust_policy(&[], 0)?,
                 false,
                 None,
+                None,
+                false,
             )
             .await?;
             swarm.join(&seeds).await;
@@ -2491,7 +3259,7 @@ async fn main() -> ExitCode {
         || (!cli.float_act
             && matches!(
                 cli.cmd,
-                Cmd::Run { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }
+                Cmd::Run { .. } | Cmd::Chat { .. } | Cmd::Serve { .. } | Cmd::Embed { .. }
             ))
     {
         ws_quant::int8::set_enabled(true);
@@ -2508,6 +3276,11 @@ async fn main() -> ExitCode {
     run_cmd::set_upgrade_precision(cli.upgrade_precision.clone());
     run_cmd::set_medusa(cli.medusa.clone(), cli.medusa_gamma);
     run_cmd::set_mtp(cli.mtp, cli.mtp_gamma);
+    run_cmd::set_gpu_resident(cli.gpu_resident);
+    run_cmd::set_early_exit(cli.early_exit);
+    run_cmd::set_prepack(cli.prepack);
+    ws_provider::set_default_compressed_ram(cli.compressed_ram.unwrap_or(0));
+    run_cmd::set_ffn_drop(cli.ffn_drop);
     CONNECTIONS_PER_PEER.store(
         cli.connections_per_peer.clamp(1, 16),
         std::sync::atomic::Ordering::Relaxed,
@@ -2517,7 +3290,7 @@ async fn main() -> ExitCode {
             Ok(g) => {
                 let i = g.info();
                 eprintln!("gpu: {} ({}, {})", i.name, i.backend, i.kind);
-                ws_runtime::matrix::enable_gpu(g, cli.gpu_min);
+                ws_runtime::matrix::enable_gpu(g, if cli.gpu_resident { 0 } else { cli.gpu_min });
             }
             Err(e) => {
                 eprintln!("error: --gpu: {e}");

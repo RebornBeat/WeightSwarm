@@ -1,4 +1,4 @@
-//! Compiles the CUDA/HIP kernel source for the CPU (with a thread-per-CUDA-thread shim) and checks all five kernels
+//! Compiles the CUDA/HIP kernel source for the CPU (with a thread-per-CUDA-thread shim) and checks every kernel
 //! against a double-precision reference. This validates the arithmetic and the buffer layouts the native backends
 //! upload; the driver calls and the vendors' own compilers are exercised only on a machine with those toolkits.
 

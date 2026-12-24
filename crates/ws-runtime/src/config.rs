@@ -10,6 +10,17 @@ pub enum Activation {
     /// Exact (erf) GELU, `hidden_act: "gelu"`.
     Gelu,
     Relu,
+    /// The square of ReLU, `hidden_act: "relu2"` (BitNet).
+    ReluSquared,
+}
+
+/// How a BitNet checkpoint stores its projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitWeights {
+    /// Two bits each, with a `weight_scale` that multiplies the product, or with `divide` divides it.
+    Packed { divide: bool },
+    /// Floats to be rounded to ternary weights at load.
+    Rounded,
 }
 
 impl Activation {
@@ -20,6 +31,7 @@ impl Activation {
             "gelu_pytorch_tanh" | "gelu_new" | "gelu_fast" | "gelu_tanh" => Activation::GeluTanh,
             "gelu" => Activation::Gelu,
             "relu" => Activation::Relu,
+            "relu2" => Activation::ReluSquared,
             _ => return None,
         })
     }
@@ -37,6 +49,10 @@ pub enum TensorStyle {
     NeoX,
     /// Falcon with `new_decoder_architecture`: two layer norms named `ln_attn` and `ln_mlp`.
     FalconTwoNorms,
+    /// GLM-4: norms on both sides of attention and feed-forward, named differently from Gemma's.
+    Glm4,
+    /// Hunyuan: `query_layernorm` / `key_layernorm`.
+    Hunyuan,
     /// Falcon with one (or two sequential) layer norms; the fused projection is grouped like GPT-NeoX's.
     Falcon,
 }
@@ -78,6 +94,14 @@ pub struct Arch {
     pub rope_linear_factor: f32,
     /// Llama 3.1-style wavelength-dependent RoPE scaling.
     pub rope_llama3: Option<Llama3Rope>,
+    /// YaRN context extension.
+    pub rope_yarn: Option<Yarn>,
+    /// Multi-head latent attention (DeepSeek).
+    pub mla: Option<Mla>,
+    /// A learned choice of the positions latent attention looks at (GLM-5).
+    pub index: Option<SparseIndex>,
+    /// A block of layers that runs several times (GLM-5.4).
+    pub looped: Option<LoopBlock>,
     /// Mixture-of-experts feed-forward layers.
     pub moe: Option<Moe>,
     /// The attention and feed-forward branch outputs are multiplied by this before joining the residual (Granite).
@@ -132,6 +156,14 @@ pub struct Arch {
     /// Query/key norms are LayerNorms over `head_dim` with one shared weight and bias for every head,
     /// applied before RoPE (Phi with `qk_layernorm`).
     pub qk_layernorm_shared: bool,
+    /// The query/key norms come after the rotation instead of before it (Hunyuan).
+    pub qk_norm_rotated: bool,
+    /// `(β, n)`: queries at position `p` are multiplied by `1 + β·ln(1 + ⌊p / n⌋)` (Ministral 3).
+    pub q_growth: Option<(f32, f32)>,
+    /// Norms on the attention's result before its output projection and on the gated feed-forward before `down` (BitNet).
+    pub sub_norms: bool,
+    /// Ternary projections (BitNet).
+    pub bits: Option<BitWeights>,
 }
 
 impl Arch {
@@ -163,6 +195,104 @@ pub enum MoeLayout {
     GraniteFused,
     /// ggml naming: `ffn_gate_inp`, fused `ffn_{gate,up,down}_exps`, optional `*_shexp`.
     Gguf,
+    /// As `Qwen`, with an ungated `mlp.shared_experts` (DeepSeek V2 and V3).
+    DeepSeek,
+}
+
+/// How a router's logits become expert weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gate {
+    /// Softmax over all experts.
+    #[default]
+    Softmax,
+    /// Softmax, choosing only among the experts of the `keep` best groups, a group being as good as its best expert.
+    SoftmaxGroups { groups: usize, keep: usize },
+    /// Sigmoid per expert; a learned bias takes part in the choice but not in the weight, and a group is as good as the sum of
+    /// its best two (DeepSeek V3).
+    Sigmoid { groups: usize, keep: usize },
+}
+
+/// Multi-head latent attention: keys and values are projections of one small vector per token, and that vector is what the
+/// cache holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mla {
+    /// Queries go through a bottleneck of this width, if there is one.
+    pub q_rank: Option<usize>,
+    pub kv_rank: usize,
+    /// The part of each query and key head that carries the position; the rest is `Config::head_dim - rope_dim` wide.
+    pub rope_dim: usize,
+    pub v_dim: usize,
+    /// Rotary pairs are neighbours rather than halves.
+    pub interleaved: bool,
+    /// Epsilon of the norms inside the bottlenecks.
+    pub eps: f32,
+}
+
+/// Sparse attention (DeepSeek Sparse Attention as GLM-5 uses it): a small scorer picks the `top_k` positions a token attends to.
+/// Contexts that never exceed `top_k` attend to everything, and nothing of this is loaded or computed for them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparseIndex {
+    pub heads: usize,
+    pub head_dim: usize,
+    pub top_k: usize,
+    /// The scorer's rotary pairs are neighbours (GLM) rather than halves (DeepSeek).
+    pub interleaved: bool,
+    /// Which layers pick for themselves; the others use the choice of the layer before them.
+    pub full: Vec<bool>,
+}
+
+/// Layers that run more than once with the same weights (GLM-5.4). The first round of the block is ordinary. In later rounds a
+/// layer attends to two banks at once: what it cached itself in the first round, at the positions chosen there, and what it
+/// cached in this round for the last `window` positions. After each round a learned gate per token decides how much of its
+/// result joins the residual stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopBlock {
+    /// Layers in front of the block.
+    pub first: usize,
+    pub layers: usize,
+    pub rounds: usize,
+    pub window: usize,
+}
+
+/// YaRN: rotary frequencies interpolated between "stretched" and "as trained" by wavelength.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Yarn {
+    pub factor: f32,
+    pub original_max_position: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    /// Multiplies the rotated queries and keys.
+    pub attention_factor: f32,
+}
+
+impl Yarn {
+    /// How much longer contexts sharpen attention: `0.1·m·ln(factor) + 1`.
+    pub fn mscale(factor: f32, m: f32) -> f32 {
+        if factor <= 1.0 {
+            1.0
+        } else {
+            0.1 * m * factor.ln() + 1.0
+        }
+    }
+
+    /// Rescales the frequencies of a `2·freqs.len()`-wide rotation with base `theta`.
+    pub fn apply(&self, freqs: &mut [f32], theta: f32) {
+        let dim = 2.0 * freqs.len() as f64;
+        let at = |turns: f32| {
+            dim * (self.original_max_position as f64 / (turns as f64 * 2.0 * std::f64::consts::PI))
+                .ln()
+                / (2.0 * (theta as f64).ln())
+        };
+        let low = at(self.beta_fast).floor().max(0.0) as f32;
+        let mut high = at(self.beta_slow).ceil().min(dim - 1.0) as f32;
+        if low == high {
+            high += 0.001;
+        }
+        for (i, f) in freqs.iter_mut().enumerate() {
+            let stretched = ((i as f32 - low) / (high - low)).clamp(0.0, 1.0);
+            *f = *f / self.factor * stretched + *f * (1.0 - stretched);
+        }
+    }
 }
 
 /// Mixture-of-experts feed-forward blocks.
@@ -178,9 +308,50 @@ pub struct Moe {
     pub shared_ff: Option<usize>,
     /// The shared expert's output is scaled by `sigmoid(shared_gate · x)` (Qwen 2 MoE).
     pub shared_gated: bool,
+    pub gate: Gate,
+    /// Multiplies every expert weight.
+    pub scale: f32,
     pub layout: MoeLayout,
     /// Which layers use experts; the others keep an ordinary dense FFN of width `Config::ffn`.
     pub layers: Vec<bool>,
+    /// For every layer the stored expert that answers for each one the router names, where some were left out
+    /// (`quantize --merge-experts`). Empty: every expert answers for itself.
+    pub alias: Vec<Vec<usize>>,
+}
+
+/// Key of [`Moe::alias`] in `config.json`.
+pub const EXPERT_ALIAS: &str = "weightswarm_expert_alias";
+
+impl Moe {
+    /// The stored expert that answers for expert `e` of `layer`.
+    pub fn stored(&self, layer: usize, e: usize) -> usize {
+        self.alias
+            .get(layer)
+            .and_then(|a| a.get(e))
+            .copied()
+            .unwrap_or(e)
+    }
+
+    fn read_alias(&mut self, v: &serde_json::Value) -> Result<()> {
+        let Some(a) = v.get(EXPERT_ALIAS) else {
+            return Ok(());
+        };
+        let table: Vec<Vec<usize>> = serde_json::from_value(a.clone())
+            .map_err(|e| Error::Config(format!("'{EXPERT_ALIAS}': {e}")))?;
+        let fits = table.len() == self.layers.len()
+            && table.iter().all(|l| {
+                l.is_empty()
+                    || l.len() == self.experts
+                        && l.iter().all(|t| l.get(*t).is_some_and(|own| own == t))
+            });
+        if !fits {
+            return Err(Error::Config(format!(
+                "'{EXPERT_ALIAS}' does not fit the model"
+            )));
+        }
+        self.alias = table;
+        Ok(())
+    }
 }
 
 /// `rope_type: "llama3"` parameters.
@@ -230,6 +401,10 @@ impl Default for Arch {
             rope_local_theta: None,
             rope_linear_factor: 1.0,
             rope_llama3: None,
+            rope_yarn: None,
+            mla: None,
+            index: None,
+            looped: None,
             moe: None,
             residual_scale: None,
             rotary_dim: None,
@@ -255,6 +430,10 @@ impl Default for Arch {
             qkv_grouped: false,
             qk_norm_heads: false,
             qk_layernorm_shared: false,
+            qk_norm_rotated: false,
+            q_growth: None,
+            sub_norms: false,
+            bits: None,
         }
     }
 }
@@ -329,6 +508,43 @@ impl Config {
         if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
             return bad("head_dim must be even and positive");
         }
+        if let Some(m) = &self.arch.mla
+            && (m.kv_rank == 0
+                || m.kv_rank > 1 << 16
+                || m.v_dim == 0
+                || m.v_dim > 1 << 16
+                || m.rope_dim == 0
+                || !m.rope_dim.is_multiple_of(2)
+                || m.rope_dim >= self.head_dim
+                || m.q_rank.is_some_and(|r| r > 1 << 16))
+        {
+            return bad("latent attention sizes are out of range");
+        }
+        if let Some(l) = self.arch.looped
+            && (l.layers == 0
+                || !(2..=64).contains(&l.rounds)
+                || l.window == 0
+                || self.arch.mla.is_none()
+                || l.first
+                    .checked_add(l.layers)
+                    .is_none_or(|end| end > self.layers))
+        {
+            return bad("the repeated layers do not fit the model");
+        }
+        if let Some(ix) = &self.arch.index
+            && (ix.heads == 0
+                || ix.heads > 1 << 12
+                || ix.head_dim > 1 << 12
+                || ix.top_k == 0
+                || ix.full.len() != self.layers
+                || ix.full.first() != Some(&true)
+                || self
+                    .arch
+                    .mla
+                    .is_none_or(|m| m.q_rank.is_none() || ix.head_dim < m.rope_dim))
+        {
+            return bad("the sparse attention's sizes are out of range");
+        }
         if !(self.norm_eps > 0.0 && self.rope_theta > 0.0) || self.max_seq == 0 {
             return bad("norm_eps, rope_theta and max_seq must be positive");
         }
@@ -341,8 +557,46 @@ impl Config {
         Ok(())
     }
 
+    /// Layer executions of one pass, each with a bank of the cache of its own: the layers, plus the repeated ones again for
+    /// every further round.
+    pub fn slots(&self) -> usize {
+        self.layers + self.arch.looped.map_or(0, |l| l.layers * (l.rounds - 1))
+    }
+
+    /// The layer that execution `slot` runs, and the round it is in.
+    pub fn slot(&self, slot: usize) -> (usize, usize) {
+        match self.arch.looped {
+            Some(l) if slot >= l.first => {
+                let (block, round) = (slot - l.first, (slot - l.first) / l.layers);
+                if round < l.rounds {
+                    (l.first + block % l.layers, round)
+                } else {
+                    (slot - l.layers * (l.rounds - 1), 0)
+                }
+            }
+            _ => (slot, 0),
+        }
+    }
+
+    /// The sparse attention's scorer, if a context of this size ever needs it.
+    pub fn selects(&self) -> Option<&SparseIndex> {
+        self.arch
+            .index
+            .as_ref()
+            .filter(|ix| self.max_seq > ix.top_k)
+    }
+
     pub fn q_dim(&self) -> usize {
         self.heads * self.head_dim
+    }
+
+    /// What the cache holds per position: rows, their width, and whether values are stored beside keys. Latent attention keeps
+    /// one row, the latent vector followed by the rotated position part of the key, and gets values from it too.
+    pub fn kv_shape(&self) -> (usize, usize, bool) {
+        match &self.arch.mla {
+            Some(m) => (1, m.kv_rank + m.rope_dim, false),
+            None => (self.kv_heads, self.head_dim, true),
+        }
     }
 
     pub fn kv_dim(&self) -> usize {
@@ -354,10 +608,39 @@ impl Config {
         let mut v: serde_json::Value =
             serde_json::from_str(text).map_err(|e| Error::Config(format!("config.json: {e}")))?;
         // multimodal wrappers keep the language model's settings under `text_config`
-        if v.get("model_type").and_then(|m| m.as_str()) == Some("muse_glimmer")
-            && let Some(tc) = v.get("text_config").cloned()
+        let wrapper = v.get("model_type").and_then(|m| m.as_str()).unwrap_or("");
+        if matches!(wrapper, "muse_glimmer" | "llava" | "glm_loop" | "mistral3")
+            && let Some(mut tc) = v.get("text_config").cloned()
         {
+            // published LLaVA files leave out whatever equals the defaults of the reference implementation
+            if wrapper == "llava"
+                && matches!(
+                    tc.get("model_type").and_then(|m| m.as_str()),
+                    None | Some("llama")
+                )
+                && let Some(o) = tc.as_object_mut()
+            {
+                for (k, d) in [
+                    ("hidden_size", 4096),
+                    ("intermediate_size", 11008),
+                    ("num_hidden_layers", 32),
+                    ("num_attention_heads", 32),
+                    ("vocab_size", 32000),
+                    ("max_position_embeddings", 2048),
+                ] {
+                    o.entry(k).or_insert(d.into());
+                }
+            }
             v = tc;
+        }
+        // newer files keep one set of rotary settings per kind of layer: the global one becomes the main one
+        let sliding_theta = v
+            .pointer("/rope_parameters/sliding_attention/rope_theta")
+            .and_then(|x| x.as_f64());
+        if let Some(full) = v.pointer("/rope_parameters/full_attention").cloned()
+            && let Some(o) = v.as_object_mut()
+        {
+            o.insert("rope_parameters".into(), full);
         }
         let falcon = matches!(
             v.get("model_type").and_then(|m| m.as_str()),
@@ -414,6 +697,21 @@ impl Config {
             v.pointer("/rope_parameters/partial_rotary_factor")
                 .and_then(|x| x.as_f64())
         });
+        // per-layer lists of words, as newer configs have them
+        let marked = |k: &str, word: &str| -> Option<Vec<bool>> {
+            let a = v.get(k)?.as_array()?;
+            Some(a.iter().map(|x| x.as_str() == Some(word)).collect())
+        };
+        // the layers with a sliding window: listed, or all but every n-th
+        let sliding = |every: usize| match marked("layer_types", "sliding_attention") {
+            Some(l) => LocalLayers::List(l),
+            None => LocalLayers::AllButEvery(num("sliding_window_pattern").unwrap_or(every)),
+        };
+        let some_rotary = |share: f64| {
+            let hd = num("head_dim").unwrap_or(dim / heads.max(1));
+            Some(((hd as f64 * partial_rotary.unwrap_or(share)) as usize) & !1)
+        };
+        let is_true = |k: &str| v.get(k).and_then(|b| b.as_bool()) == Some(true);
         let mut arch = Arch::default();
         if model_type.starts_with("gemma") {
             arch.norm_plus_one = true;
@@ -427,8 +725,14 @@ impl Config {
                     arch.qk_norm = true;
                     arch.local_layers =
                         LocalLayers::AllButEvery(num("sliding_window_pattern").unwrap_or(6));
-                    arch.rope_local_theta =
-                        Some(f("rope_local_base_freq").unwrap_or(10_000.0) as f32);
+                    arch.rope_local_theta = Some(
+                        f("rope_local_base_freq")
+                            .or(sliding_theta)
+                            .unwrap_or(10_000.0) as f32,
+                    );
+                    if let Some(l) = marked("layer_types", "sliding_attention") {
+                        arch.local_layers = LocalLayers::List(l);
+                    }
                 }
                 "gemma2" => {
                     arch.post_norms = true;
@@ -438,13 +742,17 @@ impl Config {
                 }
                 _ => arch.sliding_window = None, // Gemma 1 has no local attention
             }
-            if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
+            if let Some(rs) = v
+                .get("rope_scaling")
+                .filter(|r| !r.is_null())
+                .or_else(|| v.get("rope_parameters"))
+            {
                 let kind = rs
                     .get("rope_type")
                     .or_else(|| rs.get("type"))
                     .and_then(|t| t.as_str())
                     .unwrap_or("linear");
-                if kind != "linear" {
+                if !matches!(kind, "linear" | "default") {
                     return Err(Error::Config(format!(
                         "rope scaling '{kind}' is not supported"
                     )));
@@ -499,11 +807,11 @@ impl Config {
             }
         } else if matches!(
             model_type,
-            "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe"
+            "qwen2_moe" | "qwen3_moe" | "mixtral" | "granitemoe" | "minimax_m2"
         ) {
             let layers_n = need("num_hidden_layers")?;
             let (experts, layout, expert_ff, norm_default) = match model_type {
-                "mixtral" => (
+                "mixtral" | "minimax_m2" => (
                     num("num_local_experts").or(num("num_experts")),
                     MoeLayout::Mixtral,
                     need("intermediate_size")?,
@@ -545,6 +853,7 @@ impl Config {
                 .map(|i| !dense.contains(&i) && (i + 1) % step == 0)
                 .collect();
             arch.moe = Some(Moe {
+                alias: Vec::new(),
                 experts,
                 top_k,
                 norm_topk: v
@@ -554,12 +863,125 @@ impl Config {
                 expert_ff,
                 shared_ff: num("shared_expert_intermediate_size").filter(|n| *n > 0),
                 shared_gated: model_type == "qwen2_moe",
+                gate: match model_type {
+                    "minimax_m2" => Gate::Sigmoid { groups: 1, keep: 1 },
+                    _ => Gate::Softmax,
+                },
+                scale: 1.0,
                 layout,
                 layers,
             });
             arch.qk_norm = model_type == "qwen3_moe";
+            if model_type == "minimax_m2" {
+                arch.qk_norm = v.get("use_qk_norm").and_then(|b| b.as_bool()) != Some(false);
+                arch.qk_norm_full = arch.qk_norm;
+                // released files name the number of rotated dimensions
+                arch.rotary_dim = num("rotary_dim").or(some_rotary(1.0));
+            }
             if model_type == "granitemoe" {
                 set_granite_multipliers(&mut arch, &v);
+            }
+        } else if matches!(
+            model_type,
+            "deepseek_v2"
+                | "deepseek_v3"
+                | "deepseek_v32"
+                | "glm4_moe_lite"
+                | "glm_moe_dsa"
+                | "glm_loop_text"
+        ) {
+            let sparse = matches!(model_type, "deepseek_v32" | "glm_moe_dsa" | "glm_loop_text");
+            let v3 = model_type != "deepseek_v2";
+            let layers_n = need("num_hidden_layers")?;
+            if v.get("attention_bias").and_then(|b| b.as_bool()) == Some(true) {
+                return Err(Error::Config(
+                    "latent attention with biases is not supported".into(),
+                ));
+            }
+            let mla = Mla {
+                q_rank: num("q_lora_rank").filter(|r| *r > 0),
+                kv_rank: need("kv_lora_rank")?,
+                rope_dim: need("qk_rope_head_dim")?,
+                v_dim: need("v_head_dim")?,
+                interleaved: !v3
+                    || v.get("rope_interleave").and_then(|b| b.as_bool()) != Some(false),
+                eps: match model_type {
+                    "glm_loop_text" => v
+                        .get("rms_norm_eps")
+                        .and_then(|e| e.as_f64())
+                        .unwrap_or(1e-5) as f32,
+                    // these do not follow `rms_norm_eps`
+                    _ => 1e-6,
+                },
+            };
+            arch.rotary_dim = Some(mla.rope_dim);
+            arch.mla = Some(mla);
+            if layers_n > 1 << 16 {
+                return Err(Error::Config("num_hidden_layers is out of range".into()));
+            }
+            // "FSSF…", or a list of words
+            let pattern = || {
+                marked("index_topk_pattern", "full").or_else(|| {
+                    let p = v.get("index_topk_pattern")?.as_str()?;
+                    Some(p.chars().map(|c| c == 'F').collect())
+                })
+            };
+            if sparse {
+                arch.index = Some(SparseIndex {
+                    heads: num("index_n_heads").unwrap_or(32),
+                    head_dim: num("index_head_dim").unwrap_or(128),
+                    top_k: num("index_topk").unwrap_or(2048),
+                    interleaved: model_type != "deepseek_v32",
+                    full: match (
+                        marked("indexer_types", "full").or_else(pattern),
+                        num("index_topk_freq"),
+                    ) {
+                        (Some(l), _) => l,
+                        (None, None) if model_type == "glm_loop_text" => {
+                            (0..layers_n).map(|i| i < 3 || i % 4 == 2).collect()
+                        }
+                        (None, _) if model_type == "deepseek_v32" => vec![true; layers_n],
+                        (None, freq) => {
+                            let skip = num("index_skip_topk_offset").unwrap_or(2);
+                            let freq = freq.unwrap_or(1).max(1);
+                            (0..layers_n)
+                                .map(|i| (i + 1).saturating_sub(skip) % freq == 0)
+                                .collect()
+                        }
+                    },
+                });
+            }
+            if model_type == "glm_loop_text" {
+                arch.looped = Some(LoopBlock {
+                    first: need("loop_prelude_layers")?,
+                    layers: need("loop_layers")?,
+                    rounds: num("loop_cycles").unwrap_or(2),
+                    window: num("loop_swa_window").unwrap_or(128),
+                });
+            }
+        } else if model_type == "bitnet" {
+            if v.get("attention_bias").and_then(|b| b.as_bool()) == Some(true) {
+                return Err(Error::Config(
+                    "BitNet with attention biases is not supported".into(),
+                ));
+            }
+            arch.sub_norms = true;
+            arch.activation = Activation::ReluSquared;
+            if let Some(q) = v.get("quantization_config").filter(|q| !q.is_null()) {
+                let is = |k: &str, want: &str| q.get(k).and_then(|x| x.as_str()) == Some(want);
+                if !is("quant_method", "bitnet")
+                    || q.get("use_rms_norm").and_then(|b| b.as_bool()) == Some(true)
+                {
+                    return Err(Error::Config(
+                        "this quantization of a BitNet model is not supported".into(),
+                    ));
+                }
+                let auto = is("linear_class", "autobitlinear");
+                arch.bits = Some(if auto && is("quantization_mode", "online") {
+                    BitWeights::Rounded
+                } else {
+                    BitWeights::Packed { divide: !auto }
+                });
             }
         } else if model_type == "muse_glimmer_text" {
             let f32of = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
@@ -611,6 +1033,20 @@ impl Config {
                 | "mimo"
                 | "cohere"
                 | "falcon"
+                | "glm"
+                | "glm4"
+                | "glm4_moe"
+                | "dots1"
+                | "solar_open"
+                | "cohere2"
+                | "olmo3"
+                | "exaone4"
+                | "ernie4_5"
+                | "hunyuan_v1_dense"
+                | "arcee"
+                | "seed_oss"
+                | "ministral"
+                | "ministral3"
                 | "RefinedWeb"
                 | "RefinedWebModel"
         ) {
@@ -660,7 +1096,92 @@ impl Config {
                 })
                 .unwrap_or(0.25);
             arch.rotary_dim = Some(((hd as f64 * pct) as usize) & !1);
-        } else if model_type == "cohere" {
+        } else if matches!(model_type, "glm" | "glm4") {
+            arch.rotary_dim = some_rotary(0.5);
+            if model_type == "glm4" {
+                arch.post_norms = true;
+                arch.tensor_style = TensorStyle::Glm4;
+            }
+        } else if model_type == "glm4_moe" {
+            arch.rotary_dim = some_rotary(0.5);
+            arch.qk_norm = is_true("use_qk_norm");
+        } else if model_type == "solar_open" {
+            arch.rotary_dim = some_rotary(1.0);
+        } else if model_type == "dots1" {
+            arch.qk_norm = true;
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            let from = num("max_window_layers").unwrap_or(0);
+            let layers = need("num_hidden_layers")?.min(1 << 16);
+            arch.local_layers = LocalLayers::List(
+                marked("layer_types", "sliding_attention")
+                    .unwrap_or_else(|| (0..layers).map(|i| i >= from).collect()),
+            );
+        } else if matches!(model_type, "olmo3" | "exaone4") {
+            // norms behind attention and feed-forward only
+            arch.post_norms = true;
+            arch.no_pre_norm = true;
+            arch.qk_norm = true;
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            arch.local_layers = sliding(4);
+            if model_type == "olmo3" {
+                arch.qk_norm_full = true;
+                // context extension applies to the global layers alone
+                let theta = sliding_theta.or(f("rope_theta"));
+                arch.rope_local_theta = Some(theta.unwrap_or(10_000.0) as f32);
+            } else if arch.sliding_window.is_some() {
+                // the global layers know no positions
+                let layers = need("num_hidden_layers")?.min(1 << 16);
+                let mut local: Vec<bool> = (0..layers).map(|i| arch.is_local(i)).collect();
+                if let Some(p) = v.get("sliding_window_pattern").and_then(|p| p.as_str())
+                    && !p.is_empty()
+                    && marked("layer_types", "").is_none()
+                {
+                    let p = p.as_bytes();
+                    local = (0..layers)
+                        .map(|i| p[i % p.len()] == b'L' && i + 1 < layers)
+                        .collect();
+                }
+                arch.rope_layers = Some(local.clone());
+                arch.local_layers = LocalLayers::List(local);
+            }
+        } else if model_type == "hunyuan_v1_dense" {
+            arch.qk_norm = true;
+            arch.qk_norm_rotated = true;
+            arch.tensor_style = TensorStyle::Hunyuan;
+        } else if model_type == "arcee" {
+            arch.plain_mlp = true;
+            arch.activation = Activation::ReluSquared;
+        } else if model_type == "ministral" {
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            arch.local_layers = match marked("layer_types", "sliding_attention") {
+                Some(l) => LocalLayers::List(l),
+                None => LocalLayers::All,
+            };
+        } else if model_type == "ministral3" {
+            arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+            arch.local_layers = LocalLayers::All;
+            let rope = |k: &str| {
+                v.pointer(&format!("/rope_parameters/{k}"))
+                    .and_then(|x| x.as_f64())
+            };
+            if let (Some(b), Some(n)) = (
+                rope("llama_4_scaling_beta"),
+                rope("original_max_position_embeddings"),
+            ) && b != 0.0
+            {
+                if !(b.is_finite() && n >= 1.0) {
+                    return Err(Error::Config("llama_4_scaling_beta is out of range".into()));
+                }
+                arch.q_growth = Some((b as f32, n as f32));
+            }
+        } else if matches!(model_type, "cohere" | "cohere2") {
+            if model_type == "cohere2" {
+                // only the layers with a window rotate
+                arch.sliding_window = num("sliding_window").filter(|w| *w > 0);
+                arch.local_layers = sliding(4);
+                let layers = need("num_hidden_layers")?.min(1 << 16);
+                arch.rope_layers = Some((0..layers).map(|i| arch.is_local(i)).collect());
+            }
             // Command-R: one LayerNorm (no bias) in front of a parallel attention + feed-forward block,
             // interleaved rotary, and logits multiplied by `logit_scale`
             arch.layer_norm = true;
@@ -715,6 +1236,70 @@ impl Config {
                 arch.rotary_dim = Some(((hd as f64 * p) as usize) & !1);
             }
         }
+        // DeepSeek's kind of routing, which others use with ordinary attention
+        if arch.mla.is_some() || matches!(model_type, "glm4_moe" | "dots1" | "solar_open") {
+            let (layers_n, v3) = (need("num_hidden_layers")?, model_type != "deepseek_v2");
+            if layers_n > 1 << 16 {
+                return Err(Error::Config("num_hidden_layers is out of range".into()));
+            }
+            let experts = num("n_routed_experts").or(num("num_local_experts"));
+            if let Some(experts) = experts.filter(|n| *n > 0) {
+                let top_k = need("num_experts_per_tok")?;
+                let expert_ff = need("moe_intermediate_size")?;
+                let (groups, keep) = (
+                    num("n_group").unwrap_or(1).max(1),
+                    num("topk_group").unwrap_or(1).max(1),
+                );
+                if top_k == 0
+                    || top_k > experts
+                    || !experts.is_multiple_of(groups)
+                    || keep > groups
+                    || keep * (experts / groups) < top_k
+                {
+                    return Err(Error::Config(format!(
+                        "{top_k} experts per token from {keep} of {groups} groups of {experts} experts do not fit together"
+                    )));
+                }
+                let grouped =
+                    v.get("topk_method").and_then(|m| m.as_str()) == Some("group_limited_greedy");
+                let dense = match (model_type, num("first_k_dense_replace")) {
+                    ("solar_open", _) => 0, // every layer has experts, whatever the file says
+                    (_, Some(n)) => n,
+                    ("glm4_moe" | "glm4_moe_lite", None) => 1,
+                    _ => 0,
+                };
+                let step = num("moe_layer_freq").unwrap_or(1).max(1);
+                arch.moe = Some(Moe {
+                    alias: Vec::new(),
+                    experts,
+                    top_k,
+                    norm_topk: v
+                        .get("norm_topk_prob")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(v3),
+                    expert_ff,
+                    shared_ff: num("n_shared_experts")
+                        .filter(|n| *n > 0)
+                        .map(|n| n * expert_ff),
+                    shared_gated: false,
+                    gate: match (v3, grouped) {
+                        (true, _) => Gate::Sigmoid { groups, keep },
+                        (false, true) => Gate::SoftmaxGroups { groups, keep },
+                        (false, false) => Gate::Softmax,
+                    },
+                    scale: v
+                        .get("routed_scaling_factor")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(1.0) as f32,
+                    layout: MoeLayout::DeepSeek,
+                    layers: marked("mlp_layer_types", "sparse")
+                        .filter(|l| l.len() == layers_n)
+                        .unwrap_or_else(|| {
+                            (0..layers_n).map(|i| i >= dense && i % step == 0).collect()
+                        }),
+                });
+            }
+        }
         if matches!(model_type, "smollm3" | "qwen2" | "qwen3")
             && v.get("use_sliding_window").and_then(|b| b.as_bool()) == Some(true)
         {
@@ -738,7 +1323,11 @@ impl Config {
         }
         if model_type.starts_with("gemma") || model_type == "phi3" {
             // handled above
-        } else if let Some(rs) = v.get("rope_scaling").filter(|r| !r.is_null()) {
+        } else if let Some(rs) = v
+            .get("rope_scaling")
+            .or_else(|| v.get("rope_parameters"))
+            .filter(|r| !r.is_null())
+        {
             let kind = rs
                 .get("rope_type")
                 .or_else(|| rs.get("type"))
@@ -747,6 +1336,8 @@ impl Config {
             let fnum = |k: &str| rs.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
             match kind {
                 "default" => {}
+                // a fixed stretch of the base, applied where the base is read
+                "dynamic" if model_type == "hunyuan_v1_dense" && fnum("alpha").is_some() => {}
                 "linear" => arch.rope_linear_factor = fnum("factor").unwrap_or(1.0),
                 "llama3" => {
                     arch.rope_llama3 = Some(Llama3Rope {
@@ -758,6 +1349,44 @@ impl Config {
                         original_max_position: fnum("original_max_position_embeddings")
                             .unwrap_or(8192.0),
                     })
+                }
+                "yarn" => {
+                    let original = fnum("original_max_position_embeddings")
+                        .or(num("max_position_embeddings").map(|n| n as f32))
+                        .unwrap_or(4096.0);
+                    let factor = fnum("factor").unwrap_or_else(|| {
+                        num("max_position_embeddings").map_or(1.0, |n| n as f32 / original)
+                    });
+                    let (m, all) = (
+                        fnum("mscale").filter(|m| *m != 0.0),
+                        fnum("mscale_all_dim").filter(|m| *m != 0.0),
+                    );
+                    let y = Yarn {
+                        factor,
+                        original_max_position: original,
+                        beta_fast: fnum("beta_fast").filter(|b| *b != 0.0).unwrap_or(32.0),
+                        beta_slow: fnum("beta_slow").filter(|b| *b != 0.0).unwrap_or(1.0),
+                        attention_factor: fnum("attention_factor").unwrap_or(match (m, all) {
+                            (Some(m), Some(a)) => Yarn::mscale(factor, m) / Yarn::mscale(factor, a),
+                            _ => Yarn::mscale(factor, 1.0),
+                        }),
+                    };
+                    if !(factor >= 1.0
+                        && factor.is_finite()
+                        && original > 0.0
+                        && y.beta_fast > 0.0
+                        && y.beta_slow > 0.0
+                        && y.attention_factor > 0.0)
+                    {
+                        return Err(Error::Config("yarn rope scaling is out of range".into()));
+                    }
+                    arch.rope_yarn = Some(y);
+                    // latent attention scales the whole score, position-free part included
+                    if let (Some(mla), Some(a)) = (arch.mla, all) {
+                        let hd = need("qk_nope_head_dim")? + mla.rope_dim;
+                        arch.attn_scale =
+                            Some(Yarn::mscale(factor, a).powi(2) / (hd as f32).sqrt());
+                    }
                 }
                 other => {
                     return Err(Error::Config(format!(
@@ -782,14 +1411,28 @@ impl Config {
             arch.activation = Activation::from_name(name)
                 .ok_or_else(|| Error::Config(format!("activation '{name}' is not supported")))?;
         }
+        if let Some(m) = &mut arch.moe {
+            m.read_alias(&v)?;
+        }
+        let head_dim = match arch.mla {
+            Some(m) => need("qk_nope_head_dim")? + m.rope_dim,
+            None => num("head_dim").unwrap_or(dim / heads.max(1)),
+        };
+        // Hunyuan's NTK stretch
+        let stretch = v
+            .pointer("/rope_scaling/alpha")
+            .or_else(|| v.pointer("/rope_parameters/alpha"))
+            .and_then(|a| a.as_f64())
+            .filter(|a| model_type == "hunyuan_v1_dense" && *a > 0.0 && head_dim > 2)
+            .map_or(1.0, |a| a.powf(head_dim as f64 / (head_dim as f64 - 2.0)));
+        let ties = matches!(model_type, "cohere" | "cohere2" | "ernie4_5");
         let cfg = Config {
-            arch,
             vocab: need("vocab_size")?,
             dim,
             layers: need("num_hidden_layers")?,
             heads,
             kv_heads: num("num_key_value_heads").unwrap_or(heads),
-            head_dim: num("head_dim").unwrap_or(dim / heads.max(1)),
+            head_dim,
             ffn: ffn_width,
             norm_eps: v
                 .get("rms_norm_eps")
@@ -803,13 +1446,17 @@ impl Config {
                 .or_else(|| v.get("rotary_emb_base"))
                 .or_else(|| v.pointer("/rope_parameters/rope_theta"))
                 .and_then(|x| x.as_f64())
-                .unwrap_or(10_000.0) as f32,
+                .map_or(10_000.0, |t| t * stretch) as f32,
             max_seq: num("max_position_embeddings").unwrap_or(4096),
-            rope_interleaved: model_type == "cohere",
+            rope_interleaved: matches!(
+                model_type,
+                "cohere" | "cohere2" | "glm" | "glm4" | "ernie4_5"
+            ),
             tie_embeddings: v
                 .get("tie_word_embeddings")
                 .and_then(|x| x.as_bool())
-                .unwrap_or(model_type == "cohere"),
+                .unwrap_or(ties),
+            arch,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1038,7 +1685,7 @@ mod tests {
                 .rope_linear_factor,
             4.0
         );
-        assert!(Config::from_hf_json(&base(r#"{"rope_type":"yarn","factor":4.0}"#)).is_err());
+        assert!(Config::from_hf_json(&base(r#"{"rope_type":"dynamic","factor":4.0}"#)).is_err());
         assert!(
             Config::from_hf_json(&base("null"))
                 .unwrap()

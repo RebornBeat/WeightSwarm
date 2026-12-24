@@ -218,7 +218,9 @@ pub fn random_tensors(cfg: &Config, seed: u64, scheme: Scheme) -> TensorSet {
                     t.push((name, shape, (0..len).map(|_| r.next() * 0.3).collect()));
                 };
                 match layout {
-                    crate::config::MoeLayout::Qwen | crate::config::MoeLayout::Mixtral => {
+                    crate::config::MoeLayout::Qwen
+                    | crate::config::MoeLayout::Mixtral
+                    | crate::config::MoeLayout::DeepSeek => {
                         for x in 0..e {
                             for (k, suffix) in per.iter().enumerate() {
                                 let (rows, cols) = if k == 2 { (d, ff) } else { (ff, d) };
@@ -341,7 +343,9 @@ impl TensorSet {
         let (_, per, _, _, _) = crate::loader::moe_suffixes(layout);
         let (ff, d) = (moe.expert_ff, c.dim);
         match layout {
-            crate::config::MoeLayout::Qwen | crate::config::MoeLayout::Mixtral => {
+            crate::config::MoeLayout::Qwen
+            | crate::config::MoeLayout::Mixtral
+            | crate::config::MoeLayout::DeepSeek => {
                 let g = |k: usize| {
                     self.get(&n.layer(layer, &per[k].replace("{e}", &e.to_string())))
                         .to_vec()
@@ -444,6 +448,8 @@ impl TensorSet {
                     .arch
                     .post_norms
                     .then(|| self.get(&n.layer(i, n.post_ffn)).to_vec()),
+                sub_norms: None,
+                mla: None,
                 attn_gate: c
                     .arch
                     .gated_attention
@@ -463,6 +469,7 @@ impl TensorSet {
                     let moe = c.arch.moe.as_ref().expect("checked");
                     let (router, _, _, shared, shared_gate) = layout_names.expect("a MoE layout");
                     crate::model::Ffn::Moe(crate::model::MoeFfn {
+                        bias: None,
                         layer: i,
                         router: m(&n.layer(i, router), moe.experts, c.dim, false),
                         experts: resident.clone().expect("experts"),

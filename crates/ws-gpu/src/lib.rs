@@ -9,7 +9,7 @@
 //!
 //! Kernels read the weights in their stored form: `F32`, 16-bit floats (IEEE half or bfloat16,
 //! two per 32-bit word), `Q8_0` and `Q4_0` (per-block scales widened to `f32` at upload, quants
-//! packed four or eight to a word). Every other format is dequantized to `f32` by the caller
+//! packed four or eight to a word), 2:4-sparse `Q8_0` and two-bit ternary weights. Every other format is dequantized to `f32` by the caller
 //! before upload ([`Weights::F32`]), which costs memory but not correctness.
 //!
 //! The reduction order differs from the CPU's canonical dot, so GPU results agree with the CPU to
@@ -21,10 +21,13 @@ pub(crate) const BLOCK: usize = 32;
 
 mod native;
 mod wgpu_backend;
+mod wgpu_layers;
 
-pub use native::Flavor;
+pub use native::{Act, DevBuf, Flavor, NativeGpu as NativeDevice};
 use native::{NativeGpu, NativeMatrix};
+pub use wgpu_backend::WgpuGpu as WgpuDevice;
 use wgpu_backend::{WgpuGpu, WgpuMatrix};
+pub use wgpu_layers::WgpuBuf;
 
 use std::sync::Arc;
 
@@ -63,6 +66,44 @@ pub enum Weights<'a> {
     Q8_0(&'a [u8]),
     /// ggml `Q4_0` rows: per 32 weights a little-endian f16 scale and 16 bytes of nibbles.
     Q4_0(&'a [u8]),
+    /// Q8_0 rows with at most two weights of every four different from zero, as [`pack_sparse`] stores them.
+    Sparse(&'a [u8]),
+    /// Weights of -1, 0 and +1 as two-bit codes (the weight plus one), 128 weights in every 32 bytes: byte `i` has weights
+    /// `i`, `i + 32`, `i + 64` and `i + 96`, lowest bits first. Rows are padded to whole steps with codes nobody reads. The
+    /// product is the plain sum; the caller applies the scale.
+    Ternary(&'a [u8]),
+}
+
+/// Bytes of 32 weights in the sparse form: f16 scale, 16 signed bytes, and for every four weights a nibble with the
+/// positions of its two (low two bits the first, high two the second).
+pub(crate) const SPARSE_BLOCK: usize = 22;
+
+/// Q8_0 rows in the sparse form when they have the 2:4 pattern, else `None`: 22 bytes for 32 weights instead of 34, and half
+/// the multiplications.
+pub fn pack_sparse(q8: &[u8]) -> Option<Vec<u8>> {
+    if !q8.len().is_multiple_of(34) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(q8.len() / 34 * SPARSE_BLOCK);
+    for blk in q8.chunks_exact(34) {
+        let (mut values, mut places) = ([0u8; 16], 0u32);
+        for (g, four) in blk[2..].chunks_exact(4).enumerate() {
+            let mut at = (0..4).filter(|i| four[*i] != 0);
+            let (a, b) = match (at.next(), at.next(), at.next()) {
+                (_, _, Some(_)) => return None,
+                (Some(a), Some(b), None) => (a, b),
+                (Some(a), None, _) => (a, (a + 1) % 4),
+                (None, ..) => (0, 1),
+            };
+            values[2 * g] = four[a];
+            values[2 * g + 1] = four[b];
+            places |= ((a | b << 2) as u32) << (4 * g);
+        }
+        out.extend_from_slice(&blk[..2]);
+        out.extend_from_slice(&values);
+        out.extend_from_slice(&places.to_le_bytes());
+    }
+    Some(out)
 }
 
 pub(crate) fn f16_to_f32(bits: u16) -> f32 {
@@ -160,6 +201,23 @@ impl Gpu {
         match &self.inner {
             Inner::Wgpu(g) => g.info(),
             Inner::Native(g) => g.info(),
+        }
+    }
+
+    /// The layer operations of a Vulkan, Metal or DX12 device. `None` on the native backends.
+    pub fn wgpu(&self) -> Option<&Arc<WgpuDevice>> {
+        match &self.inner {
+            Inner::Wgpu(g) => Some(g),
+            Inner::Native(_) => None,
+        }
+    }
+
+    /// The device-resident layer operations (norms, rotary embedding, KV store, attention, gated activation, residual) of a
+    /// CUDA or ROCm device. `None` on the wgpu backend, whose products still go through [`GpuMatrix::matmul`].
+    pub fn native(&self) -> Option<&Arc<NativeDevice>> {
+        match &self.inner {
+            Inner::Native(g) => Some(g),
+            Inner::Wgpu(_) => None,
         }
     }
 }
@@ -274,6 +332,27 @@ impl GpuMatrix {
         match &self.inner {
             MatrixInner::Wgpu(m) => m.resident_bytes(),
             MatrixInner::Native(m) => m.resident_bytes(),
+        }
+    }
+
+    /// The same product with input and output already on a native device (`x`: `batch × cols`, `y`: `batch × rows`), so a layer's
+    /// operations can follow one another without copying through the host. Fails on the wgpu backend.
+    pub fn matmul_dev(&self, x: &DevBuf, y: &DevBuf, batch: usize) -> Result<()> {
+        match &self.inner {
+            MatrixInner::Native(m) => m.matmul_dev(x, y, batch),
+            MatrixInner::Wgpu(_) => Err(Error::Device(
+                "device-resident products need a CUDA or ROCm device".into(),
+            )),
+        }
+    }
+
+    /// [`Self::matmul_dev`] on a wgpu device.
+    pub fn matmul_wgpu(&self, x: &WgpuBuf, y: &WgpuBuf, batch: usize) -> Result<()> {
+        match &self.inner {
+            MatrixInner::Wgpu(m) => m.matmul_dev(x, y, batch),
+            MatrixInner::Native(_) => Err(Error::Device(
+                "this matrix is on a CUDA or ROCm device".into(),
+            )),
         }
     }
 

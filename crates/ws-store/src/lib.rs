@@ -1,11 +1,14 @@
 //! WeightSwarm local tiers: object store (L3), RAM cache (L2), zero-copy link
 //! index, and the [`ObjectSource`] abstraction that feeds the provider.
 
+pub mod activity;
 pub mod fsutil;
 pub mod link;
 pub mod object_store;
 pub mod ram;
 pub mod source;
+#[cfg(target_os = "linux")]
+pub mod uring;
 pub mod web;
 
 pub use link::LinkIndex;

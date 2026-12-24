@@ -97,13 +97,34 @@ pub fn run(
         .collect()
 }
 
-/// Outcomes not dominated on (bytes, output error, matvec time).
-pub fn pareto_front(outcomes: &[Outcome]) -> Vec<&Outcome> {
-    let dominates = |a: &Outcome, b: &Outcome| {
-        a.bytes <= b.bytes
-            && a.output_error <= b.output_error
-            && a.matvec_ns <= b.matvec_ns
-            && (a.bytes < b.bytes || a.output_error < b.output_error || a.matvec_ns < b.matvec_ns)
+/// Anything that competes on size, error and time: one matrix here, a whole model in `weightswarm compete`.
+pub trait Rated {
+    fn bytes(&self) -> u64;
+    fn error(&self) -> f64;
+    /// Any unit, the same for every contender; lower is better.
+    fn time(&self) -> f64;
+}
+
+impl Rated for Outcome {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    fn error(&self) -> f64 {
+        self.output_error
+    }
+    fn time(&self) -> f64 {
+        self.matvec_ns
+    }
+}
+
+/// Outcomes not dominated on (bytes, error, time).
+pub fn pareto_front<T: Rated>(outcomes: &[T]) -> Vec<&T> {
+    let dominates = |a: &T, b: &T| {
+        let (x, y) = (
+            (a.bytes(), a.error(), a.time()),
+            (b.bytes(), b.error(), b.time()),
+        );
+        x.0 <= y.0 && x.1 <= y.1 && x.2 <= y.2 && (x.0 < y.0 || x.1 < y.1 || x.2 < y.2)
     };
     outcomes
         .iter()
@@ -119,17 +140,17 @@ pub struct Constraints {
 
 /// Among outcomes satisfying the constraints, the fastest kernel (ties
 /// broken by error). `None` when nothing qualifies.
-pub fn select<'a>(outcomes: &'a [Outcome], c: &Constraints) -> Option<&'a Outcome> {
+pub fn select<'a, T: Rated>(outcomes: &'a [T], c: &Constraints) -> Option<&'a T> {
     outcomes
         .iter()
         .filter(|o| {
-            c.max_output_error.is_none_or(|e| o.output_error <= e)
-                && c.max_bytes.is_none_or(|b| o.bytes <= b)
+            c.max_output_error.is_none_or(|e| o.error() <= e)
+                && c.max_bytes.is_none_or(|b| o.bytes() <= b)
         })
         .min_by(|a, b| {
-            a.matvec_ns
-                .total_cmp(&b.matvec_ns)
-                .then(a.output_error.total_cmp(&b.output_error))
+            a.time()
+                .total_cmp(&b.time())
+                .then(a.error().total_cmp(&b.error()))
         })
 }
 

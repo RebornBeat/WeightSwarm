@@ -85,6 +85,8 @@ impl MtpHead {
         }
         let mut cfg = main.clone();
         cfg.layers = 1;
+        cfg.arch.looped = None;
+        cfg.arch.index = None;
         cfg.vocab = 1; // the head never looks tokens up or produces logits itself
         cfg.tie_embeddings = true;
         let embed = Matrix::from_f32(1, dim, vec![0.0; dim]);

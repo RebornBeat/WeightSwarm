@@ -5,6 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if buf.len() >= crate::uring::MIN_LEN
+        && crate::uring::enabled()
+        && let Some(r) = crate::uring::read_exact_at(file, buf, offset)
+    {
+        return r;
+    }
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 

@@ -145,6 +145,7 @@ pub struct Service {
     pub demand: DemandTracker,
     summary_cache: Mutex<Option<(std::time::Instant, Vec<u8>)>>,
     telemetry: Mutex<ws_telemetry::Aggregator>,
+    usage: Mutex<ws_telemetry::UsageBook>,
     telemetry_rate: Mutex<std::collections::HashMap<NodeId, (std::time::Instant, u32)>>,
     /// Per-process salt so stored reporter tags are not raw node ids.
     telemetry_salt: [u8; 16],
@@ -187,6 +188,7 @@ impl Service {
             replica_bytes: Default::default(),
             summary_cache: Mutex::new(None),
             telemetry: Mutex::new(ws_telemetry::Aggregator::new(cfg_min)),
+            usage: Mutex::new(ws_telemetry::UsageBook::new(cfg_min)),
             telemetry_rate: Default::default(),
             telemetry_salt: rand_salt(),
         }
@@ -345,32 +347,68 @@ impl Service {
         }
     }
 
+    /// Counts `n` reports of a peer; false when that is more than it may send in a minute.
+    fn within_rate(&self, peer: Peer, n: usize) -> bool {
+        let mut rate = self
+            .telemetry_rate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let e = rate
+            .entry(peer.id)
+            .or_insert((std::time::Instant::now(), 0));
+        if e.0.elapsed() > std::time::Duration::from_secs(60) {
+            *e = (std::time::Instant::now(), 0);
+        }
+        if e.1 as usize + n > self.cfg.telemetry_rate_per_min as usize {
+            return false;
+        }
+        e.1 += n as u32;
+        true
+    }
+
+    /// One vote per authenticated node, under a name only this node can connect with it.
+    fn pseudonym(&self, peer: Peer) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.telemetry_salt);
+        h.update(&peer.id.0);
+        hex::encode(&h.finalize().as_bytes()[..12])
+    }
+
+    fn submit_usage(&self, peer: Peer, model: ObjectId, usage: ws_telemetry::Usage) -> Response {
+        if !self.within_rate(peer, 1) {
+            return Response::Busy { retry_ms: 60_000 };
+        }
+        let reporter = self.pseudonym(peer);
+        let mut book = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        if book.submit(*model.as_bytes(), reporter, usage) {
+            Response::Ok
+        } else {
+            Response::Error("not taken".into())
+        }
+    }
+
+    fn usage_of(&self, model: ObjectId) -> Response {
+        // the noise is the same for everyone who asks, so asking often does not average it away
+        let mut h = blake3::Hasher::new();
+        h.update(&self.telemetry_salt);
+        h.update(model.as_bytes());
+        let seed = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes"));
+        let book = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        Response::Usage(
+            book.publish(model.as_bytes(), seed)
+                .map(|(n, u)| (n as u32, u)),
+        )
+    }
+
     fn submit_reports(&self, peer: Peer, reports: Vec<TelemetryReport>) -> Response {
         const MAX_BATCH: usize = 64;
         if reports.len() > MAX_BATCH {
             return Response::Error(format!("at most {MAX_BATCH} reports per request"));
         }
-        {
-            let mut rate = self
-                .telemetry_rate
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let e = rate
-                .entry(peer.id)
-                .or_insert((std::time::Instant::now(), 0));
-            if e.0.elapsed() > std::time::Duration::from_secs(60) {
-                *e = (std::time::Instant::now(), 0);
-            }
-            if e.1 as usize + reports.len() > self.cfg.telemetry_rate_per_min as usize {
-                return Response::Busy { retry_ms: 60_000 };
-            }
-            e.1 += reports.len() as u32;
+        if !self.within_rate(peer, reports.len()) {
+            return Response::Busy { retry_ms: 60_000 };
         }
-        // one vote per authenticated node: the claimed identity is ignored
-        let mut h = blake3::Hasher::new();
-        h.update(&self.telemetry_salt);
-        h.update(&peer.id.0);
-        let reporter = hex::encode(&h.finalize().as_bytes()[..12]);
+        let reporter = self.pseudonym(peer);
         let mut agg = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
         let mut accepted = 0;
         for r in reports {
@@ -569,6 +607,8 @@ impl Handler for Service {
             Request::GetSummary => self.summary().await,
             Request::SubmitReports { reports } => self.submit_reports(peer, reports),
             Request::GetPrior { key, metric } => self.prior(key, metric),
+            Request::SubmitUsage { model, usage } => self.submit_usage(peer, model, usage),
+            Request::GetUsage { model } => self.usage_of(model),
             Request::PutChunk { id, data } => self.put_chunk(peer, id, data).await,
             Request::PutFragment { fragment } => self.put_fragment(peer, *fragment).await,
             Request::Present { credential } => match Credential::from_bytes(&credential) {
@@ -645,6 +685,8 @@ fn request_cost(req: &Request) -> f64 {
         | Request::Present { .. }
         | Request::SubmitReports { .. }
         | Request::GetPrior { .. }
+        | Request::SubmitUsage { .. }
+        | Request::GetUsage { .. }
         | Request::Punch { .. } => 5.0,
         Request::Have { ids } => 1.0 + ids.len() as f64 / 256.0,
         // DHT traffic and anything else

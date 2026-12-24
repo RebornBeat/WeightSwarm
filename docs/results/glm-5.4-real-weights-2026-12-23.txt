@@ -1,0 +1,248 @@
+$ from_hub zai-org/GLM-5.4 --prompt "The capital of France is Paris, and the capital of Japan is" --next 3   (stopped by hand after the second generated token)
+78 layers, 106 executions; tokens [785, 6722, 315, 9621, 374, 12089, 11, 323, 279, 6722, 315, 6323, 374]
+[     2 s] layer   0,    0.0 GB fetched at 0 MB/s
+[     4 s] layer   1,    0.0 GB fetched at 0 MB/s
+[     5 s] layer   2,    0.0 GB fetched at 0 MB/s
+[     7 s] layer   3,    0.0 GB fetched at 0 MB/s
+[    33 s] layer   4,    2.7 GB fetched at 51 MB/s
+[    62 s] layer   5,    5.4 GB fetched at 84 MB/s
+[    92 s] layer   6,    8.4 GB fetched at 111 MB/s
+[   121 s] layer   7,   11.2 GB fetched at 130 MB/s
+[   152 s] layer   8,   14.2 GB fetched at 143 MB/s
+[   181 s] layer   9,   16.9 GB fetched at 151 MB/s
+[   209 s] layer  10,   19.5 GB fetched at 158 MB/s
+[   236 s] layer  11,   22.1 GB fetched at 164 MB/s
+[   264 s] layer  12,   24.6 GB fetched at 168 MB/s
+[   300 s] layer  13,   27.3 GB fetched at 172 MB/s
+[   328 s] layer  14,   29.7 GB fetched at 175 MB/s
+[   354 s] layer  15,   31.8 GB fetched at 177 MB/s
+[   379 s] layer  16,   33.9 GB fetched at 179 MB/s
+[   407 s] layer  17,   36.3 GB fetched at 181 MB/s
+[   434 s] layer  18,   38.4 GB fetched at 181 MB/s
+[   461 s] layer  19,   40.5 GB fetched at 182 MB/s
+[   488 s] layer  20,   42.6 GB fetched at 183 MB/s
+[   511 s] layer  21,   44.6 GB fetched at 184 MB/s
+[   540 s] layer  22,   46.8 GB fetched at 185 MB/s
+[   562 s] layer  23,   49.0 GB fetched at 187 MB/s
+[   590 s] layer  24,   51.3 GB fetched at 188 MB/s
+[   619 s] layer  25,   53.9 GB fetched at 189 MB/s
+[   648 s] layer  26,   56.3 GB fetched at 189 MB/s
+[   676 s] layer  27,   58.6 GB fetched at 190 MB/s
+[   704 s] layer  28,   61.0 GB fetched at 191 MB/s
+[   725 s] layer  29,   62.8 GB fetched at 191 MB/s
+[   751 s] layer  30,   64.9 GB fetched at 192 MB/s
+[   774 s] layer  31,   67.1 GB fetched at 193 MB/s
+[   796 s] layer  32,   69.0 GB fetched at 193 MB/s
+[   819 s] layer  33,   71.1 GB fetched at 194 MB/s
+[   842 s] layer  34,   73.1 GB fetched at 194 MB/s
+[   865 s] layer  35,   75.1 GB fetched at 195 MB/s
+[   888 s] layer  36,   77.2 GB fetched at 195 MB/s
+[   909 s] layer  37,   79.2 GB fetched at 195 MB/s
+[   931 s] layer  38,   81.2 GB fetched at 195 MB/s
+[   957 s] layer  39,   83.2 GB fetched at 195 MB/s
+[   986 s] layer  40,   85.2 GB fetched at 194 MB/s
+[  1007 s] layer  41,   87.3 GB fetched at 195 MB/s
+[  1029 s] layer  42,   89.3 GB fetched at 194 MB/s
+[  1052 s] layer  43,   91.6 GB fetched at 195 MB/s
+[  1075 s] layer  44,   93.7 GB fetched at 195 MB/s
+[  1099 s] layer  45,   95.8 GB fetched at 195 MB/s
+[  1125 s] layer  46,   98.2 GB fetched at 196 MB/s
+[  1149 s] layer  47,  100.4 GB fetched at 196 MB/s
+[  1175 s] layer  48,  102.8 GB fetched at 197 MB/s
+[  1207 s] layer  49,  105.5 GB fetched at 196 MB/s
+[  1236 s] layer  50,  107.9 GB fetched at 196 MB/s
+[  1263 s] layer  51,  110.4 GB fetched at 197 MB/s
+[  1294 s] layer  52,  112.9 GB fetched at 197 MB/s
+[  1321 s] layer  53,  115.0 GB fetched at 196 MB/s
+[  1345 s] layer  26,  117.2 GB fetched at 197 MB/s
+[  1360 s] layer  27,  117.9 GB fetched at 196 MB/s
+[  1378 s] layer  28,  118.6 GB fetched at 196 MB/s
+[  1389 s] layer  29,  119.1 GB fetched at 196 MB/s
+[  1411 s] layer  30,  121.1 GB fetched at 196 MB/s
+[  1433 s] layer  31,  122.9 GB fetched at 196 MB/s
+[  1455 s] layer  32,  124.5 GB fetched at 196 MB/s
+[  1476 s] layer  33,  126.3 GB fetched at 196 MB/s
+[  1500 s] layer  34,  128.2 GB fetched at 197 MB/s
+[  1524 s] layer  35,  130.3 GB fetched at 197 MB/s
+[  1544 s] layer  36,  132.0 GB fetched at 197 MB/s
+[  1562 s] layer  37,  133.6 GB fetched at 198 MB/s
+[  1581 s] layer  38,  135.2 GB fetched at 198 MB/s
+[  1602 s] layer  39,  136.8 GB fetched at 198 MB/s
+[  1623 s] layer  40,  138.6 GB fetched at 198 MB/s
+[  1659 s] layer  41,  140.4 GB fetched at 194 MB/s
+[  1680 s] layer  42,  142.1 GB fetched at 194 MB/s
+[  1703 s] layer  43,  144.0 GB fetched at 195 MB/s
+[  1724 s] layer  44,  145.7 GB fetched at 195 MB/s
+[  1748 s] layer  45,  147.5 GB fetched at 194 MB/s
+[  1771 s] layer  46,  149.3 GB fetched at 195 MB/s
+[  1791 s] layer  47,  151.0 GB fetched at 195 MB/s
+[  1816 s] layer  48,  153.1 GB fetched at 195 MB/s
+[  1839 s] layer  49,  155.1 GB fetched at 195 MB/s
+[  1862 s] layer  50,  157.0 GB fetched at 196 MB/s
+[  1882 s] layer  51,  158.8 GB fetched at 196 MB/s
+[  1907 s] layer  52,  161.0 GB fetched at 197 MB/s
+[  1927 s] layer  53,  162.6 GB fetched at 197 MB/s
+[  1951 s] layer  54,  164.7 GB fetched at 197 MB/s
+[  1979 s] layer  55,  167.1 GB fetched at 197 MB/s
+[  2007 s] layer  56,  169.2 GB fetched at 197 MB/s
+[  2033 s] layer  57,  171.5 GB fetched at 197 MB/s
+[  2057 s] layer  58,  173.5 GB fetched at 197 MB/s
+[  2085 s] layer  59,  175.7 GB fetched at 197 MB/s
+[  2112 s] layer  60,  177.9 GB fetched at 197 MB/s
+[  2137 s] layer  61,  179.9 GB fetched at 197 MB/s
+[  2162 s] layer  62,  181.9 GB fetched at 197 MB/s
+[  2196 s] layer  63,  184.5 GB fetched at 197 MB/s
+[  2223 s] layer  64,  186.8 GB fetched at 197 MB/s
+[  2251 s] layer  65,  188.9 GB fetched at 197 MB/s
+[  2282 s] layer  66,  191.2 GB fetched at 196 MB/s
+[  2308 s] layer  67,  193.3 GB fetched at 196 MB/s
+[  2337 s] layer  68,  195.2 GB fetched at 195 MB/s
+[  2367 s] layer  69,  197.6 GB fetched at 195 MB/s
+[  2398 s] layer  70,  200.1 GB fetched at 195 MB/s
+[  2424 s] layer  71,  202.1 GB fetched at 195 MB/s
+[  2447 s] layer  72,  204.1 GB fetched at 195 MB/s
+[  2475 s] layer  73,  206.3 GB fetched at 195 MB/s
+[  2512 s] layer  74,  209.1 GB fetched at 196 MB/s
+[  2540 s] layer  75,  211.6 GB fetched at 196 MB/s
+[  2570 s] layer  76,  214.2 GB fetched at 196 MB/s
+[  2598 s] layer  77,  216.6 GB fetched at 196 MB/s
+"The"
+  next is " capital": 0.00%, rank 4692; favourites "\\" 2%, "##" 2%, "###" 1%, " the" 0%, "   " 0%
+"The capital"
+  next is " of": 0.75%, rank 2; favourites "\\" 1%, " of" 1%, "###" 1%, " the" 0%, "##" 0%
+"The capital of"
+  next is " France": 0.63%, rank 15; favourites " the" 31%, " a" 1%, " South" 1%, " India" 1%, " Georgia" 1%
+"The capital of France"
+  next is " is": 47.46%, rank 1; favourites " is" 47%, "," 26%, " has" 8%, " and" 5%, " was" 1%
+"The capital of France is"
+  next is " Paris": 17.63%, rank 1; favourites " Paris" 18%, " a" 12%, " one" 11%, " the" 7%, " known" 7%
+"The capital of France is Paris"
+  next is ",": 38.74%, rank 1; favourites "," 39%, "." 38%, " and" 10%, " (" 2%, ";" 1%
+"The capital of France is Paris,"
+  next is " and": 0.00%, rank 2062; favourites "[gMASK]" 99%, "的解释" 0%, "::__" 0%, "是什么" 0%, "=int" 0%
+"The capital of France is Paris, and"
+  next is " the": 38.80%, rank 1; favourites " the" 39%, " it" 30%, " its" 12%, " this" 2%, " is" 2%
+"The capital of France is Paris, and the"
+  next is " capital": 27.65%, rank 1; favourites " capital" 28%, " currency" 17%, " official" 17%, " city" 5%, " O" 3%
+"The capital of France is Paris, and the capital"
+  next is " of": 96.28%, rank 1; favourites " of" 96%, " city" 3%, " is" 0%, " and" 0%, "," 0%
+"The capital of France is Paris, and the capital of"
+  next is " Japan": 4.00%, rank 5; favourites " Germany" 26%, " Italy" 20%, " the" 14%, " England" 10%, " Japan" 4%
+"The capital of France is Paris, and the capital of Japan"
+  next is " is": 98.83%, rank 1; favourites " is" 99%, "," 0%, "\n\n" 0%, " in" 0%, "." 0%
+"The capital of France is Paris, and the capital of Japan is"
+  favourites " Tokyo" 99%, " Tok" 0%, " ______" 0%, "\n\n" 0%, "..." 0%
+mean surprise 3.669 nats per token (guessing: 12.0)
+→ "The capital of France is Paris, and the capital of Japan is Tokyo"
+[  2630 s] layer   0,  218.9 GB fetched at 196 MB/s
+[  2631 s] layer   1,  218.9 GB fetched at 196 MB/s
+[  2633 s] layer   2,  218.9 GB fetched at 196 MB/s
+[  2634 s] layer   3,  218.9 GB fetched at 196 MB/s
+[  2641 s] layer   4,  219.2 GB fetched at 196 MB/s
+[  2646 s] layer   5,  219.5 GB fetched at 196 MB/s
+[  2653 s] layer   6,  219.8 GB fetched at 196 MB/s
+[  2659 s] layer   7,  220.2 GB fetched at 195 MB/s
+[  2665 s] layer   8,  220.5 GB fetched at 195 MB/s
+[  2670 s] layer   9,  220.8 GB fetched at 195 MB/s
+[  2676 s] layer  10,  221.1 GB fetched at 195 MB/s
+[  2682 s] layer  11,  221.4 GB fetched at 194 MB/s
+[  2688 s] layer  12,  221.7 GB fetched at 194 MB/s
+[  2694 s] layer  13,  222.0 GB fetched at 194 MB/s
+[  2700 s] layer  14,  222.3 GB fetched at 194 MB/s
+[  2706 s] layer  15,  222.6 GB fetched at 193 MB/s
+[  2712 s] layer  16,  223.0 GB fetched at 193 MB/s
+[  2718 s] layer  17,  223.3 GB fetched at 193 MB/s
+[  2723 s] layer  18,  223.6 GB fetched at 193 MB/s
+[  2729 s] layer  19,  223.9 GB fetched at 193 MB/s
+[  2735 s] layer  20,  224.2 GB fetched at 192 MB/s
+[  2741 s] layer  21,  224.5 GB fetched at 192 MB/s
+[  2746 s] layer  22,  224.8 GB fetched at 192 MB/s
+[  2753 s] layer  23,  225.1 GB fetched at 192 MB/s
+[  2758 s] layer  24,  225.5 GB fetched at 192 MB/s
+[  2764 s] layer  25,  225.8 GB fetched at 192 MB/s
+[  2770 s] layer  26,  226.1 GB fetched at 191 MB/s
+[  2774 s] layer  27,  226.1 GB fetched at 191 MB/s
+[  2778 s] layer  28,  226.2 GB fetched at 191 MB/s
+[  2782 s] layer  29,  226.2 GB fetched at 191 MB/s
+[  2788 s] layer  30,  226.5 GB fetched at 191 MB/s
+[  2794 s] layer  31,  226.8 GB fetched at 190 MB/s
+[  2800 s] layer  32,  227.1 GB fetched at 190 MB/s
+[  2806 s] layer  33,  227.4 GB fetched at 190 MB/s
+[  2812 s] layer  34,  227.7 GB fetched at 190 MB/s
+[  2817 s] layer  35,  228.1 GB fetched at 190 MB/s
+[  2824 s] layer  36,  228.4 GB fetched at 189 MB/s
+[  2830 s] layer  37,  228.7 GB fetched at 189 MB/s
+[  2836 s] layer  38,  229.0 GB fetched at 189 MB/s
+[  2841 s] layer  39,  229.3 GB fetched at 189 MB/s
+[  2847 s] layer  40,  229.6 GB fetched at 189 MB/s
+[  2854 s] layer  41,  229.9 GB fetched at 188 MB/s
+[  2859 s] layer  42,  230.2 GB fetched at 188 MB/s
+[  2865 s] layer  43,  230.6 GB fetched at 188 MB/s
+[  2870 s] layer  44,  230.9 GB fetched at 188 MB/s
+[  2875 s] layer  45,  231.2 GB fetched at 188 MB/s
+[  2880 s] layer  46,  231.5 GB fetched at 188 MB/s
+[  2886 s] layer  47,  231.8 GB fetched at 188 MB/s
+[  2891 s] layer  48,  232.1 GB fetched at 188 MB/s
+[  2897 s] layer  49,  232.4 GB fetched at 187 MB/s
+[  2902 s] layer  50,  232.7 GB fetched at 187 MB/s
+[  2908 s] layer  51,  233.0 GB fetched at 187 MB/s
+[  2914 s] layer  52,  233.4 GB fetched at 187 MB/s
+[  2919 s] layer  53,  233.7 GB fetched at 187 MB/s
+[  2925 s] layer  26,  234.0 GB fetched at 187 MB/s
+[  2928 s] layer  27,  234.0 GB fetched at 187 MB/s
+[  2930 s] layer  28,  234.0 GB fetched at 187 MB/s
+[  2933 s] layer  29,  234.0 GB fetched at 187 MB/s
+[  2938 s] layer  30,  234.3 GB fetched at 187 MB/s
+[  2943 s] layer  31,  234.6 GB fetched at 187 MB/s
+[  2948 s] layer  32,  234.9 GB fetched at 186 MB/s
+[  2953 s] layer  33,  235.2 GB fetched at 186 MB/s
+[  2959 s] layer  34,  235.5 GB fetched at 186 MB/s
+[  2964 s] layer  35,  235.8 GB fetched at 186 MB/s
+[  2970 s] layer  36,  236.2 GB fetched at 186 MB/s
+[  2975 s] layer  37,  236.5 GB fetched at 186 MB/s
+[  2980 s] layer  38,  236.8 GB fetched at 186 MB/s
+[  2985 s] layer  39,  237.1 GB fetched at 186 MB/s
+[  2991 s] layer  40,  237.4 GB fetched at 186 MB/s
+[  2996 s] layer  41,  237.7 GB fetched at 186 MB/s
+[  3002 s] layer  42,  238.0 GB fetched at 186 MB/s
+[  3007 s] layer  43,  238.3 GB fetched at 185 MB/s
+[  3013 s] layer  44,  238.6 GB fetched at 185 MB/s
+[  3019 s] layer  45,  239.0 GB fetched at 185 MB/s
+[  3025 s] layer  46,  239.3 GB fetched at 185 MB/s
+[  3030 s] layer  47,  239.6 GB fetched at 185 MB/s
+[  3036 s] layer  48,  239.9 GB fetched at 185 MB/s
+[  3041 s] layer  49,  240.2 GB fetched at 185 MB/s
+[  3046 s] layer  50,  240.5 GB fetched at 185 MB/s
+[  3051 s] layer  51,  240.8 GB fetched at 184 MB/s
+[  3056 s] layer  52,  241.1 GB fetched at 184 MB/s
+[  3062 s] layer  53,  241.5 GB fetched at 184 MB/s
+[  3067 s] layer  54,  241.8 GB fetched at 184 MB/s
+[  3073 s] layer  55,  242.1 GB fetched at 184 MB/s
+[  3078 s] layer  56,  242.4 GB fetched at 184 MB/s
+[  3084 s] layer  57,  242.7 GB fetched at 184 MB/s
+[  3089 s] layer  58,  243.0 GB fetched at 184 MB/s
+[  3094 s] layer  59,  243.3 GB fetched at 184 MB/s
+[  3099 s] layer  60,  243.6 GB fetched at 184 MB/s
+[  3105 s] layer  61,  243.9 GB fetched at 184 MB/s
+[  3110 s] layer  62,  244.3 GB fetched at 184 MB/s
+[  3116 s] layer  63,  244.6 GB fetched at 183 MB/s
+[  3121 s] layer  64,  244.9 GB fetched at 183 MB/s
+[  3126 s] layer  65,  245.2 GB fetched at 183 MB/s
+[  3132 s] layer  66,  245.5 GB fetched at 183 MB/s
+[  3137 s] layer  67,  245.8 GB fetched at 183 MB/s
+[  3143 s] layer  68,  246.1 GB fetched at 183 MB/s
+[  3148 s] layer  69,  246.4 GB fetched at 183 MB/s
+[  3153 s] layer  70,  246.7 GB fetched at 183 MB/s
+[  3158 s] layer  71,  247.1 GB fetched at 183 MB/s
+[  3163 s] layer  72,  247.4 GB fetched at 183 MB/s
+[  3169 s] layer  73,  247.7 GB fetched at 183 MB/s
+[  3174 s] layer  74,  248.0 GB fetched at 183 MB/s
+[  3178 s] layer  75,  248.3 GB fetched at 183 MB/s
+[  3184 s] layer  76,  248.6 GB fetched at 182 MB/s
+[  3189 s] layer  77,  248.9 GB fetched at 182 MB/s
+  favourites "." 58%, ".\n\n" 31%, "," 5%, "\n\n" 1%, ".\n" 1%
+→ "The capital of France is Paris, and the capital of Japan is Tokyo."
+[  3197 s] layer   0,  249.2 GB fetched at 182 MB/s
+[  3198 s] layer   1,  249.2 GB fetched at 182 MB/s
+[  3200 s] layer   2,  249.2 GB fetched at 182 MB/s
+[  3201 s] layer   3,  249.2 GB fetched at 182 MB/s

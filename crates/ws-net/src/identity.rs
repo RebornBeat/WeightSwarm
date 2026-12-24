@@ -27,6 +27,13 @@ impl NodeId {
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
+    pub fn from_hex(s: &str) -> Result<NodeId> {
+        let b = hex::decode(s.trim()).map_err(|e| Error::Identity(format!("node id: {e}")))?;
+        let b: [u8; 32] = b
+            .try_into()
+            .map_err(|_| Error::Identity("a node id is 64 hexadecimal digits".into()))?;
+        Ok(NodeId(b))
+    }
     pub fn short(&self) -> String {
         hex::encode(&self.0[..4])
     }

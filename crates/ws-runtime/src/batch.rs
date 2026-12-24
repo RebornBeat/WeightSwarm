@@ -16,12 +16,17 @@
 //! and a sink that is momentarily full pauses its sequence (back-pressure)
 //! without holding up the others.
 
-use crate::engine::GenParams;
-use crate::kv::{KvCache, KvFormat};
-use crate::model::{Model, Slot, Want};
+use crate::engine::{GenParams, Pace};
+use crate::kv::{BLOCK, KvCache, KvFormat};
+use crate::model::{Model, Run, Want};
 use crate::sampler::{Sampler, SamplerConfig};
+use crate::spill::{Held, SpillDir};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use ws_core::ObjectId;
+use ws_kv::{CacheScope, PrefixCache, TierSpec};
+pub use ws_workflow::sched::Class;
+use ws_workflow::sched::{self, CostModel, Limits, Policy, Scheduler};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -31,9 +36,12 @@ pub enum Finish {
     Length,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     Token(u32),
+    /// Geometric mean of the probabilities the model gave the tokens it produced; sent before `Done` to requests that
+    /// asked for it ([`Meta::confidence`]).
+    Confidence(f32),
     Done(Finish),
     Failed(String),
 }
@@ -51,6 +59,10 @@ pub enum Sent {
 pub trait Sink: Send {
     /// Whether an event could be delivered right now.
     fn ready(&self) -> bool;
+    /// How many events could be, at least.
+    fn room(&self) -> usize {
+        if self.ready() { usize::MAX } else { 0 }
+    }
     /// Whether the receiver is gone for good (checked every step, so a
     /// vanished client is noticed even while its sequence is paused).
     fn closed(&self) -> bool {
@@ -66,6 +78,39 @@ pub struct Request {
     pub sink: Box<dyn Sink>,
     /// Restricts which tokens may be produced (e.g. JSON mode).
     pub constraint: Option<Box<dyn crate::json::Constraint>>,
+    pub meta: Meta,
+}
+
+/// Who asks and how urgently.
+#[derive(Clone, Copy, Debug)]
+pub struct Meta {
+    /// Cached context is only ever reused between requests with the same salt (see [`ws_kv::CacheScope`]).
+    pub salt: [u8; 16],
+    pub class: Class,
+    /// Report how sure the model was of its output.
+    pub confidence: bool,
+}
+
+impl Default for Meta {
+    fn default() -> Self {
+        Meta {
+            salt: [0; 16],
+            class: Class::Interactive,
+            confidence: false,
+        }
+    }
+}
+
+/// Latency targets for the scheduler. With them, interactive requests are admitted and prefilled first and the prompt
+/// slice of a step is sized so that running streams keep their token rate; without them prompts are served first come,
+/// first served in slices of `prefill_budget`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slo {
+    /// Time between tokens of a running stream that a step should stay within, seconds.
+    pub itl_s: f64,
+    /// Time to first token for interactive requests, seconds. Batch requests that have waited ten times this long are
+    /// treated as interactive, so they cannot starve.
+    pub ttft_s: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +121,17 @@ pub struct BatchConfig {
     pub kv: KvFormat,
     /// Finished conversations whose caches are kept for prefix reuse.
     pub idle_caches: usize,
+    /// Memory for context blocks kept beyond those conversations, shared between requests with the same salt and
+    /// evicted by value (hits, recency, position in the prefix). 0 turns the bridge off.
+    pub kv_cache_bytes: u64,
+    /// Blocks pushed out of that memory go to files under this directory, up to this many bytes ([`crate::spill`]).
+    pub kv_cache_disk: Option<(std::path::PathBuf, u64)>,
+    /// Other machines that share their context with this one. Needs `kv_cache_bytes`.
+    pub group: Option<Arc<crate::workgroup::Group>>,
+    pub slo: Option<Slo>,
+    /// Guess up to this many tokens per sequence and step from repetitions in its own text, and check them in the shared
+    /// pass (0: off). The output does not change; how much is guessed follows how often guesses were right.
+    pub speculate: usize,
 }
 
 impl Default for BatchConfig {
@@ -85,6 +141,11 @@ impl Default for BatchConfig {
             prefill_budget: 256,
             kv: KvFormat::F32,
             idle_caches: 8,
+            kv_cache_bytes: 0,
+            kv_cache_disk: None,
+            group: None,
+            slo: None,
+            speculate: 0,
         }
     }
 }
@@ -97,11 +158,36 @@ struct Seq {
     sink: Box<dyn Sink>,
     generated: usize,
     constraint: Option<Box<dyn crate::json::Constraint>>,
+    meta: Meta,
+    /// Sum of log-probabilities of the produced tokens (only kept when asked for).
+    logprob: f64,
+    pace: Pace,
 }
 
 impl Seq {
     fn prefilled(&self) -> bool {
         self.cache.len() + 1 >= self.tokens.len()
+    }
+
+    /// Up to `most` tokens that may come next, from repetitions in the text so far.
+    fn draft(&mut self, model: &Model, most: usize) -> Vec<u32> {
+        use ws_spec::draft::Drafter;
+        let limit = model.cfg.max_seq.min(self.cache.capacity());
+        let most = most
+            // each guess is one more token to deliver, and the ends of an answer take two more events
+            .min(self.sink.room().saturating_sub(4))
+            .min(self.params.max_new.saturating_sub(self.generated + 1))
+            .min(limit.saturating_sub(self.tokens.len() + 1));
+        let g = if most == 0 { 0 } else { self.pace.next(most) };
+        if g == 0 {
+            return Vec::new();
+        }
+        ws_spec::draft::NgramDrafter::default()
+            .propose(&self.tokens, g, model.cfg.vocab, &mut self.sampler.rng)
+            .into_iter()
+            .take(g)
+            .map(|p| p.token)
+            .collect()
     }
 }
 
@@ -124,22 +210,120 @@ pub struct BatchStats {
     /// Sum over steps of the batch size, to compute the mean.
     pub batched_sequences: u64,
     pub cancelled: u64,
+    /// Prompt tokens answered by the prefix bridge (part of `reused_prefix_tokens`).
+    pub bridge_tokens: u64,
+    /// Guessed tokens, and those that were right.
+    pub drafted: u64,
+    pub accepted: u64,
 }
+
+/// What the engine has measured about itself, for the scheduler's cost model (exponential moving averages).
+#[derive(Clone, Copy, Debug, Default)]
+struct Measured {
+    decode_s: f64,
+    prefill_token_s: f64,
+}
+
+/// Log-probability of token `t` under `logits`.
+fn log_prob(logits: &[f32], t: u32) -> f64 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|x| (*x as f64 - max).exp()).sum();
+    logits[t as usize] as f64 - max - sum.ln()
+}
+
+fn ewma(old: f64, new: f64) -> f64 {
+    if old == 0.0 {
+        new
+    } else {
+        old * 0.8 + new * 0.2
+    }
+}
+
+/// Receives an engine's counters.
+pub type Report = Box<dyn FnMut(&BatchStats) + Send>;
 
 pub struct BatchEngine {
     model: Arc<Model>,
     cfg: BatchConfig,
     waiting: VecDeque<(Request, std::time::Instant)>,
     active: Vec<Seq>,
-    idle: Vec<(Vec<u32>, KvCache)>,
+    idle: Vec<(Vec<u32>, KvCache, [u8; 16])>,
+    bridge: Option<PrefixCache<Arc<Held>>>,
+    spill: Option<SpillDir>,
+    scope: CacheScope,
+    measured: Measured,
+    started: std::time::Instant,
     pub stats: BatchStats,
     /// Records how long each request waited in the queue before it was admitted.
     pub queue_times: Arc<crate::metrics::Histogram>,
+    /// Told the counters of every step before a request learns that it is finished, so nobody sees an answer that is not
+    /// counted yet.
+    pub report: Option<Report>,
+}
+
+/// What the context blocks of an engine set up like this are labelled with.
+fn scope_of(cfg: &BatchConfig, identity: ObjectId) -> CacheScope {
+    let kv_format = format!("{:?}", cfg.kv);
+    match &cfg.group {
+        Some(g) => g.scope(kv_format),
+        None => CacheScope {
+            model: identity,
+            tokenizer: identity,
+            adapter: None,
+            positional: String::new(),
+            template: String::new(),
+            kv_format,
+            security_salt: [0; 16],
+        },
+    }
+}
+
+/// Writes the blocks the cache moved to its second tier into files.
+fn settle(bridge: &PrefixCache<Arc<Held>>, dir: Option<&SpillDir>) {
+    if let Some(dir) = dir {
+        for (h, _) in bridge.placement().filter(|(_, tier)| *tier > 0) {
+            h.spill(dir);
+        }
+    }
 }
 
 impl BatchEngine {
     pub fn new(model: Arc<Model>, cfg: BatchConfig) -> BatchEngine {
+        let c = &model.cfg;
+        let identity = ObjectId::of(
+            format!(
+                "{} {} {} {} {} {}",
+                c.dim, c.layers, c.heads, c.kv_heads, c.head_dim, c.vocab
+            )
+            .as_bytes(),
+        );
+        let spill = cfg
+            .kv_cache_disk
+            .as_ref()
+            .filter(|(_, bytes)| cfg.kv_cache_bytes > 0 && *bytes > 0)
+            .and_then(|(dir, _)| {
+                SpillDir::new(dir)
+                    .inspect_err(|e| tracing::warn!("no context cache on disk: {e}"))
+                    .ok()
+            });
         BatchEngine {
+            // One engine serves one loaded model, so the bridge can never mix models; the identity only labels it.
+            // Between machines it does, and says all that decides the numbers.
+            scope: scope_of(&cfg, identity),
+            bridge: (cfg.kv_cache_bytes > 0).then(|| {
+                let tier = |name: &str, capacity_bytes| TierSpec {
+                    name: name.into(),
+                    capacity_bytes,
+                };
+                let mut tiers = vec![tier("ram", cfg.kv_cache_bytes)];
+                if let (Some(_), Some((_, bytes))) = (&spill, &cfg.kv_cache_disk) {
+                    tiers.push(tier("disk", *bytes));
+                }
+                PrefixCache::new(BLOCK, tiers)
+            }),
+            spill,
+            measured: Measured::default(),
+            started: std::time::Instant::now(),
             model,
             cfg,
             waiting: VecDeque::new(),
@@ -147,6 +331,7 @@ impl BatchEngine {
             idle: Vec::new(),
             stats: BatchStats::default(),
             queue_times: Arc::default(),
+            report: None,
         }
     }
 
@@ -172,12 +357,120 @@ impl BatchEngine {
         self.waiting.len()
     }
 
-    fn take_cache(&mut self, prompt: &[u32]) -> (KvCache, usize) {
+    fn scope_for(&self, salt: [u8; 16]) -> CacheScope {
+        CacheScope {
+            security_salt: salt,
+            ..self.scope.clone()
+        }
+    }
+
+    /// Hit counters of the prefix bridge, when it is on.
+    pub fn bridge_stats(&self) -> Option<ws_kv::cache::Stats> {
+        self.bridge.as_ref().map(|b| b.stats())
+    }
+
+    /// Bytes of context the prefix bridge holds on disk.
+    pub fn bridge_disk_bytes(&self) -> u64 {
+        match (&self.bridge, &self.spill) {
+            (Some(b), Some(_)) => b.used_bytes(1),
+            _ => 0,
+        }
+    }
+
+    /// Bytes of context the prefix bridge holds in memory.
+    pub fn bridge_bytes(&self) -> u64 {
+        self.bridge.as_ref().map_or(0, |b| b.used_bytes(0))
+    }
+
+    fn take_cache(&mut self, prompt: &[u32], salt: [u8; 16]) -> (KvCache, usize) {
+        let (cache, keep) = self.take_idle(prompt, salt);
+        let scope = self.scope_for(salt);
+        self.adopt(&scope, prompt);
+        let Some(bridge) = &mut self.bridge else {
+            return (cache, keep);
+        };
+        // at least one prompt token must still be fed to get logits
+        let m = bridge.lookup(&scope, &prompt[..prompt.len() - 1]);
+        if m.tokens <= keep {
+            return (cache, keep);
+        }
+        let shape = KvCache::new(&self.model.cfg, self.cfg.kv);
+        let blocks: Option<Vec<KvCache>> =
+            bridge.handles(&m).iter().map(|h| h.load(&shape)).collect();
+        if self.spill.is_some() {
+            // what was read back belongs in memory again, and something else may have to leave it
+            for h in &m.hashes {
+                bridge.promote(h);
+            }
+            settle(bridge, self.spill.as_ref());
+        }
+        let Some(blocks) = blocks else {
+            // a file was damaged: forget this prefix
+            bridge.invalidate_from(&scope, prompt, 0);
+            return (cache, keep);
+        };
+        match KvCache::from_blocks(&blocks) {
+            Some(c) if c.len() == m.tokens => {
+                self.stats.bridge_tokens += m.tokens as u64;
+                (c, m.tokens)
+            }
+            _ => (cache, keep),
+        }
+    }
+
+    /// Adds the blocks that arrived from the workgroup for this prompt to the bridge.
+    fn adopt(&mut self, scope: &CacheScope, prompt: &[u32]) {
+        let (Some(group), Some(bridge)) = (self.cfg.group.clone(), &mut self.bridge) else {
+            return;
+        };
+        let chain = ws_kv::chain_hashes(scope, &prompt[..prompt.len() - 1], BLOCK);
+        if !chain.iter().any(|h| group.has_mail(h)) {
+            return;
+        }
+        let here = bridge
+            .lookup(scope, &prompt[..prompt.len() - 1])
+            .hashes
+            .len();
+        let shape = KvCache::new(&self.model.cfg, self.cfg.kv);
+        let mut new: Vec<Option<KvCache>> = chain[here..]
+            .iter()
+            .map_while(|h| shape.block_from_bytes(&group.take(h)?))
+            .map(Some)
+            .collect();
+        let until = (here + new.len()) * BLOCK;
+        bridge.insert(scope, &prompt[..until], |i| {
+            let b = new[i - here].take().expect("each block is asked for once");
+            let bytes = b.bytes() as u64;
+            (Arc::new(Held::new(b)), bytes)
+        });
+        settle(bridge, self.spill.as_ref());
+        self.publish(&chain[..here + new.len()]);
+    }
+
+    /// Lets the workgroup fetch these blocks from here.
+    fn publish(&self, chain: &[ws_kv::BlockHash]) {
+        let (Some(group), Some(bridge)) = (&self.cfg.group, &self.bridge) else {
+            return;
+        };
+        for h in chain {
+            match bridge.get(h) {
+                Some(b) => group.publish(*h, b),
+                None => break,
+            }
+        }
+        group.tidy();
+        if self.measured.prefill_token_s > 0.0 {
+            group.prefill_speed(1.0 / self.measured.prefill_token_s);
+        }
+    }
+
+    fn take_idle(&mut self, prompt: &[u32], salt: [u8; 16]) -> (KvCache, usize) {
         let best = self
             .idle
             .iter()
             .enumerate()
-            .map(|(i, (t, _))| (t.iter().zip(prompt).take_while(|(a, b)| a == b).count(), i))
+            .filter(|(_, e)| e.2 == salt)
+            .map(|(i, (t, _, _))| (t.iter().zip(prompt).take_while(|(a, b)| a == b).count(), i))
             .max();
         // an unrelated prompt gets a fresh cache: recycling an idle one would destroy a conversation that may continue
         let (cache, keep) = match best {
@@ -199,13 +492,94 @@ impl BatchEngine {
         (cache, keep)
     }
 
-    fn admit(&mut self) {
-        while self.active.len() < self.cfg.max_seqs.max(1) {
-            let Some((r, queued_at)) = self.waiting.pop_front() else {
-                break;
+    /// The scheduler for the next step, from the configured targets and what the engine has measured so far.
+    fn scheduler(&self) -> Scheduler {
+        let max_seqs = self.cfg.max_seqs.max(1);
+        let chunk = self.cfg.prefill_budget.max(1).min(u32::MAX as usize) as u32;
+        let (policy, itl_target_s, ttft_slo_s) = match self.cfg.slo {
+            Some(s) if self.measured.prefill_token_s > 0.0 => (Policy::SloAware, s.itl_s, s.ttft_s),
+            // nothing measured yet: a fixed slice until there is
+            _ => (Policy::Chunked { chunk }, 0.0, 0.0),
+        };
+        Scheduler::new(
+            policy,
+            CostModel {
+                base_s: self.measured.decode_s,
+                per_decode_s: 0.0, // contained in the measured pass time
+                per_prefill_token_s: self.measured.prefill_token_s.max(1e-9),
+            },
+            Limits {
+                max_seqs,
+                itl_target_s,
+                ttft_slo_s,
+            },
+        )
+    }
+
+    /// Admits requests in the scheduler's order; returns the prompt slice of each running sequence for this step.
+    fn admit(&mut self) -> Vec<(usize, usize)> {
+        let sched = self.scheduler();
+        let aged = self.cfg.slo.map_or(f64::INFINITY, |s| s.ttft_s * 10.0);
+        let view =
+            |id: usize, prompt: usize, out: usize, class: Class, arrival_s: f64| sched::Request {
+                id: id as u32,
+                arrival_s,
+                prompt_tokens: prompt as u32,
+                output_tokens: out as u32,
+                class,
             };
+        let waiting: Vec<sched::Request> = self
+            .waiting
+            .iter()
+            .enumerate()
+            .map(|(i, (r, at))| {
+                let class = if at.elapsed().as_secs_f64() > aged {
+                    Class::Interactive
+                } else {
+                    r.meta.class
+                };
+                let arrival = at.duration_since(self.started).as_secs_f64();
+                view(i, r.prompt.len(), r.params.max_new, class, arrival)
+            })
+            .collect();
+        let order = sched.plan(&waiting, &self.running_view(&view)).admit;
+        self.take_waiting(&order);
+        // what each sequence has left is only known after its cached prefix was found
+        sched
+            .plan(&[], &self.running_view(&view))
+            .prefill
+            .into_iter()
+            .map(|(i, n)| (i, n as usize))
+            .collect()
+    }
+
+    fn running_view(
+        &self,
+        view: &dyn Fn(usize, usize, usize, Class, f64) -> sched::Request,
+    ) -> Vec<sched::Seq> {
+        self.active
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sched::Seq {
+                req: view(i, s.tokens.len(), s.params.max_new, s.meta.class, 0.0),
+                prompt_left: (s.tokens.len() - 1).saturating_sub(s.cache.len()) as u32,
+                output_left: s.params.max_new.saturating_sub(s.generated) as u32,
+                admitted_s: 0.0,
+            })
+            .collect()
+    }
+
+    fn take_waiting(&mut self, order: &[usize]) {
+        let mut slots: Vec<Option<(Request, std::time::Instant)>> =
+            std::mem::take(&mut self.waiting)
+                .into_iter()
+                .map(Some)
+                .collect();
+        let chosen: Vec<_> = order.iter().filter_map(|i| slots[*i].take()).collect();
+        self.waiting = slots.into_iter().flatten().collect();
+        for (r, queued_at) in chosen {
             self.queue_times.observe(queued_at.elapsed());
-            let (cache, reused) = self.take_cache(&r.prompt);
+            let (cache, reused) = self.take_cache(&r.prompt, r.meta.salt);
             self.stats.prompt_tokens += r.prompt.len() as u64;
             self.stats.reused_prefix_tokens += reused as u64;
             self.active.push(Seq {
@@ -216,12 +590,33 @@ impl BatchEngine {
                 sink: r.sink,
                 generated: 0,
                 constraint: r.constraint,
+                meta: r.meta,
+                logprob: 0.0,
+                pace: Pace::new(true, self.cfg.speculate, 0.0),
             });
         }
     }
 
     fn retire(&mut self, seq: Seq) {
-        self.idle.push((seq.tokens, seq.cache));
+        let scope = self.scope_for(seq.meta.salt);
+        if let Some(bridge) = &mut self.bridge {
+            let done = seq.cache.len() / BLOCK * BLOCK;
+            bridge.insert(&scope, &seq.tokens[..done], |i| {
+                let b = seq.cache.block(i).expect("whole blocks only");
+                let bytes = b.bytes() as u64;
+                (Arc::new(Held::new(b)), bytes)
+            });
+            settle(bridge, self.spill.as_ref());
+            if self.cfg.group.is_some() {
+                // up to the first picture: its numbers mean something else on other machines
+                let own = seq.tokens[..done]
+                    .iter()
+                    .position(|t| *t >= crate::vision::IMAGE_BASE);
+                let text = &seq.tokens[..own.unwrap_or(done)];
+                self.publish(&ws_kv::chain_hashes(&scope, text, BLOCK));
+            }
+        }
+        self.idle.push((seq.tokens, seq.cache, seq.meta.salt));
         while self.idle.len() > self.cfg.idle_caches {
             self.idle.remove(0);
         }
@@ -230,7 +625,6 @@ impl BatchEngine {
     /// Runs one scheduling step. Call repeatedly while [`has_work`](Self::has_work).
     pub fn step(&mut self) -> StepInfo {
         let mut info = StepInfo::default();
-        self.admit();
         self.stats.steps += 1;
         let model = self.model.clone();
 
@@ -245,25 +639,24 @@ impl BatchEngine {
             }
         }
 
-        // 2. bounded prefill, earliest-admitted first
-        let mut budget = self.cfg.prefill_budget.max(1);
+        // 1. admission, 2. bounded prefill in the scheduler's order
+        let slices = self.admit();
         let mut failed: Vec<(usize, String)> = Vec::new();
-        for (i, s) in self.active.iter_mut().enumerate() {
-            if budget == 0 {
-                break;
-            }
-            if s.prefilled() {
-                continue;
-            }
+        let prefill_started = std::time::Instant::now();
+        for (i, take) in slices {
+            let s = &mut self.active[i];
             let have = s.cache.len();
-            let take = (s.tokens.len() - 1 - have).min(budget);
+            let take = take.min(s.tokens.len() - 1 - have);
             match model.forward(&s.tokens[have..have + take], &mut s.cache, Want::None) {
-                Ok(_) => {
-                    budget -= take;
-                    info.prefill_tokens += take;
-                }
+                Ok(_) => info.prefill_tokens += take,
                 Err(e) => failed.push((i, e.to_string())),
             }
+        }
+        if info.prefill_tokens > 0 {
+            self.measured.prefill_token_s = ewma(
+                self.measured.prefill_token_s,
+                prefill_started.elapsed().as_secs_f64() / info.prefill_tokens as f64,
+            );
         }
 
         // 3. one batched decode pass over every ready, listening sequence
@@ -276,64 +669,99 @@ impl BatchEngine {
             .collect();
         let mut finished: Vec<(usize, Option<Finish>)> = Vec::new(); // None = abandoned
         if !ready.is_empty() {
+            let decode_started = std::time::Instant::now();
+            let drafts: Vec<Vec<u32>> = ready
+                .iter()
+                .map(|&i| self.active[i].draft(&model, self.cfg.speculate))
+                .collect();
             let logits = {
-                let mut slots: Vec<Slot<'_>> = Vec::with_capacity(ready.len());
+                let mut runs: Vec<Run<'_>> = Vec::with_capacity(ready.len());
                 let mut rest: &mut [Seq] = &mut self.active;
                 let mut offset = 0;
-                for &i in &ready {
+                for (&i, d) in ready.iter().zip(&drafts) {
                     let (_, tail) = std::mem::take(&mut rest).split_at_mut(i - offset);
                     let (head, tail) = tail.split_first_mut().expect("index in range");
-                    slots.push(Slot {
-                        token: *head.tokens.last().expect("non-empty"),
+                    let last = *head.tokens.last().expect("non-empty");
+                    runs.push(Run {
                         cache: &mut head.cache,
+                        tokens: std::iter::once(last).chain(d.iter().copied()).collect(),
                     });
                     rest = tail;
                     offset = i + 1;
                 }
-                model.decode_batch(&mut slots)
+                model.decode_runs(&mut runs)
             };
             match logits {
                 Ok(logits) => {
                     info.decoded = ready.len();
+                    self.measured.decode_s = ewma(
+                        self.measured.decode_s,
+                        decode_started.elapsed().as_secs_f64(),
+                    );
                     self.stats.batched_sequences += ready.len() as u64;
-                    for (&i, l) in ready.iter().zip(&logits) {
+                    for ((&i, rows), draft) in ready.iter().zip(&logits).zip(&drafts) {
                         let s = &mut self.active[i];
-                        let t = match &mut s.constraint {
-                            None => s.sampler.sample(l, &s.tokens),
-                            Some(c) => {
-                                match s.sampler.sample_filtered(l, &s.tokens, &|t| c.allows(t)) {
-                                    Some(t) => {
-                                        c.advance(t);
-                                        t
-                                    }
-                                    None => {
-                                        failed.push((
-                                            i,
-                                            "no token can continue the constrained output".into(),
-                                        ));
-                                        continue;
+                        let mut right = 0;
+                        // each row was computed as if the guesses before it were right: go on while they are
+                        for (j, l) in rows.iter().enumerate() {
+                            let t = match &mut s.constraint {
+                                None => s.sampler.sample(l, &s.tokens),
+                                Some(c) => {
+                                    match s.sampler.sample_filtered(l, &s.tokens, &|t| c.allows(t))
+                                    {
+                                        Some(t) => {
+                                            c.advance(t);
+                                            t
+                                        }
+                                        None => {
+                                            failed.push((
+                                                i,
+                                                "no token can continue the constrained output"
+                                                    .into(),
+                                            ));
+                                            break;
+                                        }
                                     }
                                 }
+                            };
+                            if s.meta.confidence {
+                                s.logprob += log_prob(l, t);
                             }
-                        };
-                        s.tokens.push(t);
-                        s.generated += 1;
-                        self.stats.generated_tokens += 1;
-                        let sent = s.sink.send(Ev::Token(t));
-                        let room = model
-                            .cfg
-                            .max_seq
-                            .min(s.cache.capacity())
-                            .saturating_sub(s.cache.len() + 1);
-                        if sent == Sent::Closed {
-                            finished.push((i, None));
-                        } else if s.params.stop.contains(&t)
-                            || s.constraint.as_ref().is_some_and(|c| c.finished())
-                        {
-                            finished.push((i, Some(Finish::Stop)));
-                        } else if s.generated >= s.params.max_new || room == 0 {
-                            finished.push((i, Some(Finish::Length)));
+                            s.tokens.push(t);
+                            s.generated += 1;
+                            self.stats.generated_tokens += 1;
+                            let sent = s.sink.send(Ev::Token(t));
+                            let room = model
+                                .cfg
+                                .max_seq
+                                .min(s.cache.capacity())
+                                .saturating_sub(s.tokens.len());
+                            let end = if sent == Sent::Closed {
+                                Some(None)
+                            } else if s.params.stop.contains(&t)
+                                || s.constraint.as_ref().is_some_and(|c| c.finished())
+                            {
+                                Some(Some(Finish::Stop))
+                            } else if s.generated >= s.params.max_new || room == 0 {
+                                Some(Some(Finish::Length))
+                            } else {
+                                None
+                            };
+                            let hit = draft.get(j) == Some(&t);
+                            right += usize::from(hit);
+                            if let Some(how) = end {
+                                finished.push((i, how));
+                                break;
+                            }
+                            if !hit {
+                                break;
+                            }
                         }
+                        // the cache holds exactly the tokens before the last one
+                        s.cache.truncate(s.tokens.len() - 1);
+                        s.pace.observe(draft.len(), right);
+                        self.stats.drafted += draft.len() as u64;
+                        self.stats.accepted += right as u64;
                     }
                 }
                 Err(e) => failed.extend(ready.iter().map(|i| (*i, e.to_string()))),
@@ -350,6 +778,9 @@ impl BatchEngine {
             }
         }
 
+        if let Some(report) = &mut self.report {
+            report(&self.stats);
+        }
         // 4. retire (highest index first so removals keep earlier indices valid)
         let mut ends: Vec<(usize, Result<Option<Finish>, String>)> = finished
             .into_iter()
@@ -362,6 +793,10 @@ impl BatchEngine {
             let mut s = self.active.remove(i);
             match how {
                 Ok(Some(f)) => {
+                    if s.meta.confidence && s.generated > 0 {
+                        let c = (s.logprob / s.generated as f64).exp();
+                        let _ = s.sink.send(Ev::Confidence(c as f32));
+                    }
                     let _ = s.sink.send(Ev::Done(f));
                 }
                 Ok(None) => self.stats.cancelled += 1,
@@ -476,6 +911,7 @@ mod tests {
             sampler: SamplerConfig::greedy(),
             sink: Box::new(sink.clone()),
             constraint: None,
+            meta: Meta::default(),
         }
     }
 
@@ -511,6 +947,93 @@ mod tests {
             "sequences really shared passes: {:?}",
             be.stats
         );
+    }
+
+    #[test]
+    fn a_workgroup_member_continues_from_context_another_one_computed() {
+        use crate::workgroup::{Group, GroupConfig};
+        let m = model();
+        let group = |peers: Vec<std::net::SocketAddr>, key: u8, model: &[u8]| {
+            Group::start(GroupConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                peers,
+                key: [key; 32],
+                identity: ObjectId::of(model),
+            })
+            .unwrap()
+        };
+        let engine = |g: &Arc<Group>, kv: KvFormat| {
+            BatchEngine::new(
+                m.clone(),
+                BatchConfig {
+                    kv_cache_bytes: 1 << 26,
+                    group: Some(g.clone()),
+                    kv,
+                    ..Default::default()
+                },
+            )
+        };
+        for kv in [KvFormat::F32, KvFormat::Q8_0] {
+            let a = group(vec![], 1, b"m");
+            let mut first = engine(&a, kv);
+            let p = prompt(3 * BLOCK + 5, 77);
+            let sa = Collect::default();
+            first.submit(req(p.clone(), 6, &sa));
+            first.run_to_completion();
+
+            let b = group(vec![a.local_addr()], 1, b"m");
+            // strangers: another key, another model
+            let c = group(vec![a.local_addr()], 2, b"m");
+            let d = group(vec![a.local_addr()], 1, b"other");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let bytes = KvCache::new(&m.cfg, kv).block_bytes();
+            for (g, salt, want) in [(&b, 0u8, 3u64), (&b, 9, 0), (&c, 0, 0), (&d, 0, 0)] {
+                let scope = CacheScope {
+                    security_salt: [salt; 16],
+                    ..g.scope(format!("{kv:?}"))
+                };
+                let before = g.stats().fetched_blocks;
+                // nothing measured yet: nothing is fetched; a fast machine computes instead
+                for (speed, n) in [(0.0, 0), (1e12, 0), (100.0, want)] {
+                    g.prefill_speed(speed);
+                    g.prefetch(&scope, &p, bytes);
+                    assert_eq!(
+                        g.stats().fetched_blocks - before,
+                        n,
+                        "{kv:?} {salt} {speed}"
+                    );
+                }
+            }
+            assert_eq!(a.stats().served_blocks, 3);
+            assert!(b.stats().declined > 0);
+            assert_eq!(b.stats().fetched_bytes, 3 * (bytes + 8));
+
+            let mut second = engine(&b, kv);
+            let sb = Collect::default();
+            second.submit(req(p.clone(), 6, &sb));
+            second.run_to_completion();
+            assert_eq!(second.stats.bridge_tokens, 3 * BLOCK as u64);
+            assert_eq!(sb.tokens(), sa.tokens(), "{kv:?}: the same answer");
+            // a member that is gone costs nothing but the attempt
+            drop(first);
+            drop(a);
+        }
+        let outside = GroupConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            peers: vec![],
+            key: [0; 32],
+            identity: ObjectId::of(b"m"),
+        };
+        assert!(
+            Group::start(outside.clone()).is_err(),
+            "never on every interface"
+        );
+        let far = GroupConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            peers: vec!["8.8.8.8:1".parse().unwrap()],
+            ..outside
+        };
+        assert!(Group::start(far).is_err(), "never with a public address");
     }
 
     #[test]
@@ -692,6 +1215,7 @@ mod tests {
             sampler: SamplerConfig::greedy(),
             sink: Box::new(sa.clone()),
             constraint: None,
+            meta: Meta::default(),
         });
         be.submit(req(p.clone(), 10, &sb));
         be.run_to_completion();
@@ -844,6 +1368,257 @@ mod tests {
         assert!(
             bat < seq.mul_f64(0.8),
             "batched {bat:?} vs one-by-one {seq:?}"
+        );
+    }
+
+    fn with_meta(p: Vec<u32>, max_new: usize, sink: &Collect, salt: u8, class: Class) -> Request {
+        let mut r = req(p, max_new, sink);
+        r.meta = Meta {
+            salt: [salt; 16],
+            class,
+            confidence: false,
+        };
+        r
+    }
+
+    #[test]
+    fn the_prefix_bridge_reuses_blocks_exactly_and_never_across_salts() {
+        let m = model();
+        for kv in [KvFormat::F32, KvFormat::Tiled] {
+            let mut e = BatchEngine::new(
+                m.clone(),
+                BatchConfig {
+                    kv,
+                    idle_caches: 0, // only the bridge can answer
+                    kv_cache_bytes: 1 << 30,
+                    ..Default::default()
+                },
+            );
+            let shared = prompt(3 * BLOCK, 5);
+            let mut a = shared.clone();
+            a.extend(prompt(9, 6));
+            let mut b = shared.clone();
+            b.extend(prompt(17, 7));
+            let run = |e: &mut BatchEngine, p: &[u32], salt| {
+                let s = Collect::default();
+                e.submit(with_meta(p.to_vec(), 12, &s, salt, Class::Interactive));
+                e.run_to_completion();
+                s.tokens()
+            };
+            let fresh = |p: &[u32]| {
+                let mut e = BatchEngine::new(
+                    m.clone(),
+                    BatchConfig {
+                        kv,
+                        ..Default::default()
+                    },
+                );
+                run(&mut e, p, 1)
+            };
+            assert_eq!(run(&mut e, &a, 1), fresh(&a));
+            assert_eq!(e.stats.bridge_tokens, 0);
+            assert_eq!(
+                run(&mut e, &b, 1),
+                fresh(&b),
+                "{kv:?}: reused blocks changed the output"
+            );
+            assert_eq!(e.stats.bridge_tokens, 3 * BLOCK as u64);
+            // another user's identical prompt gets the same answer without touching those blocks
+            assert_eq!(run(&mut e, &b, 2), fresh(&b));
+            assert_eq!(
+                e.stats.bridge_tokens,
+                3 * BLOCK as u64,
+                "a salt was crossed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prefix_bridge_stays_within_its_budget() {
+        let m = model();
+        let one = {
+            let mut c = KvCache::new(&m.cfg, KvFormat::F32);
+            m.forward(&prompt(BLOCK, 1), &mut c, Want::None).unwrap();
+            c.bytes() as u64
+        };
+        let mut e = BatchEngine::new(
+            m,
+            BatchConfig {
+                idle_caches: 0,
+                kv_cache_bytes: one * 3,
+                ..Default::default()
+            },
+        );
+        for seed in 0..6 {
+            let s = Collect::default();
+            e.submit(req(prompt(2 * BLOCK + 3, 100 + seed), 2, &s));
+            e.run_to_completion();
+            assert!(
+                e.bridge_bytes() <= one * 3,
+                "{} > {}",
+                e.bridge_bytes(),
+                one * 3
+            );
+        }
+        assert!(e.bridge_bytes() > 0 && e.bridge_stats().unwrap().drops > 0);
+    }
+
+    #[test]
+    fn guessing_ahead_changes_the_number_of_steps_and_nothing_else() {
+        // without attention and feed-forward the next token depends on the last one only, so greedy text soon runs in a
+        // circle, which is what guessing feeds on
+        let mut t = random_tensors(&tiny_config(), 3, Scheme::Hf);
+        for (name, _, v) in &mut t.tensors {
+            if name.ends_with("o_proj.weight") || name.ends_with("down_proj.weight") {
+                v.fill(0.0);
+            }
+        }
+        let m = Arc::new(t.model(None, 1));
+        // the last has its limit in the middle of a run of right guesses
+        let mut loops = prompt(12, 3);
+        loops.extend(loops.clone());
+        loops.extend(loops.clone());
+        let cases = [(loops.clone(), 60), (prompt(30, 4), 60), (loops, 17)];
+        let run = |speculate, temperature, kv| {
+            let mut e = BatchEngine::new(
+                m.clone(),
+                BatchConfig {
+                    speculate,
+                    kv,
+                    ..Default::default()
+                },
+            );
+            let sinks: Vec<Collect> = cases.iter().map(|_| Collect::default()).collect();
+            for ((p, n), s) in cases.iter().zip(&sinks) {
+                let mut r = req(p.clone(), *n, s);
+                r.sampler.temperature = temperature;
+                r.sampler.seed = 9;
+                e.submit(r);
+            }
+            e.run_to_completion();
+            let out: Vec<_> = sinks.iter().map(|s| (s.tokens(), s.finish())).collect();
+            (out, e.stats.clone())
+        };
+        for kv in [KvFormat::F32, KvFormat::Q8_0] {
+            let (plain, a) = run(0, 0.0, kv);
+            let (guessed, b) = run(6, 0.0, kv);
+            assert_eq!(plain, guessed, "{kv:?}");
+            assert!(b.accepted > 0 && b.steps < a.steps, "{b:?} against {a:?}");
+            assert_eq!(a.generated_tokens, b.generated_tokens);
+        }
+        // sampling draws the same random numbers in the same order
+        let (plain, _) = run(0, 0.8, KvFormat::F32);
+        let (guessed, _) = run(6, 0.8, KvFormat::F32);
+        assert_eq!(plain, guessed);
+    }
+
+    #[test]
+    fn blocks_that_leave_memory_come_back_from_disk_exactly_and_leave_no_files() {
+        let m = model();
+        let dir = tempfile::tempdir().unwrap();
+        let files = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter_map(|d| std::fs::read_dir(d.path()).ok())
+                .flat_map(|d| d.flatten())
+                .map(|f| f.path())
+                .collect::<Vec<_>>()
+        };
+        for kv in [KvFormat::F32, KvFormat::Tiled, KvFormat::Fp8E4M3] {
+            let one = {
+                let mut c = KvCache::new(&m.cfg, kv);
+                m.forward(&prompt(BLOCK, 1), &mut c, Want::None).unwrap();
+                c.bytes() as u64
+            };
+            let mut e = BatchEngine::new(
+                m.clone(),
+                BatchConfig {
+                    kv,
+                    idle_caches: 0,
+                    kv_cache_bytes: one * 2,
+                    kv_cache_disk: Some((dir.path().to_path_buf(), one * 8)),
+                    ..Default::default()
+                },
+            );
+            let run = |e: &mut BatchEngine, seed: u64| {
+                let s = Collect::default();
+                e.submit(req(prompt(2 * BLOCK + 3, seed), 4, &s));
+                e.run_to_completion();
+                s.tokens()
+            };
+            let first: Vec<_> = (0..3).map(|i| run(&mut e, 200 + i)).collect();
+            assert_eq!(e.stats.bridge_tokens, 0);
+            assert_eq!(files().len(), 4, "{kv:?}: two of three prompts are on disk");
+            for (i, want) in first.iter().enumerate() {
+                assert_eq!(&run(&mut e, 200 + i as u64), want, "{kv:?}");
+            }
+            assert_eq!(e.stats.bridge_tokens, 6 * BLOCK as u64, "{kv:?}");
+            assert!(e.bridge_bytes() <= one * 2 && e.bridge_disk_bytes() <= one * 8);
+            // a damaged file costs a recomputation, not a wrong answer
+            for f in files() {
+                std::fs::write(f, b"damaged").unwrap();
+            }
+            for (i, want) in first.iter().enumerate() {
+                assert_eq!(&run(&mut e, 200 + i as u64), want, "{kv:?}");
+            }
+            drop(e);
+            assert!(files().is_empty());
+        }
+    }
+
+    #[test]
+    fn with_targets_interactive_requests_overtake_batch_ones_and_batch_ones_still_finish() {
+        let m = model();
+        let order = |slo| {
+            let mut e = BatchEngine::new(
+                m.clone(),
+                BatchConfig {
+                    max_seqs: 1,
+                    slo,
+                    ..Default::default()
+                },
+            );
+            // one finished request so that the cost model has measurements
+            let warm = Collect::default();
+            e.submit(req(prompt(40, 1), 3, &warm));
+            e.run_to_completion();
+            let (bulk, person) = (Collect::default(), Collect::default());
+            e.submit(with_meta(prompt(30, 2), 4, &bulk, 0, Class::Batch));
+            e.submit(with_meta(prompt(30, 3), 4, &person, 0, Class::Interactive));
+            let mut first = None;
+            while e.has_work() {
+                e.step();
+                if first.is_none() {
+                    first = match (bulk.tokens().is_empty(), person.tokens().is_empty()) {
+                        (false, true) => Some("bulk"),
+                        (true, false) => Some("person"),
+                        _ => None,
+                    };
+                }
+            }
+            assert_eq!((bulk.tokens().len(), person.tokens().len()), (4, 4));
+            first.unwrap()
+        };
+        assert_eq!(
+            order(None),
+            "bulk",
+            "first come, first served without targets"
+        );
+        assert_eq!(
+            order(Some(Slo {
+                itl_s: 0.05,
+                ttft_s: 60.0
+            })),
+            "person"
+        );
+        // a batch request that has waited long enough is no longer overtaken
+        assert_eq!(
+            order(Some(Slo {
+                itl_s: 0.05,
+                ttft_s: 0.0
+            })),
+            "bulk"
         );
     }
 }

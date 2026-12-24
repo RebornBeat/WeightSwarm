@@ -21,9 +21,12 @@ use libloading::Library;
 
 use crate::{BLOCK, DeviceInfo, Error, Result, TILE, Weights, f16_to_f32};
 
-mod cache;
+pub(crate) mod cache;
 mod gds;
+mod layers;
 mod ring;
+
+pub use layers::{Act, DevBuf};
 
 pub(crate) const KERNELS: &str = include_str!("kernels.cu");
 
@@ -49,6 +52,8 @@ enum Kind {
     Bf16,
     Q8,
     Q4,
+    Sparse,
+    Ternary,
 }
 
 impl Kind {
@@ -59,10 +64,20 @@ impl Kind {
             Kind::Bf16 => "matmul_bf16",
             Kind::Q8 => "matmul_q8",
             Kind::Q4 => "matmul_q4",
+            Kind::Sparse => "matmul_sparse",
+            Kind::Ternary => "matmul_ternary",
         }
     }
 
-    const ALL: [Kind; 5] = [Kind::F32, Kind::F16, Kind::Bf16, Kind::Q8, Kind::Q4];
+    const ALL: [Kind; 7] = [
+        Kind::F32,
+        Kind::F16,
+        Kind::Bf16,
+        Kind::Q8,
+        Kind::Q4,
+        Kind::Sparse,
+        Kind::Ternary,
+    ];
 }
 
 type Fn0 = unsafe extern "C" fn() -> c_int;
@@ -497,11 +512,13 @@ const RING_BYTES: usize = 4 << 20;
 const RING_MIN: usize = 1 << 20;
 
 /// An opened native device with its kernels compiled.
+/// An opened CUDA or ROCm/HIP device.
 pub struct NativeGpu {
     drv: Driver,
     ctx: usize,
     dev: c_int,
     funcs: Vec<(Kind, usize)>,
+    layer_funcs: Vec<(&'static str, usize)>,
     io: Mutex<NIo>,
     info: DeviceInfo,
     /// the stream all work is issued on (0 when the driver has no async API)
@@ -576,6 +593,19 @@ impl NativeGpu {
             };
             funcs.push((k, f as usize));
         }
+        let mut layer_funcs = Vec::new();
+        for name in layers::LAYER_KERNELS {
+            let cname = CString::new(name).unwrap();
+            let mut f: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid module handle and function name.
+            unsafe {
+                drv.check(
+                    &format!("lookup of {name}"),
+                    (drv.get_function)(&mut f, module, cname.as_ptr()),
+                )?
+            };
+            layer_funcs.push((name, f as usize));
+        }
         let mut stream: *mut c_void = std::ptr::null_mut();
         if let Some(a) = &drv.asy {
             // SAFETY: valid out-pointer; flags 0 is the default (blocking) stream kind on both vendors.
@@ -597,12 +627,14 @@ impl NativeGpu {
             ctx: ctx as usize,
             dev,
             funcs,
+            layer_funcs,
             io: Mutex::new(NIo::new()),
             stream: stream as usize,
             ring: Mutex::new(Vec::new()),
             graphs,
         });
         gpu.self_test()?;
+        gpu.layer_self_test()?;
         Ok(gpu)
     }
 
@@ -947,6 +979,17 @@ impl NativeMatrix {
                 cols / BLOCK,
                 !cols.is_multiple_of(BLOCK) || b.len() != rows * (cols / BLOCK) * 18,
             ),
+            Weights::Sparse(b) => (
+                Kind::Sparse,
+                cols / BLOCK,
+                !cols.is_multiple_of(BLOCK)
+                    || b.len() != rows * (cols / BLOCK) * crate::SPARSE_BLOCK,
+            ),
+            Weights::Ternary(b) => (
+                Kind::Ternary,
+                cols.div_ceil(128),
+                b.len() != rows * cols.div_ceil(128) * 32,
+            ),
         };
         if bad {
             return Err(Error::Shape(format!(
@@ -966,8 +1009,13 @@ impl NativeMatrix {
                 }
                 (out, Vec::new())
             }
-            Weights::Q8_0(b) | Weights::Q4_0(b) => {
-                let bb = if kind == Kind::Q8 { 34 } else { 18 };
+            Weights::Ternary(b) => (b.to_vec(), Vec::new()),
+            Weights::Q8_0(b) | Weights::Q4_0(b) | Weights::Sparse(b) => {
+                let bb = match kind {
+                    Kind::Q8 => 34,
+                    Kind::Sparse => crate::SPARSE_BLOCK,
+                    _ => 18,
+                };
                 let (mut scales, mut quants) = (
                     Vec::with_capacity(b.len() / bb),
                     Vec::with_capacity(b.len() / bb * (bb - 2)),

@@ -44,6 +44,7 @@ async fn drafted_logits_match_the_reference_over_several_rounds() {
     let mut cfg = Config::from_hf_json(&text).unwrap();
     cfg.tie_embeddings = false;
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,

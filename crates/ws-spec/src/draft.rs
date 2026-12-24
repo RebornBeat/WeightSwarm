@@ -55,6 +55,8 @@ impl Drafter for NgramDrafter {
                 if take > 0 {
                     return follow[..take]
                         .iter()
+                        // numbers past the vocabulary stand for parts of pictures: nobody says those
+                        .take_while(|t| (**t as usize) < vocab)
                         .map(|t| Proposal::deterministic(*t, vocab))
                         .collect();
                 }

@@ -210,6 +210,7 @@ async fn logits(p: &WeightProvider) -> Vec<Vec<f32>> {
         p,
         &cfg,
         &LoadOptions {
+            prepack: false,
             threads: 2,
             ..LoadOptions::default()
         },
@@ -249,13 +250,14 @@ async fn half_precision_weights_are_viewed_in_place_not_copied() {
         &p,
         &config(),
         &LoadOptions {
+            prepack: false,
             threads: 2,
             ..LoadOptions::default()
         },
     )
     .await
     .unwrap();
-    match &model.embed {
+    match &*model.embed {
         Matrix::Half {
             data: ws_quant::blob::Halves::Viewed(b),
             ..

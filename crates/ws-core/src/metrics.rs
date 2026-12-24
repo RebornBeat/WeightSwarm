@@ -242,8 +242,12 @@ mod tests {
             v[i] = 1; // touch every page
         }
         let b = process_stats().unwrap();
+        // with transparent huge pages set to "always" one fault maps 2 MiB, so 64 MiB is ~32 faults instead of 16k
+        let huge = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .is_ok_and(|t| t.contains("[always]"));
+        let need = if huge { 16 } else { 1_000 }; // some kernels and sandboxes map several pages per fault
         assert!(
-            b.minor_faults >= a.minor_faults + 10_000,
+            b.minor_faults >= a.minor_faults + need,
             "touching 16k pages raised minor faults {} -> {}",
             a.minor_faults,
             b.minor_faults

@@ -413,6 +413,7 @@ fn publish_erasure_codes_a_model_across_running_nodes() {
         "3",
         "--n",
         "6",
+        "--i-have-the-rights",
         "--sign",
         key.to_str().unwrap(),
     ]);
@@ -491,7 +492,7 @@ fn quantize_produces_a_valid_gguf_variant() {
     let attn = p.tensors.iter().find(|t| t.name == "attn").unwrap();
     assert_eq!(
         (attn.dtype.as_str(), attn.shape.clone()),
-        ("Q4_0", vec![128, 64])
+        ("Q4_0", vec![64, 128])
     );
     // roughly a quarter the F16 size, as 4.5 bits/weight promises
     let src_size = std::fs::metadata(dir.join("model.safetensors"))
@@ -1713,6 +1714,114 @@ fn serve_answers_openai_style_requests_for_a_stored_model() {
 }
 
 #[test]
+fn serve_offers_several_models_and_a_cascade() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let corpus = "the quick brown fox jumps over the lazy dog. ".repeat(12);
+    let tok = ws_runtime::Tokenizer::train(&corpus, 180, &["<|endoftext|>"]).unwrap();
+    let cfg = ws_runtime::Config {
+        vocab: tok.vocab_size(),
+        ..tiny_config()
+    };
+    for (name, seed) in [("one", 6), ("two", 7)] {
+        let dir = e.work.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("model.safetensors"),
+            random_tensors(&cfg, seed, Scheme::Hf).safetensors("F32"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            format!(r#"{{"vocab_size":{},"hidden_size":{},"num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},"intermediate_size":{}}}"#, cfg.vocab, cfg.dim, cfg.layers, cfg.heads, cfg.kv_heads, cfg.ffn),
+        )
+        .unwrap();
+        e.ok(&[
+            "import",
+            dir.to_str().unwrap(),
+            "--name",
+            name,
+            "--revision",
+            "r1",
+        ]);
+    }
+    assert!(
+        e.fail(&[
+            "serve",
+            "one",
+            "--addr",
+            "127.0.0.1:0",
+            "--also",
+            "two",
+            "--cascade",
+            "one,zz"
+        ])
+        .contains("'zz', which is not served")
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .arg("--home")
+        .arg(e.home.path())
+        .args([
+            "serve",
+            "one",
+            "--addr",
+            "127.0.0.1:0",
+            "--also",
+            "second=two",
+            "--cascade",
+            "one,second",
+            "--cascade-threshold",
+            "1.1",
+            "--kv-cache",
+            "16MiB",
+            "--itl-target-ms",
+            "50",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let addr = loop {
+        let l = lines.next().expect("server printed its address").unwrap();
+        if let Some(rest) = l.strip_prefix("listening   http://") {
+            break rest.split_whitespace().next().unwrap().to_string();
+        }
+    };
+    // keep reading, or the server blocks once the pipe is full
+    std::thread::spawn(move || lines.for_each(drop));
+    let ask = |model: &str| -> String {
+        let body =
+            format!(r#"{{"model":"{model}","prompt":"the quick","max_tokens":6,"temperature":0}}"#);
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        write!(
+            s,
+            "POST /v1/completions HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let (one, two, auto) = (ask("one"), ask("second"), ask("auto"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        one.starts_with("HTTP/1.1 200") && one.contains("\"model\":\"one\""),
+        "{one}"
+    );
+    assert!(
+        two.starts_with("HTTP/1.1 200") && two.contains("\"model\":\"second\""),
+        "{two}"
+    );
+    assert!(auto.contains("\"answered_by\":\"second\""), "{auto}");
+}
+
+#[test]
 fn chat_answers_each_line_from_stdin_and_remembers_the_conversation() {
     use std::io::Write;
     use ws_runtime::loader::Scheme;
@@ -1791,7 +1900,7 @@ fn chat_answers_each_line_from_stdin_and_remembers_the_conversation() {
         .count();
     assert_eq!(replies, 3, "{stdout}");
     assert!(
-        stderr.contains("reused from the cache"),
+        stderr.contains("reused from earlier turns") && !stderr.contains("(0 reused"),
         "turn two must reuse turn one's cache: {stderr}"
     );
 }
@@ -2151,4 +2260,595 @@ fn logs_can_be_json_and_go_to_a_private_file_instead_of_standard_error() {
     let o = e.run(&["--log-file", "/nonexistent-dir/x/ws.log", "doctor"]);
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("cannot open log file"));
+}
+
+#[test]
+fn invitations_chain_from_a_root_key_and_strangers_are_refused() {
+    let (root, member, guest) = (env(), env(), env());
+    let key = root.work.path().join("root.key");
+    let public = root.ok(&["keygen", key.to_str().unwrap()]);
+    let public = public
+        .split_whitespace()
+        .find(|w| w.len() == 64)
+        .expect("the public key")
+        .to_string();
+    let member_id = member.ok(&["invite", "id"]).trim().to_string();
+    let guest_id = guest.ok(&["invite", "id"]).trim().to_string();
+    let (c1, c2) = (
+        member.work.path().join("m.cred"),
+        guest.work.path().join("g.cred"),
+    );
+    root.ok(&[
+        "invite",
+        "create",
+        &member_id,
+        "--key",
+        key.to_str().unwrap(),
+        "-o",
+        c1.to_str().unwrap(),
+    ]);
+    let out = member.ok(&[
+        "invite",
+        "create",
+        &guest_id,
+        "--credential",
+        c1.to_str().unwrap(),
+        "-o",
+        c2.to_str().unwrap(),
+    ]);
+    assert!(out.contains("2 step(s)"), "{out}");
+    let ok = guest.ok(&["invite", "check", c2.to_str().unwrap(), "--trust", &public]);
+    assert!(ok.contains(&guest_id) && ok.contains("2 step(s)"), "{ok}");
+    assert!(
+        guest
+            .fail(&[
+                "invite",
+                "check",
+                c2.to_str().unwrap(),
+                "--trust",
+                &Keypair_hex()
+            ])
+            .contains("not trusted")
+    );
+    // a credential cannot be used by a node it was not issued to
+    let e = guest.fail(&[
+        "invite",
+        "create",
+        &member_id,
+        "--credential",
+        c1.to_str().unwrap(),
+        "-o",
+        "/dev/null",
+    ]);
+    assert!(e.contains("different node"), "{e}");
+}
+
+#[test]
+fn curation_respects_budget_and_licences_and_needs_the_committee() {
+    let e = env();
+    let p = |n: &str| e.work.path().join(n).to_str().unwrap().to_string();
+    let inputs = |d: u64| {
+        format!(
+            r#"{{"downloads_30d":{d},"derivatives":50,"like_growth":0.1,"on_leaderboards":true,"quant_share":0.5}}"#
+        )
+    };
+    std::fs::write(
+        p("cands.json"),
+        format!(
+            r#"[{{"name":"big","manifest":null,"size_bytes":1000000000,"license":"apache-2.0","inputs":{}}},
+                {{"name":"closed","manifest":null,"size_bytes":10,"license":"proprietary","inputs":{}}},
+                {{"name":"unsaid","manifest":null,"size_bytes":10,"inputs":{}}}]"#,
+            inputs(50_000_000), inputs(90_000_000), inputs(90_000_000)
+        ),
+    )
+    .unwrap();
+    let out = e.ok(&[
+        "curate",
+        "select",
+        &p("cands.json"),
+        "--budget",
+        "10GB",
+        "-o",
+        &p("list.json"),
+    ]);
+    assert!(
+        out.contains("change big") && out.contains("closed") && out.contains("license"),
+        "{out}"
+    );
+    let key = p("c.key");
+    let public = e.ok(&["keygen", &key]);
+    let public = public
+        .split_whitespace()
+        .find(|w| w.len() == 64)
+        .unwrap()
+        .to_string();
+    assert!(
+        e.fail(&["curate", "verify", &p("list.json"), "--trust", &public])
+            .contains("signature")
+    );
+    e.ok(&["curate", "sign", &p("list.json"), "--key", &key]);
+    assert!(
+        e.ok(&["curate", "verify", &p("list.json"), "--trust", &public])
+            .contains("1 models")
+    );
+    let edited = std::fs::read_to_string(p("list.json"))
+        .unwrap()
+        .replace("\"big\"", "\"bag\"");
+    std::fs::write(p("list.json"), edited).unwrap();
+    e.fail(&["curate", "verify", &p("list.json"), "--trust", &public]);
+}
+
+#[test]
+fn a_removed_model_leaves_a_record_and_unlicensed_weights_are_not_published() {
+    let e = env();
+    let (f, ..) = e.model();
+    let root = root_of(&e.ok(&["import", f.to_str().unwrap(), "--name", "toy", "--copy"]));
+    let seed = format!("{}@127.0.0.1:9", "0".repeat(64));
+    let err = e.fail(&["publish", &root, "--seed", &seed]);
+    assert!(
+        err.contains("licence") && err.contains("none given"),
+        "{err}"
+    );
+    e.ok(&["rm", "toy"]);
+    assert!(e.ok(&["list", "--removed"]).contains("toy@"));
+    let err = e.fail(&["pull", &root, "--seed", &seed]);
+    assert!(
+        err.contains("was removed") && err.contains("--restore"),
+        "{err}"
+    );
+    e.ok(&["import", f.to_str().unwrap(), "--name", "toy", "--copy"]);
+    assert!(
+        !e.ok(&["list", "--removed"]).contains("toy@"),
+        "importing it again clears the record"
+    );
+}
+
+/// Imports seeded weights as model `name`, revision 1.
+fn runnable(e: &Env, name: &str, tensors: &ws_runtime::testing::TensorSet) {
+    let dir = e.work.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), tensors.safetensors("F32")).unwrap();
+    e.ok(&[
+        "import",
+        dir.to_str().unwrap(),
+        "--name",
+        name,
+        "--revision",
+        "1",
+    ]);
+}
+
+#[test]
+fn a_merged_lora_is_recovered_as_an_adapter_and_a_full_fine_tune_is_refused() {
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let base = random_tensors(&tiny_config(), 12, Scheme::Hf);
+    runnable(&e, "lbase", &base);
+    let mut rng = ws_telemetry::stats::Rng::new(5);
+    let mut tuned = random_tensors(&tiny_config(), 12, Scheme::Hf);
+    for (name, shape, v) in &mut tuned.tensors {
+        let rank = if name.ends_with("q_proj.weight") {
+            2
+        } else if name.ends_with("down_proj.weight") {
+            3
+        } else {
+            continue;
+        };
+        let (rows, cols) = (shape[0] as usize, shape[1] as usize);
+        for _ in 0..rank {
+            let mut g = |n: usize| {
+                (0..n)
+                    .map(|_| rng.unit() as f32 - 0.5)
+                    .collect::<Vec<f32>>()
+            };
+            let (b, a) = (g(rows), g(cols));
+            for r in 0..rows {
+                for c in 0..cols {
+                    v[r * cols + c] += 0.3 * b[r] * a[c];
+                }
+            }
+        }
+    }
+    runnable(&e, "ltuned", &tuned);
+    let dir = e.work.path().join("adapter");
+    let to = dir.to_str().unwrap();
+    let out = e.ok(&[
+        "delta",
+        "lora",
+        "lbase",
+        "ltuned",
+        "--out",
+        to,
+        "--tolerance",
+        "0.001",
+    ]);
+    assert!(out.contains("ranks {2, 3}"), "{out}");
+    e.ok(&["import", to, "--name", "ladapter", "--revision", "1"]);
+    // base + adapter gives the fine-tune's logits
+    let top = |args: &[&str]| -> Vec<(String, f64)> {
+        let tail = ["--tokens", "1,2,3,4", "--heads", "4", "--top", "5"];
+        e.ok(&[&["check"], args, &tail].concat())
+            .lines()
+            .filter(|l| l.starts_with("  "))
+            .map(|l| {
+                let (t, v) = l.trim().split_once(' ').unwrap();
+                (t.to_string(), v.trim().parse().unwrap())
+            })
+            .collect()
+    };
+    let (want, got) = (top(&["ltuned"]), top(&["lbase", "--adapter", "ladapter"]));
+    for (a, b) in want.iter().zip(&got) {
+        assert!(a.0 == b.0 && (a.1 - b.1).abs() < 0.01, "{want:?}\n{got:?}");
+    }
+    assert_ne!(want, top(&["lbase"]));
+
+    // noise everywhere is not low-rank
+    for (_, _, v) in &mut tuned.tensors {
+        v.iter_mut()
+            .for_each(|x| *x += (rng.unit() as f32 - 0.5) * 0.1);
+    }
+    runnable(&e, "lnoise", &tuned);
+    let no = e.fail(&["delta", "lora", "lbase", "lnoise", "--out", to]);
+    assert!(no.contains("low-rank"), "{no}");
+}
+
+#[test]
+fn compete_judges_variants_by_measurement_and_pruning_reports_its_damage() {
+    use ws_runtime::loader::Scheme;
+    use ws_runtime::testing::{random_tensors, tiny_config};
+    let e = env();
+    let mut cfg = tiny_config();
+    (cfg.dim, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.ffn) = (128, 4, 2, 32, 256);
+    runnable(&e, "cref", &random_tensors(&cfg, 3, Scheme::Hf));
+    let out = e.ok(&[
+        "compete",
+        "cref",
+        "cref=q8_0",
+        "cref=q4_0",
+        "--tokens",
+        "1,2,3,4,5,6,7,8,9,10",
+        "--heads",
+        "4",
+        "--max-kl",
+        "10",
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let f = |i: usize, k: &str| v["contenders"][i][k].as_f64().unwrap();
+    assert_eq!(v["reference"]["kl"], 0.0);
+    assert!(f(0, "kl") > 0.0 && f(0, "kl") < f(1, "kl"), "{out}");
+    assert!(f(0, "bytes") > f(1, "bytes") && f(1, "decode_tok_s") > 0.0);
+    assert!(v["winner"].is_string());
+    let none = e.ok(&[
+        "compete",
+        "cref",
+        "cref=q4_0",
+        "--tokens",
+        "1,2,3,4",
+        "--heads",
+        "4",
+        "--max-kl",
+        "0",
+    ]);
+    assert!(none.contains("none of them meets the limits"), "{none}");
+
+    let gguf = e.work.path().join("p.gguf");
+    let to = gguf.to_str().unwrap();
+    let q = e.ok(&[
+        "quantize",
+        "cref",
+        "--format",
+        "q8_0",
+        "--prune-2-4",
+        "--out",
+        to,
+    ]);
+    assert!(
+        q.contains("matrices to 2:4") && q.contains("relative weight error"),
+        "{q}"
+    );
+    assert!(e.ok(&["list"]).contains("q8_0-2of4"));
+}
+
+#[test]
+fn a_quantized_artifact_runs_by_itself_and_can_be_quantized_again() {
+    let e = env();
+    let tok =
+        ws_runtime::Tokenizer::train(&"the quick brown fox ".repeat(10), 180, &["<|endoftext|>"])
+            .unwrap();
+    let cfg = ws_runtime::Config {
+        vocab: tok.vocab_size(),
+        dim: 64,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        ffn: 96,
+        ..ws_runtime::testing::tiny_config()
+    };
+    let set = ws_runtime::testing::random_tensors(&cfg, 5, ws_runtime::loader::Scheme::Hf);
+    let dir = e.work.path().join("m");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), set.safetensors("F32")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{"model_type":"llama","vocab_size":{},"hidden_size":64,"num_hidden_layers":{},"num_attention_heads":4,"num_key_value_heads":2,"intermediate_size":96,"max_position_embeddings":256}}"#,
+            cfg.vocab, cfg.layers
+        ),
+    )
+    .unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "src"]);
+    let top = |m: &str| -> Vec<(u32, f32)> {
+        let out = e.ok(&["check", m, "--tokens", "1,2,3,4", "--top", "3"]);
+        out.lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+            })
+            .collect()
+    };
+    let exact = top("src");
+    assert_eq!(exact.len(), 3, "{exact:?}");
+    let work = |f: &str| e.work.path().join(f).to_str().unwrap().to_string();
+    e.ok(&[
+        "quantize",
+        "src",
+        "--format",
+        "f16",
+        "--out",
+        &work("a.gguf"),
+        "--name",
+        "a",
+    ]);
+    // a GGUF file is a source too, and what is quantized already stays as it is
+    e.ok(&[
+        "quantize",
+        "a",
+        "--format",
+        "q8_0",
+        "--out",
+        &work("b.gguf"),
+        "--name",
+        "b",
+    ]);
+    let again = e.ok(&[
+        "quantize",
+        "b",
+        "--format",
+        "q4_0",
+        "--out",
+        &work("c.gguf"),
+        "--name",
+        "c",
+    ]);
+    assert!(again.contains("Q8_0") && !again.contains("Q4_0"), "{again}");
+    for m in ["a", "b", "c"] {
+        let got = top(m);
+        assert_eq!(got.len(), 3, "{m}");
+        for ((_, a), (_, b)) in exact.iter().zip(&got) {
+            assert!(
+                (a - b).abs() < 0.15 * a.abs().max(1.0),
+                "{m}: {got:?} against {exact:?}"
+            );
+        }
+    }
+    // the tokenizer came along
+    let run = e.ok(&[
+        "run",
+        "a",
+        "--prompt",
+        "the quick",
+        "--max-new",
+        "3",
+        "--temperature",
+        "0",
+    ]);
+    assert!(run.contains("the quick"), "{run}");
+    // the quantized one is small enough and has the same tokens: it can draft for the original, and the text stays the same
+    let last = |s: &str| {
+        s.split("the quick")
+            .last()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let args = [
+        "run",
+        "src",
+        "--prompt",
+        "the quick",
+        "--max-new",
+        "12",
+        "--temperature",
+        "0",
+    ];
+    let plain = e.ok(&args);
+    let paired = e.ok(&[&args[..], &["--draft-model", "auto"]].concat());
+    assert!(paired.contains("drafting    with b@q8_0"), "{paired}");
+    assert_eq!(last(&paired), last(&plain));
+    let alone = e.ok(&[
+        "run",
+        "b",
+        "--prompt",
+        "the quick",
+        "--max-new",
+        "2",
+        "--draft-model",
+        "auto",
+    ]);
+    assert!(alone.contains("no stored model is small enough"), "{alone}");
+}
+
+/// Two pairs of equal experts: storing one of each must change nothing but the size.
+#[test]
+fn merged_experts_answer_for_the_ones_left_out() {
+    use ws_runtime::config::{Arch, Moe, MoeLayout};
+    let e = env();
+    let tiny = ws_runtime::testing::tiny_config();
+    let cfg = ws_runtime::Config {
+        arch: Arch {
+            moe: Some(Moe {
+                experts: 4,
+                top_k: 2,
+                norm_topk: true,
+                expert_ff: 32,
+                shared_ff: None,
+                shared_gated: false,
+                gate: Default::default(),
+                scale: 1.0,
+                layout: MoeLayout::Mixtral,
+                layers: vec![true; tiny.layers],
+                alias: Vec::new(),
+            }),
+            ..Arch::default()
+        },
+        ffn: 32,
+        ..tiny
+    };
+    let mut set = ws_runtime::testing::random_tensors(&cfg, 9, ws_runtime::loader::Scheme::Hf);
+    for (from, to) in [(0, 2), (1, 3)] {
+        for i in 0..set.tensors.len() {
+            let twin = set.tensors[i]
+                .0
+                .replace(&format!(".experts.{to}."), &format!(".experts.{from}."));
+            if twin != set.tensors[i].0 {
+                set.tensors[i].2 = set.get(&twin).to_vec();
+            }
+        }
+    }
+    let dir = e.work.path().join("m");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), set.safetensors("F32")).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{"model_type":"mixtral","vocab_size":{},"hidden_size":64,"num_hidden_layers":{},"num_attention_heads":4,"num_key_value_heads":2,"intermediate_size":32,"num_local_experts":4,"num_experts_per_tok":2,"max_position_embeddings":256}}"#,
+            cfg.vocab, cfg.layers
+        ),
+    )
+    .unwrap();
+    let root = root_of(&e.ok(&["import", dir.to_str().unwrap(), "--name", "src"]));
+    let work = |f: &str| e.work.path().join(f).to_str().unwrap().to_string();
+    let quantize = |name: &str, more: &[&str]| {
+        let file = work(&format!("{name}.gguf"));
+        let mut args = vec!["quantize", "src", "--format", "q8_0", "--out", &file];
+        args.extend(["--name", name]);
+        args.extend(more);
+        (e.ok(&args), std::fs::metadata(&file).unwrap().len())
+    };
+    let (_, whole) = quantize("whole", &[]);
+    let (said, half) = quantize("half", &["--merge-experts", "0.999"]);
+    assert!(said.contains("6 of 12 kept"), "{said}");
+    assert!(half < whole * 3 / 4, "{half} of {whole}");
+    let (_, nested) = quantize("nested", &["--merge-experts", "0.999", "--refine", "q4_0"]);
+    assert!(nested > half);
+    let top = |m: &str| e.ok(&["check", m, "--tokens", "1,2,3,4,5,6", "--top", "5"]);
+    let numbers = |s: String| -> Vec<(u32, f32)> {
+        s.lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+            })
+            .collect()
+    };
+    let (want, got, fine) = (
+        numbers(top("whole")),
+        numbers(top("half")),
+        numbers(top("nested")),
+    );
+    assert_eq!((want.len(), got.len(), fine.len()), (5, 5, 5));
+    for ((a, x), ((b, y), (_, z))) in want.iter().zip(got.iter().zip(&fine)) {
+        assert_eq!(a, b);
+        assert!((x - y).abs() < 1e-3, "{want:?} against {got:?}");
+        assert!((x - z).abs() < 0.1, "{want:?} against {fine:?}");
+    }
+    // dropping needs to know what is used
+    let out = e.fail(&[
+        "quantize",
+        "src",
+        "--format",
+        "q8_0",
+        "--out",
+        &work("d.gguf"),
+        "--merge-experts",
+        "0.99",
+        "--drop-experts",
+        "0.1",
+    ]);
+    assert!(out.contains("--stream-budget"), "{out}");
+    // with statistics
+    let notes = e.home.path().join("experts");
+    std::fs::create_dir_all(&notes).unwrap();
+    let usage = vec![vec![0.4, 0.3, 0.29, 0.01]; cfg.layers];
+    std::fs::write(
+        notes.join(format!("{root}.json")),
+        serde_json::json!({"experts": 4, "usage": usage}).to_string(),
+    )
+    .unwrap();
+    let (said, _) = quantize(
+        "dropped",
+        &["--merge-experts", "0.999", "--drop-experts", "0.3"],
+    );
+    // 0 and 2 become one with 0.69 of the use, 1 and 3 one with 0.31, which is not below the floor
+    assert!(
+        said.contains("6 of 12 kept") && !said.contains("assuming"),
+        "{said}"
+    );
+    let (said, _) = quantize(
+        "fewer",
+        &["--merge-experts", "0.999", "--drop-experts", "0.4"],
+    );
+    assert!(said.contains("3 of 12 kept"), "{said}");
+    assert_eq!(numbers(top("fewer")).len(), 5);
+}
+
+#[test]
+fn thread_settings_are_measured_once_and_remembered() {
+    let e = env();
+    let tok =
+        ws_runtime::Tokenizer::train(&"the quick brown fox ".repeat(10), 180, &["<|endoftext|>"])
+            .unwrap();
+    let cfg = ws_runtime::Config {
+        vocab: tok.vocab_size(),
+        ..ws_runtime::testing::tiny_config()
+    };
+    let set = ws_runtime::testing::random_tensors(&cfg, 5, ws_runtime::loader::Scheme::Hf);
+    let dir = e.work.path().join("m");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), set.safetensors("F32")).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), tok.to_hf_json()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{"model_type":"llama","vocab_size":{},"hidden_size":64,"num_hidden_layers":{},"num_attention_heads":4,"num_key_value_heads":2,"intermediate_size":128,"max_position_embeddings":256}}"#,
+            cfg.vocab, cfg.layers
+        ),
+    )
+    .unwrap();
+    e.ok(&["import", dir.to_str().unwrap(), "--name", "m"]);
+    let run = |more: &[&str]| {
+        let mut a = vec!["run", "m", "--prompt", "the quick", "--max-new", "8"];
+        a.extend(["--threads", "2", "--temperature", "0"]);
+        a.extend(more);
+        e.ok(&a)
+    };
+    let text = |s: String| {
+        s.lines()
+            .find(|l| l.starts_with("the quick"))
+            .map(String::from)
+    };
+    let plain = text(run(&[]));
+    assert!(plain.is_some());
+    assert_eq!(text(run(&["--tune-threads", "speed"])), plain);
+    let file = e.home.path().join("threads.json");
+    let first = std::fs::read(&file).unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("\"token\""));
+    run(&["--tune-threads", "speed"]);
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    let bad = e.fail(&["run", "m", "--prompt", "a", "--tune-threads", "luck"]);
+    assert!(bad.contains("speed or energy"), "{bad}");
 }

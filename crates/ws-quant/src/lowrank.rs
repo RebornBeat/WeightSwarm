@@ -152,6 +152,9 @@ impl LowRank {
 
 /// The smallest rank (up to `max_rank`) whose residual is below `tolerance`
 /// *and* that actually saves space; `None` means store the delta densely.
+///
+/// One factorisation serves every rank: subspace iteration orders its directions by the energy they
+/// carry, and with orthonormal directions `q` the residual at rank `r` is `‖A‖² − Σ_{j<r} ‖A·q_j‖²`.
 pub fn choose_rank(
     delta: &[f32],
     rows: usize,
@@ -159,17 +162,41 @@ pub fn choose_rank(
     max_rank: usize,
     tolerance: f64,
 ) -> Option<LowRank> {
-    let dense = rows * cols;
-    for r in 1..=max_rank.min(rows).min(cols) {
-        if r * (rows + cols) >= dense {
+    let top = max_rank.min(rows).min(cols);
+    let full = factorise(delta, rows, cols, top, 4)?;
+    let total: f64 = delta.iter().map(|v| (*v as f64).powi(2)).sum();
+    let mut left = total;
+    for r in 1..=top {
+        if r * (rows + cols) >= rows * cols {
             return None;
         }
-        let f = factorise(delta, rows, cols, r, 12)?;
-        if f.residual(delta) <= tolerance {
-            return Some(f);
+        left -= (0..rows)
+            .map(|i| (full.u[i * top + r - 1] as f64).powi(2))
+            .sum::<f64>();
+        // f32 factors leave a floor of about 1e-7 relative, below any tolerance worth asking for
+        if total == 0.0 || (left.max(0.0) / total).sqrt() <= tolerance {
+            return Some(full.truncated(r));
         }
     }
     None
+}
+
+impl LowRank {
+    /// The first `rank` directions.
+    pub fn truncated(&self, rank: usize) -> LowRank {
+        let rank = rank.min(self.rank);
+        LowRank {
+            rows: self.rows,
+            cols: self.cols,
+            rank,
+            u: self
+                .u
+                .chunks_exact(self.rank)
+                .flat_map(|r| r[..rank].iter().copied())
+                .collect(),
+            v: self.v[..rank * self.cols].to_vec(),
+        }
+    }
 }
 
 #[cfg(test)]

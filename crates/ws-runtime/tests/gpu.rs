@@ -62,6 +62,7 @@ async fn load(p: &WeightProvider, quantize: Option<Format>) -> Arc<ws_runtime::M
             p,
             &config(),
             &LoadOptions {
+                prepack: false,
                 quantize,
                 threads: 2,
                 ..LoadOptions::default()
@@ -115,10 +116,10 @@ async fn a_model_on_the_gpu_matches_the_cpu_model() {
         disable_gpu();
         let label = format!("{dtype} {quantize:?}");
         assert!(
-            matches!(on.embed, Matrix::Gpu { .. }),
+            matches!(*on.embed, Matrix::Gpu { .. }),
             "{label}: the embedding/output table is on the device"
         );
-        assert!(!matches!(cpu.embed, Matrix::Gpu { .. }));
+        assert!(!matches!(*cpu.embed, Matrix::Gpu { .. }));
         let (a, b) = (logits(&cpu), logits(&on));
         let scale = a
             .iter()
@@ -134,6 +135,27 @@ async fn a_model_on_the_gpu_matches_the_cpu_model() {
             worst <= scale * 2e-3,
             "{label}: worst logit difference {worst} against scale {scale}"
         );
+        // every layer, the KV cache and the activations on the device: same logits, one read-back per token
+        if let Some(d) = gpu.wgpu() {
+            let mut dec =
+                ws_runtime::resident::ResidentDecoder::new(on.clone(), d.clone(), 64).unwrap();
+            let ids: Vec<u32> = (0..20).map(|i| (i * 31 + 5) % 90).collect();
+            let got = dec.forward(&ids).unwrap();
+            let mut cache = ws_runtime::kv::KvCache::new(&cpu.cfg, KvFormat::F32);
+            let want = cpu
+                .forward(&ids, &mut cache, ws_runtime::model::Want::Last)
+                .unwrap()
+                .remove(0);
+            let worst = got
+                .iter()
+                .zip(&want)
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(
+                worst <= scale * 2e-3,
+                "{label}: resident decoding differs by {worst} against scale {scale}"
+            );
+            eprintln!("{label}: resident decoding, worst difference {worst:.2e}");
+        }
         // greedy generation agrees wherever the CPU's top choice is not a near tie
         let prompt: Vec<u32> = vec![5, 42, 99, 7];
         let run = |m: &Arc<ws_runtime::Model>| {
@@ -169,4 +191,36 @@ async fn a_model_on_the_gpu_matches_the_cpu_model() {
             }
         );
     }
+    // pruned and ternary matrices go up in their own forms
+    let (rows, cols, batch) = (96usize, 256usize, 3usize);
+    let w: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.7).sin()).collect();
+    let xs: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 1.3).cos()).collect();
+    let pruned = ws_quant::sparsity::prune(&w, rows, cols)
+        .unwrap()
+        .to_dense();
+    let bits = ws_quant::ternary::BitMatrix::from_dense(rows, cols, &w).unwrap();
+    enable_gpu(gpu, 0);
+    for (m, bytes, exact) in [
+        (
+            Matrix::quantized(rows, cols, &pruned, Format::Q8_0),
+            rows * cols / 32 * 24,
+            false,
+        ),
+        (Matrix::Bits(bits), rows * cols / 4, true),
+    ] {
+        let mut want = vec![0.0; batch * rows];
+        m.matmul(&xs, batch, &mut want, 1);
+        let on = m.offload();
+        assert_eq!(on.device_matrix().unwrap().resident_bytes(), bytes);
+        let mut got = vec![0.0; batch * rows];
+        on.matmul(&xs, batch, &mut got, 1);
+        if exact {
+            assert_eq!(got, want, "sums of whole numbers do not round");
+        }
+        for (a, b) in got.iter().zip(&want) {
+            // the CPU rounds the inputs of a Q8_0 product to int8, the device does not
+            assert!((a - b).abs() < 0.05 * b.abs().max(5.0), "{a} {b}");
+        }
+    }
+    disable_gpu();
 }

@@ -221,8 +221,134 @@ pub fn merge_histograms(
     Some(acc)
 }
 
+/// Which experts of a model are used, as its users report it (lever 21): for every layer, each expert's share of the use in
+/// units of 1/65535. Shares, not counts, so a heavy user weighs as much as any other.
+pub type Usage = Vec<Vec<u16>>;
+
+/// Collects [`Usage`] and publishes what is typical: the median share of every expert over the reporters, with a little
+/// noise, and nothing at all below a minimum number of them.
+pub struct UsageBook {
+    min_reporters: usize,
+    models: HashMap<[u8; 32], HashMap<String, Usage>>,
+}
+
+impl UsageBook {
+    const MODELS: usize = 512;
+    const REPORTERS: usize = 256;
+    /// Noise on a published share: a quarter of a percent.
+    const NOISE: f64 = 65535.0 * 0.0025;
+
+    pub fn new(min_reporters: usize) -> UsageBook {
+        UsageBook {
+            min_reporters: min_reporters.max(2),
+            models: HashMap::new(),
+        }
+    }
+
+    /// Whether this can be the use of a model's experts: at most 512 layers of up to 1024 experts, each layer empty or
+    /// adding up to one.
+    pub fn valid(u: &Usage) -> bool {
+        u.len() <= 512
+            && u.iter().any(|l| !l.is_empty())
+            && u.iter().all(|l| {
+                let sum: u32 = l.iter().map(|x| u32::from(*x)).sum();
+                // each share was rounded
+                l.is_empty() || l.len() <= 1024 && sum.abs_diff(65535) as usize <= l.len()
+            })
+    }
+
+    /// Records one reporter's use; its latest report counts. False when it is not believable or there is no room.
+    pub fn submit(&mut self, model: [u8; 32], reporter: String, u: Usage) -> bool {
+        if !Self::valid(&u)
+            || !self.models.contains_key(&model) && self.models.len() >= Self::MODELS
+        {
+            return false;
+        }
+        let m = self.models.entry(model).or_default();
+        if !m.contains_key(&reporter) && m.len() >= Self::REPORTERS {
+            return false;
+        }
+        m.insert(reporter, u);
+        true
+    }
+
+    /// The typical use and how many reported it.
+    pub fn publish(&self, model: &[u8; 32], seed: u64) -> Option<(usize, Usage)> {
+        let shape = |u: &Usage| u.iter().map(Vec::len).collect::<Vec<_>>();
+        let all = self.models.get(model)?;
+        // the shape most of them agree on; a different one is a mistake or a lie
+        let mut shapes: HashMap<Vec<usize>, usize> = HashMap::new();
+        for u in all.values() {
+            *shapes.entry(shape(u)).or_default() += 1;
+        }
+        let (common, n) = shapes
+            .into_iter()
+            .max_by(|(a, m), (b, n)| (m, a).cmp(&(n, b)))?;
+        if n < self.min_reporters {
+            return None;
+        }
+        let good: Vec<&Usage> = all.values().filter(|u| shape(u) == common).collect();
+        let layers = common
+            .iter()
+            .enumerate()
+            .map(|(l, experts)| {
+                (0..*experts)
+                    .map(|e| {
+                        let mut v: Vec<u16> = good.iter().map(|u| u[l][e]).collect();
+                        v.sort_unstable();
+                        u64::from(v[v.len() / 2])
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = ExpertHistogram { layers }.with_noise(Self::NOISE, seed);
+        Some((n, h.prior(1.0).iter().map(|l| shares(l)).collect()))
+    }
+}
+
+/// Probabilities as the shares of a [`Usage`].
+pub fn shares(p: &[f64]) -> Vec<u16> {
+    let total: f64 = p.iter().sum();
+    p.iter()
+        .map(|x| {
+            if total > 0.0 {
+                (x / total * 65535.0).round() as u16
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typical_expert_use_is_published_only_for_a_crowd_and_not_steered_by_a_liar() {
+        let u = |hot: usize| -> Usage {
+            let p: Vec<f64> = (0..8).map(|e| if e == hot { 0.65 } else { 0.05 }).collect();
+            vec![vec![], shares(&p)]
+        };
+        let m = [1; 32];
+        let mut b = UsageBook::new(5);
+        for i in 0..4 {
+            assert!(b.submit(m, format!("r{i}"), u(3)));
+            assert!(b.submit(m, format!("r{i}"), u(3)), "again is the same vote");
+        }
+        assert!(b.publish(&m, 1).is_none(), "four reporters are too few");
+        assert!(b.submit(m, "liar".into(), u(6)));
+        let (n, got) = b.publish(&m, 1).unwrap();
+        assert_eq!((n, got[0].len(), got[1].len()), (5, 0, 8));
+        assert!(UsageBook::valid(&got), "{got:?}");
+        assert!(got[1][3] > 35_000 && got[1][6] < 6_000, "{got:?}");
+        // another shape does not mix in, nonsense is not taken
+        assert!(b.submit(m, "odd".into(), vec![shares(&[1.0, 1.0])]));
+        assert_eq!(b.publish(&m, 1).unwrap().0, 5);
+        for bad in [vec![], vec![vec![]], vec![vec![1, 2]], vec![vec![65535; 3]]] {
+            assert!(!b.submit(m, "x".into(), bad));
+        }
+        assert!(b.publish(&[2; 32], 1).is_none());
+    }
+
     use super::*;
 
     fn key(hw: &str) -> ProfileKey {

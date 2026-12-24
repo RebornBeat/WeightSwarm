@@ -177,6 +177,7 @@ pub async fn load_model_swappable(
     )?;
     model.final_norm_bias = parts.final_norm_bias;
     model.output_bias = parts.output_bias;
+    model.loop_gates = Arc::new(crate::loader::load_loop_gates(p, &parts.cfg).await?);
     let experts = parts.experts;
     let model = match experts.clone() {
         Some(e) => model.with_experts(e),

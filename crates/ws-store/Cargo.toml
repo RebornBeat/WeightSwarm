@@ -16,7 +16,11 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ureq = "2"
+ws-compress.workspace = true
 ws-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
 
 [features]
 testing = []

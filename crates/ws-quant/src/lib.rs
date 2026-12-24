@@ -24,5 +24,6 @@ pub mod simd;
 pub mod sparsity;
 pub mod ternary;
 pub mod tournament;
+pub mod vmath;
 
 pub use formats::{Format, QuantMatrix, quantize_weighted};

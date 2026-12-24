@@ -8,7 +8,7 @@ origins, verifies every chunk by hash, and runs supported models on the CPU. Eve
 
     weightswarm doctor
 
-Shows the CPU kernels in use (AVX2+FMA or portable — results are identical, only speed differs),
+Shows the CPU kernels in use,
 memory, free disk where the store lives, stored models, and when a model will not fit in memory.
 
 ## 2. Get a model into the store
@@ -42,30 +42,55 @@ Useful options (same for run, chat, serve, check):
 | option | effect |
 |---|---|
 | `--quantize q8_0\|q4_0\|q4_1…` | quantize while loading (16-bit checkpoints stay 16-bit otherwise) |
-| `--kv f32\|q8_0\|q4_0` | KV-cache format; q8_0 is about 3.8× smaller than f32 with negligible error, q4_0 about 7× smaller at a visible but small quality cost (needs a head size divisible by 32; otherwise f32 is used) |
+| `--kv f32\|q8_0\|q4_0\|plan:SIZE` | KV-cache format; `plan:512MiB` measures every layer on your prompt and gives each its own format within that size; q8_0 is about 3.8× smaller than f32 with negligible error, q4_0 about 7× smaller at a visible but small quality cost (needs a head size divisible by 32; otherwise f32 is used) |
 | `--ctx N` | context window to allocate (default: the model's, at most 8192) |
 | `--threads N` | worker threads (default: all cores) |
 | `--stream-budget 2GiB --prefetch 2` | keep only that much of the model resident; layers stream from the store with read-ahead |
 | `--expert-budget 1GiB` | for mixture-of-experts models: memory for the expert cache |
 | `--adapter <ref>` | apply a stored PEFT LoRA adapter; `--merge-adapter` folds it into the weights at load |
-| `--speculative` | exact speculative decoding with a self-drafter |
+| `--expert-low-precision q4_0` | with `--stream-budget`: hold little-used experts in a smaller format. The output becomes an approximation |
+| `--speculative N` | guess up to N tokens from repetitions in the text and check them; output unchanged |
+| `--draft-model REF` or `auto` | guess with a smaller stored model that has the same tokens; `auto` finds one |
+| `--early-exit DEPTH` | guess with the model's own first layers |
+| `--image FILE` | (run) a picture for LLaVA models; it goes where the prompt says `<image>`, otherwise in front |
+| `--prepack auto\|always\|never` | rearrange 8- and 4-bit weights for this CPU at load (faster, needs the memory twice for mapped files) |
+| `--tune-threads speed\|energy` | time the loaded model with 1, 2, 4… threads, separately for prompts and single tokens, and use the best; remembered per model. `energy` needs readable RAPL counters |
+| `--max-temperature C` | use fewer threads while the processor is at least this hot |
+| `--compressed-ram SIZE` | keep evicted 16-bit weights compressed in memory instead of reading them again |
 | `--tokenizer file`, `--config file` | override what the model directory provides |
 
 Supported architectures: Llama/Mistral, Gemma 1/2/3, Qwen2, Qwen3, Phi-3, Granite, SmolLM3, OLMo, OLMo-2, StableLM, Starcoder2, Phi-2, Qwen2/3-MoE, Mixtral,
-Granite-MoE, Muse Glimmer text decoder; formats: safetensors (f32/f16/bf16) and GGUF (F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
+Granite-MoE, DeepSeek V2/V3/V3.2 (safetensors), GLM-4, GLM-4.5 to 4.7 and 4.7 Flash, GLM-5 to 5.2, GLM-5.4 (text; see [GLM-5.4.md](GLM-5.4.md)), MiniMax M2, Solar Open,
+dots.llm1, Cohere Command R and R7B/A, OLMo 3, EXAONE 4, ERNIE 4.5 (dense, without biases), Hunyuan dense, Arcee, Seed-OSS, Ministral, Ministral 3 (text), GPT-NeoX, Falcon, BitNet (packed or float), Mamba and Mamba-2, the hybrids Granite 4, Bamba, Falcon-H1 and Jamba, LLaVA with CLIP
+or SigLIP towers, Muse Glimmer text decoder; Whisper for speech (`transcribe`); text encoders for embeddings: BERT, RoBERTa, XLM-R; formats: safetensors (f32/f16/bf16) and GGUF (F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
 Q8_0, Q2_K–Q8_K, IQ4_NL, IQ4_XS as listed by `CHECKLIST.md`). A model whose `model_type` is not supported
 is refused with a message naming it.
+
+### Speech
+
+    weightswarm import ./whisper-tiny --name whisper
+    weightswarm transcribe whisper talk.wav                      # the text
+    weightswarm transcribe whisper talk.wav --format srt         # subtitles; also: segments, json
+    weightswarm transcribe whisper charla.wav --language es      # detected when not given; --translate writes English
+
+Input is WAV of any rate (`ffmpeg -i in.mp3 out.wav` converts the rest). Decoding is greedy, one window at a time: a recording that sends the
+model into repetition is not tried again with other settings, and there are no word-level times.
 
 ## 4. The HTTP API
 
 `serve` speaks a subset of the OpenAI API:
 
 - `POST /v1/chat/completions`, `POST /v1/completions` — `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`,
-  `stop`, `stream` (server-sent events), `response_format: {"type": "json_object"}` for JSON-constrained decoding.
+  `stop`, `stream` (server-sent events), `response_format: {"type": "json_object"}` for JSON-constrained decoding,
+  `cache_salt` (requests share cached context only with the same one), `service_tier: "batch"` for work that can wait.
+  Message content may be a list of `text` and `image_url` parts; pictures must be `data:image/...;base64,...` URLs.
+- `POST /v1/embeddings` — `input` as text, a list of texts, or token ids; `dimensions` shortens the vectors.
 - `GET /v1/models`, `GET /health` (no key needed), `GET /metrics` (JSON), `GET /metrics/prometheus` (text exposition).
 
 Errors use `{"error": {"message", "type"}}`. `401` bad key, `408` slow request, `413` body too large,
 `503` all slots busy or too many connections (with `Retry-After`). With `--api-key`, send `Authorization: Bearer <key>`.
+A chat longer than the context window is refused with 400, or with `serve --compact-context` its oldest messages are replaced by notes: the user's
+short messages word for word and a summary by the model. The answer then has a `compacted` field with those notes, so that you can see what was kept.
 The key can also be given as `WEIGHTSWARM_API_KEY`, which keeps it out of the process list.
 
 ## 5. Verify an implementation against another
@@ -78,4 +103,30 @@ The key can also be given as `WEIGHTSWARM_API_KEY`, which keeps it out of the pr
 
 `probe` (this machine), `plan <ref>` (variant, backend, placement), `levers [--for <ref>]` (which of the 120
 acceleration levers apply and which are built), `foundry` and `capsule` (analysis and signed recipes),
-`quantize` (write a quantized GGUF variant), `delta` (compress a fine-tune against its base).
+`delta` (compress a fine-tune against its base; `delta lora` writes it as a low-rank adapter), `embed` (vectors for texts),
+`simulate` (which erasure codes survive which churn).
+
+    weightswarm quantize qwen --format q8_0 --out qwen-q8.gguf        # one format
+    weightswarm quantize qwen --budget 400MB --out qwen-mix.gguf      # the best mix within a size
+    weightswarm quantize moe --format q4_0 --refine q4_0 --out m.gguf # experts as a small base plus a refinement
+    weightswarm quantize moe --format q8_0 --merge-experts 0.95 --out s.gguf   # store one expert for several that are alike
+    weightswarm compete qwen qwen-quant@q8_0 qwen-quant@q4_0          # same text, compared by accuracy, size and speed
+
+`--merge-experts` averages experts whose weights are at least that similar; `--drop-experts SHARE` also leaves out experts used less than that, by the
+statistics earlier `--stream-budget` runs left. Both change the model, and how much that costs on a real mixture has not been measured: compare
+the result with `compete` before relying on it. They need a safetensors model whose experts are stored one by one.
+
+The result runs by itself in WeightSwarm: configuration and tokenizer travel inside. Other engines read it only if the source was already
+a GGUF file. For a file llama.cpp can run, convert the model to an F16 GGUF with llama.cpp's converter first, import that, and
+quantize it here.
+
+## 7. Using another engine on a stored model, and comparing engines
+
+```
+weightswarm mount mymodel /mnt/ws          # read-only FUSE directory; any engine can open the files in it
+llama-server -m /mnt/ws/model.gguf         # unmodified engine, verified bytes
+weightswarm export mymodel out/            # or write ordinary files
+weightswarm matrix --gguf model.gguf       # compare engines alone / fed by WeightSwarm / WeightSwarm's own engine
+```
+
+`matrix` and how to send results back: [`TESTING_GUIDE.md`](TESTING_GUIDE.md).

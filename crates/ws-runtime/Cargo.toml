@@ -7,23 +7,33 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+base64 = "0.22"
+blake3.workspace = true
 fancy-regex = "0.21.0"
 futures.workspace = true
 half = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 libm = "0.2"
+ring = "0.17"
 rayon = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
+unicode-segmentation = "1"
 tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time"] }
 ws-core.workspace = true
 ws-gpu.workspace = true
+ws-infer.workspace = true
+ws-kv.workspace = true
 ws-moe.workspace = true
 ws-provider.workspace = true
 ws-quant.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
+ws-workflow.workspace = true
 
 [features]
 testing = ["ws-core/testing"]

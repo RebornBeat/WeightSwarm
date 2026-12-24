@@ -1,0 +1,16 @@
+[package]
+name = "ws-bench"
+description = "Engine adapters and the matched benchmark matrix: standalone engines, engines fed by WeightSwarm, the native engine, and full optimization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq = "2"
+ws-telemetry.workspace = true
+ws-infer.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

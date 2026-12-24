@@ -1,0 +1,19 @@
+[package]
+name = "ws-mount"
+description = "Read-only FUSE view of a manifest: unmodified runtimes read model files that are verified on demand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fuser = { version = "0.15", default-features = false }
+libc = "0.2"
+tokio.workspace = true
+tracing.workspace = true
+ws-core.workspace = true
+ws-provider.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
+ws-store = { workspace = true, features = ["testing"] }

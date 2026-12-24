@@ -38,12 +38,15 @@ fn provider_for(
 fn cfg(layout: MoeLayout, ff: usize, shared: Option<usize>) -> Config {
     let layers = 4;
     let moe = Moe {
+        alias: Vec::new(),
         experts: 6,
         top_k: 2,
         norm_topk: true,
         expert_ff: ff,
         shared_ff: shared,
         shared_gated: shared.is_some(),
+        gate: Default::default(),
+        scale: 1.0,
         layout,
         layers: (0..layers).map(|i| i != 1).collect(),
     };
@@ -91,6 +94,7 @@ async fn every_hf_layout_loads_through_the_provider_exactly_like_the_in_memory_m
             &p,
             &c,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 2,
                 adapter: None,
@@ -164,6 +168,7 @@ async fn ggml_stacked_experts_load_f32_and_q8_0_by_byte_range() {
             &p,
             &c,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -213,6 +218,7 @@ async fn streamed_experts_read_only_what_the_router_picks_and_never_change_the_a
     let (c, set) = big_set();
     let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,
@@ -305,6 +311,7 @@ async fn read_ahead_fetches_the_next_layers_likely_experts() {
     let (c, set) = big_set();
     let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,
@@ -327,4 +334,255 @@ async fn read_ahead_fetches_the_next_layers_likely_experts() {
         e.prefetched(),
         e.loads()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low_precision_experts_take_less_room_and_the_influential_ones_stay_exact() {
+    use ws_runtime::loader::{LowExperts, load_streamed_approx};
+    use ws_runtime::model::ExpertSource;
+    let c = cfg(MoeLayout::Qwen, 32, None); // a width the 4-bit blocks divide
+    let set = random_tensors(&c, 7, Scheme::Hf);
+    let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
+    let opts = LoadOptions::default();
+    let exact = Arc::new(load_model(&p, &c, &opts).await.unwrap());
+    let all = exact.experts.as_ref().unwrap().resident_bytes() as u64;
+    let t = toks(200);
+    let run = |full_bytes: u64| {
+        let (p, c, opts, t) = (p.clone(), c.clone(), opts.clone(), t.clone());
+        async move {
+            let low = LowExperts {
+                format: ws_quant::Format::Q4_0,
+                full_bytes,
+            };
+            let (m, _l, e) = load_streamed_approx(&p, &c, &opts, 1 << 30, 1, 1 << 30, Some(low))
+                .await
+                .unwrap();
+            let e = e.unwrap();
+            let out = tokio::task::spawn_blocking(move || {
+                // twice: the first pass decides, the second uses the decision
+                logits(&m, &t);
+                logits(&m, &t)
+            })
+            .await
+            .unwrap();
+            (out, e.resident_bytes() as u64, e.at_full_precision())
+        }
+    };
+    let want = tokio::task::spawn_blocking({
+        let (m, t) = (exact.clone(), t.clone());
+        move || logits(&m, &t)
+    })
+    .await
+    .unwrap();
+    let err = |a: &Vec<Vec<f32>>| -> f64 {
+        a.iter()
+            .flatten()
+            .zip(want.iter().flatten())
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let (none, small, n0) = run(0).await;
+    let (some, mid, n1) = run(all / 3).await;
+    let (every, _, n2) = run(all * 2).await;
+    assert_eq!(n0, 0);
+    assert!(n1 > 0 && n1 < 18 && n2 > n1, "{n0} {n1} {n2}");
+    assert!(small * 5 < all, "4-bit experts take {small} of {all} bytes");
+    assert!(mid > small && mid < all, "{small} {mid} {all}");
+    assert!(err(&none) > 0.0);
+    assert!(err(&some) < err(&none), "{} vs {}", err(&some), err(&none));
+    assert!(
+        err(&every) < err(&none) * 1e-3,
+        "with room for all, all are exact: {}",
+        err(&every)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_session_starts_with_the_first_ones_knowledge() {
+    use ws_runtime::model::ExpertSource;
+    let (c, set) = big_set();
+    let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
+    let opts = LoadOptions::default();
+    let (m, _l, e) = load_streamed_moe(&p, &c, &opts, 1 << 30, 1, 1 << 30)
+        .await
+        .unwrap();
+    let t = toks(60);
+    tokio::task::spawn_blocking(move || logits(&m, &t))
+        .await
+        .unwrap();
+    let learned = e.unwrap().learned().unwrap();
+    let (_m, _l, e) = load_streamed_moe(&p, &c, &opts, 1 << 30, 1, 1 << 30)
+        .await
+        .unwrap();
+    let e = e.unwrap();
+    assert!(e.start_from(&learned));
+    let again = e.learned().unwrap();
+    for (a, b) in learned.usage.iter().zip(&again.usage) {
+        let top = |u: &Vec<f64>| {
+            let mut i: Vec<usize> = (0..u.len()).collect();
+            i.sort_by(|x, y| u[*y].total_cmp(&u[*x]));
+            i[0]
+        };
+        assert_eq!(top(a), top(b));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_experts_run_from_the_base_and_fetch_refinements_for_the_influential_ones() {
+    use ws_quant::Format;
+    use ws_runtime::model::ExpertSource;
+    let c = cfg(MoeLayout::Qwen, 32, None);
+    let set = random_tensors(&c, 7, Scheme::Hf);
+    let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
+    let exact = Arc::new(load_model(&p, &c, &LoadOptions::default()).await.unwrap());
+    // the artifact `quantize --format q4_0 --refine q4_0` writes: the other tensors as they are, experts in two parts
+    let mut outs = Vec::new();
+    for t in &p.manifest().tensors {
+        let v = p.read_tensor(&t.name, Default::default()).await.unwrap();
+        let raw = v.data.to_bytes().to_vec();
+        let mut push = |name: String, format, data: Vec<u8>| {
+            outs.push(ws_quant::gguf::OutTensor {
+                name,
+                shape: t.shape.clone(),
+                format,
+                data,
+            })
+        };
+        if t.name.contains(".experts.") {
+            let x: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let n = ws_moe::precision::NestedExpert::build(
+                &x,
+                t.shape[1] as usize,
+                Format::Q4_0,
+                Format::Q4_0,
+            );
+            push(t.name.clone(), Format::Q4_0, n.base.data.to_vec());
+            push(
+                t.name.clone() + ws_runtime::loader::REFINE,
+                Format::Q4_0,
+                n.refinement.data.to_vec(),
+            );
+        } else {
+            push(t.name.clone(), Format::F32, raw);
+        }
+    }
+    let mut file = Vec::new();
+    let layout = (
+        ws_core::format::LAYOUT.to_string(),
+        ws_quant::gguf::Meta::Str("row-major".into()),
+    );
+    ws_quant::gguf::write(&mut file, &[layout], &outs).unwrap();
+    let (_h2, nested) = store_with(file, "model.gguf");
+    assert!(ws_runtime::loader::is_nested(&nested, &c) && !ws_runtime::loader::is_nested(&p, &c));
+
+    let t = toks(200);
+    let twice = |m: Arc<ws_runtime::Model>| {
+        let t = t.clone();
+        tokio::task::spawn_blocking(move || {
+            logits(&m, &t);
+            logits(&m, &t)
+        })
+    };
+    let want = twice(exact).await.unwrap();
+    let err = |a: &[Vec<f32>]| -> f64 {
+        a.iter()
+            .flatten()
+            .zip(want.iter().flatten())
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let run = |budget: usize| {
+        let (nested, c, twice) = (nested.clone(), c.clone(), &twice);
+        async move {
+            let (m, _l, e) =
+                load_streamed_moe(&nested, &c, &LoadOptions::default(), 1 << 30, 1, budget)
+                    .await
+                    .unwrap();
+            let e = e.unwrap();
+            (
+                twice(Arc::new(m)).await.unwrap(),
+                e.at_full_precision(),
+                e.resident_bytes(),
+            )
+        }
+    };
+    let base: usize = outs
+        .iter()
+        .filter(|t| t.name.ends_with(ws_runtime::loader::REFINE))
+        .map(|t| t.data.len())
+        .sum();
+    let (few, n_few, _) = run(base).await;
+    let (all, n_all, held) = run(base * 4).await;
+    assert!(n_few > 0 && n_few < n_all, "{n_few} {n_all}");
+    assert!(
+        err(&all) * 3.0 < err(&few),
+        "{} against {}",
+        err(&all),
+        err(&few)
+    );
+    assert!(held > base && held <= 2 * base, "{held} of {base} twice");
+    // loaded whole, it uses every refinement
+    let whole = Arc::new(
+        load_model(&nested, &c, &LoadOptions::default())
+            .await
+            .unwrap(),
+    );
+    let whole = twice(whole).await.unwrap();
+    assert!(
+        err(&whole) <= err(&all) * 1.01,
+        "{} against {}",
+        err(&whole),
+        err(&all)
+    );
+}
+
+#[tokio::test]
+async fn left_out_experts_are_answered_by_their_stand_ins_in_memory_and_streamed() {
+    let mut c = cfg(MoeLayout::Mixtral, 24, None);
+    let mut set = random_tensors(&c, 8, Scheme::Hf);
+    // 4 stands in for 1 and 5: the model that holds copies of it says what is right
+    for gone in [1, 5] {
+        for i in 0..set.tensors.len() {
+            let name = set.tensors[i].0.clone();
+            let twin = name.replace(&format!(".experts.{gone}."), ".experts.4.");
+            if twin != name {
+                set.tensors[i].2 = set.get(&twin).to_vec();
+            }
+        }
+    }
+    let t = toks(24);
+    let want = logits(&set.model(None, 1), &t);
+    set.tensors
+        .retain(|(n, _, _)| !n.contains(".experts.1.") && !n.contains(".experts.5."));
+    let moe = c.arch.moe.as_mut().unwrap();
+    moe.alias = vec![vec![0, 4, 2, 3, 4, 4]; 4];
+    moe.alias[1].clear(); // the dense layer
+    let (_h, p) = store_with(set.safetensors("F32"), "model.safetensors");
+    let opts = LoadOptions {
+        prepack: false,
+        quantize: None,
+        threads: 1,
+        adapter: None,
+    };
+    let near = |got: &[Vec<f32>]| {
+        for (a, b) in want.iter().flatten().zip(got.iter().flatten()) {
+            assert!((a - b).abs() < 1e-4 * a.abs().max(1.0), "{a} {b}");
+        }
+    };
+    let resident = logits(&load_model(&p, &c, &opts).await.unwrap(), &t);
+    near(&resident);
+    let (m, _l, _e) = load_streamed_moe(&p, &c, &opts, 1 << 30, 1, 1 << 30)
+        .await
+        .unwrap();
+    let streamed = tokio::task::spawn_blocking(move || logits(&m, &toks(24)))
+        .await
+        .unwrap();
+    assert_eq!(resident, streamed);
 }

@@ -32,6 +32,13 @@ orphans and evicts unpinned objects over the budget; `pin`/`unpin` protect model
   reconstruction time, and the process's page faults and resident memory). It answers nothing else,
   reads at most 4 KiB of request, and times out slow clients. It is off unless you pass the flag; bind it to
   localhost or a private interface.
+- Upkeep: every `--upkeep-minutes` (default 10; 0 turns it off) the node audits part of the objects it knows, rebuilds lost fragments up to
+  `--repair-margin` percent beyond what decoding needs, asks holders to prove what they announced, and copies what is in demand.
+- `--share-measurements` (off by default) sends, every six hours, this machine's median decode speed and time to first token per stored model
+  with the kind of hardware, and how often each expert of its mixture models was used. Prompts, texts, file names and addresses are
+  never part of it. An aggregating node sees one vote per node under a pseudonym and publishes only medians of at least five.
+- `weightswarm invite create|check` makes and checks invitations; `node --credential FILE` presents one.
+- While an inference runs on the same store, the node slows its uploads.
 - `node` and `serve` shut down cleanly on SIGINT **and SIGTERM** (what systemd, Docker and Kubernetes send): the
   ledger and routing table are flushed, and `serve` stops accepting and lets in-flight requests finish.
 - `packaging/weightswarm-node.service` and `weightswarm-serve.service` are hardened systemd units.
@@ -40,6 +47,11 @@ orphans and evicts unpinned objects over the budget; `pin`/`unpin` protect model
 
     weightswarm publish <ref> --seed <peer> --k 4 --n 8 --replication 2 --sign key.json
     weightswarm pull <root-hex> --seed <peer> --trust <pubkey> --threshold 1 [--plan] [--manifest-only]
+
+`publish` refuses a model whose manifest does not name a licence known to allow redistribution, unless you add `--i-have-the-rights`. `--tier a|b|c`
+picks the erasure code. Before choosing one, try it: `weightswarm simulate --help`. In its default case (peers online 62 % of the time, 30 % leaving at once halfway), tier B
+(any 150 of 225) was readable only 66 % of the time and tier C (100 of 120) never; both need peers that are online about 95 % of the time.
+`weightswarm curate select|sign|verify` handles signed lists of what a swarm carries.
 
 `--threshold N` refuses a manifest unless N distinct trusted keys signed it. Generate keys with
 `weightswarm keygen`, sign with `sign`.
@@ -52,6 +64,41 @@ Hardening already in the server: a 10 s request read timeout, a 1 MiB body cap, 
 a slot semaphore (`503` + `Retry-After` when full), a cap of 256 simultaneous connections (excess get `503`
 at once), bounded `max_tokens`, graceful shutdown that lets running generations finish. Bind to loopback
 and put a TLS-terminating proxy in front for anything beyond the local machine — the server speaks plain HTTP.
+
+More than one thing at once:
+
+| option | effect |
+|---|---|
+| `--also REF` (repeatable), `--model-memory SIZE` | serve more models; the least valuable is released when memory runs out, the one that usually comes next is loaded ahead (`--no-prewarm`) |
+| `--adapter-as NAME=ADAPTER` | serve a LoRA adapter under its own model name |
+| `--workflow FILE` | say which model follows which, so that the next one is loaded from the first run on, and which stay loaded (below) |
+| `--compact-context` | when a chat outgrows the window, replace its oldest messages by notes instead of refusing it. Costs a few extra generations; what the notes leave out is lost to the model |
+| `--cascade SMALL,LARGE` | adds a model `auto`: the small one answers, the large one takes over when the small one is unsure (`--cascade-threshold`, `--cascade-check N`) |
+| `--kv-cache SIZE` | reuse finished context between requests that begin alike and have the same `cache_salt` (or `user`) |
+| `--kv-cache-disk SIZE` | let that context continue in files, readable by you only, deleted when the server ends |
+| `--kv-group IP:PORT --kv-peer IP:PORT --kv-group-key FILE` | fetch finished context from other servers of the same model on a private network. Everyone with the key can read the context of all members' users: only for machines that trust each other. Encrypted; public addresses are refused |
+| `--itl-target-ms`, `--ttft-target-ms` | keep running streams at this pace while prompts are processed |
+| `--speculative N` | guesses inside the shared batch; other kinds of drafting answer one request at a time |
+
+A workflow file names models as `--also` does:
+
+```json
+{"steps": [
+  {"model": "router", "keep": true, "seconds": 1, "next": ["coder", {"model": "search", "share": 0.25}]},
+  {"model": "coder",  "seconds": 20, "next": ["verifier"]},
+  {"model": "search", "seconds": 5,  "next": ["coder"]},
+  {"model": "verifier"}
+]}
+```
+
+`share` is how often that model follows (the rest is divided evenly), `seconds` how long the step usually takes, `keep` that the model is never
+unloaded. `serve` prints the loading time it expects with and without preparing. What is really asked for outweighs the file after a while, and
+nothing in use is unloaded for a guess.
+
+Clients that set no `cache_salt` share cached context, which can reveal by timing that someone else sent the same beginning.
+Give each user their own salt when that matters. LLaVA models accept pictures in messages (body limit then 32 MiB); addresses other than
+`data:` URLs are refused, so the server never fetches what a client names. Mamba models and text encoders are served too, the
+encoders only on `/v1/embeddings`.
 
 Scrape `GET /metrics/prometheus` (counters: requests, rejected_busy, prompt/reused-prefix/generated tokens; gauge
 `weightswarm_requests_in_flight`; histograms `weightswarm_queue_seconds`, `weightswarm_time_to_first_token_seconds`,
@@ -68,12 +115,12 @@ built in: use `logrotate` with `copytruncate`, or leave logs on stderr under sys
 
 ## Acceleration
 
-- `--int8-act` (env `WEIGHTSWARM_INT8_ACT`) multiplies Q8_0 and Q4_0 weights with activations rounded to int8 using AVX2
+- `--int8-act` (env `WEIGHTSWARM_INT8_ACT`; the default for `run`, `chat` and `serve`) multiplies Q8_0 and Q4_0 weights with activations rounded to int8 using AVX2
   integer dot products. It is faster (measured: decode +8 %, 512-token prefill +34 % on the reference 2-core machine) but
   not bit-identical to the default path: logits move by about 1 % on a trained model, and a long greedy generation can
-  diverge from the default's at a near-tie. Leave it off when you need results that match the float reference.
+  diverge at a near-tie. Use `--float-act` when you need results that match the float reference.
 
-- `--gpu` (or `WEIGHTSWARM_GPU=1`) runs matrix products on a GPU through wgpu (Vulkan, Metal, DX12) and prints the device it chose. It exits with an error rather than silently using the CPU when no device exists; `--gpu-software` accepts a CPU-emulated device (testing only, far slower than the CPU kernels), `--gpu-min N` sets the smallest matrix worth offloading. Everything except the matrix products (attention, KV cache, norms) stays on the CPU, and GPU results match the CPU to rounding error, not bit for bit. Only a software device has been tested; treat speed on real hardware as unmeasured.
+- `--gpu` (or `WEIGHTSWARM_GPU=1`) runs matrix products on a GPU through wgpu (Vulkan, Metal, DX12) and prints the device it chose. It exits with an error rather than silently using the CPU when no device exists; `--gpu-software` accepts a CPU-emulated device (testing only, far slower than the CPU kernels), `--gpu-min N` sets the smallest matrix worth offloading. Without `--gpu-resident`, everything except the matrix products stays on the CPU; with it, whole layers of plain gated Llama-style models run on the device, and GPU results match the CPU to rounding error, not bit for bit. Only a software device has been tested; treat speed on real hardware as unmeasured.
 - Weights of a model imported by link (the default) are read in place through a verified read-only memory mapping, so they are not copied into RAM and the OS can page them out. `WEIGHTSWARM_NO_MMAP=1` turns this off. Do not truncate or rewrite a model file while a process has it mapped.
 - `run`/`serve --lookahead [W,N,G]` adds exact lookahead decoding (an n-gram pool drawn from the prompt and the model's own output; output identical to plain decoding). It helps on repetitive text and cost nothing measurable otherwise on the tested CPU; a Jacobi chain (W > 0) was slower than plain here.
 

@@ -13,6 +13,7 @@ pub mod multigpu;
 pub mod perf;
 pub mod planner;
 pub mod profiles;
+pub mod thermal;
 pub mod topology;
 
 pub use hardware::{Device, DeviceKind, HardwareProfile};

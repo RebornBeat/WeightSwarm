@@ -1,8 +1,9 @@
 use ws_quant::formats::{BLOCK, Format, QuantMatrix, dequantize_row};
 use ws_quant::kquants::KMatrix;
 
-/// A persistent worker pool per thread count, so a matrix product costs a hand-off, not thread creation.
-fn pool(threads: usize) -> std::sync::Arc<rayon::ThreadPool> {
+/// The worker pool for `threads` threads, or fewer while [`crate::pace`] says so: a persistent one per thread count, so a matrix product costs a hand-off, not thread creation.
+pub(crate) fn pool(threads: usize) -> std::sync::Arc<rayon::ThreadPool> {
+    let threads = crate::pace::allowed(threads);
     static POOLS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rayon::ThreadPool>>>,
     > = std::sync::OnceLock::new();
@@ -21,6 +22,39 @@ fn pool(threads: usize) -> std::sync::Arc<rayon::ThreadPool> {
             )
         })
         .clone()
+}
+
+/// Applies an element-wise `f(a_chunk, b_chunk)` over two equally long slices on the matrix thread pool when the work is big
+/// enough to pay for the hand-off. Element-wise, so splitting changes no bit.
+pub(crate) fn par_elementwise(
+    threads: usize,
+    a: &mut [f32],
+    b: &[f32],
+    f: impl Fn(&mut [f32], &[f32]) + Sync,
+) {
+    assert_eq!(a.len(), b.len());
+    if threads <= 1 || a.len() < (1 << 15) {
+        return f(a, b);
+    }
+    let chunk = a.len().div_ceil(threads * 4).max(1024);
+    pool(threads).install(|| {
+        use rayon::prelude::*;
+        a.par_chunks_mut(chunk)
+            .zip(b.par_chunks(chunk))
+            .for_each(|(x, y)| f(x, y));
+    });
+}
+
+/// As [`par_elementwise`] for one slice.
+pub(crate) fn par_elementwise1(threads: usize, a: &mut [f32], f: impl Fn(&mut [f32]) + Sync) {
+    if threads <= 1 || a.len() < (1 << 15) {
+        return f(a);
+    }
+    let chunk = a.len().div_ceil(threads * 4).max(1024);
+    pool(threads).install(|| {
+        use rayon::prelude::*;
+        a.par_chunks_mut(chunk).for_each(&f);
+    });
 }
 
 fn widen_row(src: &[u16], brain: bool, out: &mut [f32]) {
@@ -44,8 +78,12 @@ pub enum Matrix {
         data: Vec<f32>,
     },
     Quant(QuantMatrix),
+    /// Q8_0 or Q4_0 rearranged for this CPU's int8 instructions; always takes quantized activations.
+    Packed(ws_quant::prepack::PackedMatrix),
     /// ggml K-quants (Q2_K … Q8_K), decoded block by block.
     K(KMatrix),
+    /// BitNet weights of -1, 0 and +1. Rounding the inputs is part of the model.
+    Bits(ws_quant::ternary::BitMatrix),
     /// 16-bit floats kept as stored (half the memory of `F32`), widened as they are used.
     Half {
         rows: usize,
@@ -65,6 +103,8 @@ pub enum Matrix {
         gpu: std::sync::Arc<ws_gpu::GpuMatrix>,
         cpu: Box<Matrix>,
     },
+    /// One of another layer's matrices, so that a variant of a model (an adapter) shares its base's weights.
+    Of(std::sync::Arc<crate::model::Layer>, crate::model::Role),
 }
 
 /// The device and size threshold used by [`Matrix::offload`].
@@ -153,26 +193,56 @@ impl Matrix {
         }
     }
 
+    /// The matrix this one stands for, when it is shared from another layer.
+    fn shared(&self) -> Option<&Matrix> {
+        match self {
+            Matrix::Of(l, s) => l.matrix(*s),
+            _ => None,
+        }
+    }
+
     pub fn rows(&self) -> usize {
+        if let Some(m) = self.shared() {
+            return m.rows();
+        }
         match self {
             Matrix::F32 { rows, .. } => *rows,
             Matrix::Quant(q) => q.rows,
+            Matrix::Packed(p) => p.rows,
             Matrix::K(k) => k.rows,
+            Matrix::Bits(b) => b.rows,
             Matrix::Half { rows, .. } => *rows,
             Matrix::Adapted { base, .. } => base.rows(),
             Matrix::Gpu { gpu, .. } => gpu.rows(),
+            Matrix::Of(..) => 0,
         }
     }
 
     pub fn cols(&self) -> usize {
+        if let Some(m) = self.shared() {
+            return m.cols();
+        }
         match self {
             Matrix::F32 { cols, .. } => *cols,
             Matrix::Quant(q) => q.cols,
+            Matrix::Packed(p) => p.cols,
             Matrix::K(k) => k.cols,
+            Matrix::Bits(b) => b.cols,
             Matrix::Half { cols, .. } => *cols,
             Matrix::Adapted { base, .. } => base.cols(),
             Matrix::Gpu { gpu, .. } => gpu.cols(),
+            Matrix::Of(..) => 0,
         }
+    }
+
+    /// Every weight as `f32`, row by row.
+    pub fn dense(&self) -> Vec<f32> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let mut out = vec![0.0; rows * cols];
+        for (i, r) in out.chunks_exact_mut(cols.max(1)).enumerate() {
+            self.row(i, r);
+        }
+        out
     }
 
     /// Resident bytes.
@@ -180,21 +250,29 @@ impl Matrix {
         match self {
             Matrix::F32 { data, .. } => data.len() * 4,
             Matrix::Quant(q) => q.data.len(),
+            Matrix::Packed(p) => p.bytes(),
             Matrix::K(k) => k.data.len(),
+            Matrix::Bits(b) => b.bytes(),
             Matrix::Half { data, .. } => data.len() * 2,
             Matrix::Adapted { base, lora } => base.bytes() + lora.bytes(),
             Matrix::Gpu { cpu, .. } => cpu.bytes(),
+            // counted where it lives
+            Matrix::Of(..) => 0,
         }
     }
 
     /// Dequantizes row `i` into `out`.
     pub fn row(&self, i: usize, out: &mut [f32]) {
+        if let Some(m) = self.shared() {
+            return m.row(i, out);
+        }
         match self {
             Matrix::F32 { cols, data, .. } => out.copy_from_slice(&data[i * cols..(i + 1) * cols]),
             Matrix::Quant(q) => {
                 let rb = q.format.row_bytes(q.cols);
                 dequantize_row(q.format, &q.data[i * rb..(i + 1) * rb], out);
             }
+            Matrix::Packed(p) => p.row(i, out),
             Matrix::Adapted { base, lora } => {
                 base.row(i, out);
                 // row i of scale·B·A = scale · Σ_k B[i,k]·A[k,:]
@@ -206,6 +284,7 @@ impl Matrix {
                 }
             }
             Matrix::K(k) => k.dequantize_row(i, out),
+            Matrix::Bits(b) => b.row(i, out),
             Matrix::Half {
                 cols, data, brain, ..
             } => out
@@ -213,6 +292,18 @@ impl Matrix {
                 .zip(&data[i * cols..(i + 1) * cols])
                 .for_each(|(o, b)| *o = widen(*b, *brain)),
             Matrix::Gpu { cpu, .. } => cpu.row(i, out),
+            Matrix::Of(..) => unreachable!("a shared matrix names one its layer has"),
+        }
+    }
+
+    /// The device copy of this matrix, when it has one.
+    pub fn device_matrix(&self) -> Option<&std::sync::Arc<ws_gpu::GpuMatrix>> {
+        if let Some(m) = self.shared() {
+            return m.device_matrix();
+        }
+        match self {
+            Matrix::Gpu { gpu, .. } => Some(gpu),
+            _ => None,
         }
     }
 
@@ -225,8 +316,10 @@ impl Matrix {
             return self;
         };
         let (rows, cols) = (self.rows(), self.cols());
-        if matches!(self, Matrix::Adapted { .. } | Matrix::Gpu { .. })
-            || rows * cols < set.min_elems
+        if matches!(
+            self,
+            Matrix::Adapted { .. } | Matrix::Gpu { .. } | Matrix::Of(..)
+        ) || rows * cols < set.min_elems
         {
             return self;
         }
@@ -244,7 +337,16 @@ impl Matrix {
                 },
             ),
             Matrix::Quant(q) if q.format == Format::Q8_0 => {
-                ws_gpu::GpuMatrix::upload(&set.gpu, rows, cols, ws_gpu::Weights::Q8_0(&q.data))
+                // a pruned matrix takes less memory and half the work in its own form
+                let sparse = ws_gpu::pack_sparse(&q.data);
+                let weights = match &sparse {
+                    Some(s) => ws_gpu::Weights::Sparse(s),
+                    None => ws_gpu::Weights::Q8_0(&q.data),
+                };
+                ws_gpu::GpuMatrix::upload(&set.gpu, rows, cols, weights)
+            }
+            Matrix::Bits(b) => {
+                ws_gpu::GpuMatrix::upload(&set.gpu, rows, cols, ws_gpu::Weights::Ternary(b.codes()))
             }
             Matrix::Quant(q) if q.format == Format::Q4_0 => {
                 ws_gpu::GpuMatrix::upload(&set.gpu, rows, cols, ws_gpu::Weights::Q4_0(&q.data))
@@ -273,13 +375,28 @@ impl Matrix {
         let Matrix::Gpu { gpu, cpu } = self else {
             unreachable!()
         };
-        if let Err(e) = gpu.matmul(xs, batch, ys) {
+        let done = match &**cpu {
+            // the device sums whole numbers; rounding the inputs and scaling the sums happen here
+            Matrix::Bits(b) => {
+                let (whole, worth) = b.round_inputs(xs);
+                gpu.matmul(&whole, batch, ys).inspect(|()| {
+                    for (y, w) in ys.chunks_exact_mut(b.rows).zip(worth) {
+                        y.iter_mut().for_each(|y| *y *= w);
+                    }
+                })
+            }
+            _ => gpu.matmul(xs, batch, ys),
+        };
+        if let Err(e) = done {
             tracing::warn!("GPU matmul failed ({e}); using the CPU for this product");
             cpu.matmul(xs, batch, ys, threads);
         }
     }
 
     fn rows_into(&self, x: &[f32], first: usize, out: &mut [f32]) {
+        if let Some(m) = self.shared() {
+            return m.rows_into(x, first, out);
+        }
         match self {
             Matrix::F32 { cols, data, .. } => {
                 for (r, o) in out.iter_mut().enumerate() {
@@ -287,8 +404,14 @@ impl Matrix {
                 }
             }
             Matrix::Quant(q) => q.matvec_rows(x, first, out),
+            Matrix::Packed(p) => {
+                let acts = ws_quant::int8::quantize_batch(x, p.cols, 1);
+                p.matmul_rows(&acts, first, out.len(), out)
+            }
             Matrix::K(k) => k.matmul_rows(x, 1, first, out.len(), out),
+            Matrix::Bits(b) => b.matmul_rows(x, 1, first, out.len(), out),
             Matrix::Gpu { cpu, .. } => cpu.rows_into(x, first, out),
+            Matrix::Of(..) => unreachable!("a shared matrix names one its layer has"),
             Matrix::Adapted { base, lora } => {
                 base.rows_into(x, first, out);
                 let mut t = vec![0.0f32; lora.rank];
@@ -312,6 +435,9 @@ impl Matrix {
     }
 
     fn matmul_rows(&self, xs: &[f32], batch: usize, first: usize, n: usize, out: &mut [f32]) {
+        if let Some(m) = self.shared() {
+            return m.matmul_rows(xs, batch, first, n, out);
+        }
         match self {
             Matrix::F32 { cols, data, .. } => {
                 for r in 0..n {
@@ -325,8 +451,14 @@ impl Matrix {
                 }
             }
             Matrix::Quant(q) => q.matmul_rows(xs, batch, first, n, out),
+            Matrix::Packed(p) => {
+                let acts = ws_quant::int8::quantize_batch(xs, p.cols, batch);
+                p.matmul_rows(&acts, first, n, out)
+            }
             Matrix::K(k) => k.matmul_rows(xs, batch, first, n, out),
+            Matrix::Bits(b) => b.matmul_rows(xs, batch, first, n, out),
             Matrix::Gpu { cpu, .. } => cpu.matmul_rows(xs, batch, first, n, out),
+            Matrix::Of(..) => unreachable!("a shared matrix names one its layer has"),
             Matrix::Adapted { base, lora } => {
                 base.matmul_rows(xs, batch, first, n, out);
                 let mut t = vec![0.0f32; lora.rank];
@@ -362,6 +494,152 @@ impl Matrix {
     /// once for the whole batch. Each output is bit-identical to what
     /// [`matvec`](Self::matvec) gives for that input alone.
     pub fn matmul(&self, xs: &[f32], batch: usize, ys: &mut [f32], threads: usize) {
+        if let Some(m) = self.shared() {
+            return m.matmul(xs, batch, ys, threads);
+        }
+        self.matmul_pre(xs, batch, None, ys, threads)
+    }
+
+    /// The int8 inputs for products with `self`, quantized once (in parallel across the batch) so several matrices that read the
+    /// same input (query/key/value, gate/up) and every thread splitting the rows can share them. `None` when this matrix does
+    /// not take the int8 path.
+    pub fn quantize_inputs(
+        &self,
+        xs: &[f32],
+        batch: usize,
+        threads: usize,
+    ) -> Option<Vec<ws_quant::int8::QuantizedActs>> {
+        let cols = self.int8_cols()?;
+        Some(if threads > 1 && batch >= 8 {
+            pool(threads).install(|| {
+                use rayon::prelude::*;
+                (0..batch)
+                    .into_par_iter()
+                    .map(|b| ws_quant::int8::quantize_acts(&xs[b * cols..(b + 1) * cols]))
+                    .collect()
+            })
+        } else {
+            ws_quant::int8::quantize_batch(xs, cols, batch)
+        })
+    }
+
+    /// Several matrices applied to the same inputs (`outs[i] = mats[i] · xs`), quantizing the inputs once for all of them.
+    /// Each output is bit-identical to calling [`matmul`](Self::matmul) on that matrix alone.
+    pub fn matmul_shared(
+        mats: &[&Matrix],
+        xs: &[f32],
+        batch: usize,
+        outs: &mut [&mut [f32]],
+        threads: usize,
+    ) {
+        assert_eq!(mats.len(), outs.len());
+        let resolved: Vec<&Matrix> = mats.iter().map(|m| m.shared().unwrap_or(m)).collect();
+        let mats = &resolved[..];
+        // A single input (decode): one parallel region for the whole group instead of one per matrix.
+        let plain = |m: &&Matrix| !matches!(m, Matrix::Gpu { .. } | Matrix::Adapted { .. });
+        if batch == 1
+            && threads > 1
+            && mats.iter().all(plain)
+            && mats.iter().map(|m| m.rows() * m.cols()).sum::<usize>() >= (1 << 18)
+        {
+            let cols = mats[0].cols();
+            assert!(mats.iter().all(|m| m.cols() == cols));
+            assert_eq!(xs.len(), cols);
+            let acts = mats[0].quantize_inputs(xs, 1, 1);
+            let mut tasks: Vec<(&Matrix, usize, &mut [f32])> = Vec::new();
+            for (m, out) in mats.iter().zip(outs.iter_mut()) {
+                assert_eq!(out.len(), m.rows());
+                // several chunks per thread, handed out dynamically, so a slow core or a busy neighbour does not stall the rest
+                let chunk = out.len().div_ceil(threads * 4).next_multiple_of(16);
+                for (i, c) in out.chunks_mut(chunk).enumerate() {
+                    tasks.push((m, i * chunk, c));
+                }
+            }
+            pool(threads).install(|| {
+                use rayon::prelude::*;
+                tasks
+                    .into_par_iter()
+                    .for_each(|(m, first, out)| match &acts {
+                        Some(a) if m.int8_cols().is_some() => {
+                            m.rows_from_acts(a, first, out.len(), out)
+                        }
+                        _ => m.rows_into(xs, first, out),
+                    });
+            });
+            return;
+        }
+        let acts = mats
+            .first()
+            .and_then(|m| m.quantize_inputs(xs, batch, threads));
+        for (m, out) in mats.iter().zip(outs.iter_mut()) {
+            // matrices of one group may differ in format (e.g. a K-quant next to a Q8_0): each takes its own path
+            let own = if acts.is_some() && m.int8_cols() == mats[0].int8_cols() {
+                acts.as_deref()
+            } else {
+                None
+            };
+            m.matmul_pre(xs, batch, own, out, threads);
+        }
+    }
+
+    /// The width of this matrix when its products take int8 activations.
+    fn int8_cols(&self) -> Option<usize> {
+        match self.shared().unwrap_or(self) {
+            Matrix::Quant(q) if q.uses_int8() => Some(q.cols),
+            Matrix::Packed(p) => Some(p.cols),
+            _ => None,
+        }
+    }
+
+    /// Rows `first .. first + n` applied to inputs from [`quantize_inputs`](Self::quantize_inputs). Only for matrices with
+    /// [`int8_cols`](Self::int8_cols).
+    fn rows_from_acts(
+        &self,
+        acts: &[ws_quant::int8::QuantizedActs],
+        first: usize,
+        n: usize,
+        out: &mut [f32],
+    ) {
+        match self.shared().unwrap_or(self) {
+            Matrix::Quant(q) => q.matmul_rows_acts(acts, first, n, out),
+            Matrix::Packed(p) => p.matmul_rows(acts, first, n, out),
+            _ => unreachable!("checked by `int8_cols`"),
+        }
+    }
+
+    /// Rearranges a Q8_0 or Q4_0 matrix for this CPU's int8 kernels, when that pays and the int8 path is on. The weights are
+    /// copied: a matrix that was a view of a mapped file becomes ordinary memory.
+    pub fn prepack(&mut self) {
+        if let Matrix::Quant(q) = self
+            && q.uses_int8()
+            && ws_quant::prepack::worthwhile()
+            && let Some(p) = ws_quant::prepack::PackedMatrix::new(q)
+        {
+            *self = Matrix::Packed(p);
+        } else if let Matrix::Adapted { base, .. } = self {
+            base.prepack();
+        }
+    }
+
+    /// [`prepack`](Self::prepack) for many matrices, on the thread pool.
+    pub fn prepack_all(mats: Vec<&mut Matrix>, threads: usize) {
+        pool(threads.max(1)).install(|| {
+            use rayon::prelude::*;
+            mats.into_par_iter().for_each(Matrix::prepack);
+        });
+    }
+
+    fn matmul_pre(
+        &self,
+        xs: &[f32],
+        batch: usize,
+        pre: Option<&[ws_quant::int8::QuantizedActs]>,
+        ys: &mut [f32],
+        threads: usize,
+    ) {
+        if let Some(m) = self.shared() {
+            return m.matmul_pre(xs, batch, pre, ys, threads);
+        }
         let (rows, cols) = (self.rows(), self.cols());
         assert_eq!(xs.len(), batch * cols);
         assert_eq!(ys.len(), batch * rows);
@@ -371,10 +649,25 @@ impl Matrix {
         if batch == 1 {
             return self.matvec(xs, ys, threads);
         }
+        // quantize the inputs once for every thread (each used to quantize the whole batch itself)
+        let own;
+        let acts = match pre {
+            Some(a) => Some(a),
+            None if threads > 1 && batch > 1 => {
+                own = self.quantize_inputs(xs, batch, threads);
+                own.as_deref()
+            }
+            None => None,
+        };
+        let rows_of = |first: usize, n: usize, out: &mut [f32]| match acts {
+            Some(a) if self.int8_cols().is_some() => self.rows_from_acts(a, first, n, out),
+            _ => self.matmul_rows(xs, batch, first, n, out),
+        };
         if threads <= 1 || rows * cols * batch.min(4) < (1 << 18) {
-            return self.matmul_rows(xs, batch, 0, rows, ys);
+            return rows_of(0, rows, ys);
         }
-        let per = rows.div_ceil(threads);
+        // whole groups of packed rows, so no group is computed twice
+        let per = rows.div_ceil(threads).next_multiple_of(16);
         let parts: Vec<(usize, Vec<f32>)> = pool(threads).install(|| {
             use rayon::prelude::*;
             (0..rows)
@@ -384,7 +677,7 @@ impl Matrix {
                 .map(|first| {
                     let n = per.min(rows - first);
                     let mut local = vec![0.0f32; batch * n];
-                    self.matmul_rows(xs, batch, first, n, &mut local);
+                    rows_of(first, n, &mut local);
                     (first, local)
                 })
                 .collect()
@@ -400,6 +693,9 @@ impl Matrix {
 
     /// `y = W·x`, split across `threads` when the matrix is big enough to pay for it.
     pub fn matvec(&self, x: &[f32], y: &mut [f32], threads: usize) {
+        if let Some(m) = self.shared() {
+            return m.matvec(x, y, threads);
+        }
         assert_eq!(x.len(), self.cols());
         assert_eq!(y.len(), self.rows());
         if matches!(self, Matrix::Gpu { .. }) {
@@ -410,12 +706,17 @@ impl Matrix {
             self.rows_into(x, 0, y);
             return;
         }
-        let per = y.len().div_ceil(threads);
+        // several chunks per thread, handed out dynamically (see `matmul_shared`); the input is quantized once for all of them
+        let per = y.len().div_ceil(threads * 4).next_multiple_of(16);
+        let acts = self.quantize_inputs(x, 1, 1);
         pool(threads).install(|| {
             use rayon::prelude::*;
             y.par_chunks_mut(per)
                 .enumerate()
-                .for_each(|(i, chunk)| self.rows_into(x, i * per, chunk));
+                .for_each(|(i, chunk)| match &acts {
+                    Some(a) => self.rows_from_acts(a, i * per, chunk.len(), chunk),
+                    _ => self.rows_into(x, i * per, chunk),
+                });
         });
     }
 }

@@ -7,6 +7,6 @@ pub mod scheduler;
 pub use provider::{
     ExportReport, MappedTensor, PrefetchHandle, PrefetchReport, ProviderConfig, ProviderStats,
     ReadOptions, Residency, ResidencyState, Segments, SourceStats, TensorView, VerifyReport,
-    WeightProvider,
+    WeightProvider, set_default_compressed_ram,
 };
 pub use scheduler::{Lane, Scheduler, SchedulerStats};

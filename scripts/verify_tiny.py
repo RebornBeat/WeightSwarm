@@ -19,6 +19,8 @@ ap.add_argument("repo")
 ap.add_argument("--weightswarm", default="target/release/weightswarm")
 ap.add_argument("--tolerance", type=float, default=0.001)
 ap.add_argument("--revision", default=None)
+ap.add_argument("--relative", type=float, default=2e-4, help="largest difference as a share of the logits' spread")
+ap.add_argument("--import-from", help="WeightSwarm reads this directory instead (the same weights in another storage format)")
 a = ap.parse_args()
 
 import torch
@@ -40,7 +42,7 @@ try:
     home = os.path.join(work, "home")
     ws = [a.weightswarm, "--home", home]
     run = lambda *x: subprocess.run(ws + list(x), capture_output=True, text=True)
-    imp = run("import", d, "--name", "m", "--revision", "r1")
+    imp = run("import", a.import_from or d, "--name", "m", "--revision", "r1")
     if imp.returncode:
         sys.exit(f"{a.repo}: import failed: {imp.stderr.strip()}")
     window = getattr(cfg, "sliding_window", None) or getattr(getattr(cfg, "text_config", cfg), "sliding_window", None) or 0
@@ -52,7 +54,7 @@ try:
             lg = model(torch.tensor([ids])).logits[0, -1]
         top = lg.topk(10)
         spread = float(lg.max() - lg.min())
-        tol = max(1e-6, min(a.tolerance, 2e-4 * spread))  # relative: random weights give small logits
+        tol = max(1e-6, min(a.tolerance, a.relative * spread))  # relative: random weights give small logits
         exp = os.path.join(work, "e.json")
         json.dump({"top": [[int(i), float(v)] for v, i in zip(top.values, top.indices)]}, open(exp, "w"))
         r = run("check", "m", "--tokens", ",".join(map(str, ids)), "--expect", exp, "--tolerance", str(tol), "--heads", str(getattr(cfg, "num_attention_heads", 0) or 1))

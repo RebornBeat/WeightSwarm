@@ -160,6 +160,7 @@ async fn an_adapter_changes_the_model_exactly_as_merging_its_update_would() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -171,6 +172,7 @@ async fn an_adapter_changes_the_model_exactly_as_merging_its_update_would() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 2,
             adapter: Some(Arc::new(adapter)),
@@ -215,6 +217,7 @@ async fn adapters_work_over_quantized_and_streamed_bases() {
     let toks = [5u32, 6, 7, 8];
     // quantized base: still close to the unquantized adapted model
     let opts = |q| LoadOptions {
+        prepack: false,
         quantize: q,
         threads: 1,
         adapter: Some(adapter.clone()),
@@ -267,6 +270,7 @@ async fn a_mismatched_or_malformed_adapter_is_refused_with_a_reason() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: Some(ad),
@@ -300,6 +304,7 @@ async fn a_mismatched_or_malformed_adapter_is_refused_with_a_reason() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: Some(ad),
@@ -348,6 +353,7 @@ async fn merging_on_load_gives_the_same_model_without_the_per_token_cost() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: Some(Arc::new(adapter.clone())),
@@ -359,6 +365,7 @@ async fn merging_on_load_gives_the_same_model_without_the_per_token_cost() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: Some(Arc::new(adapter.clone().merged())),
@@ -370,6 +377,7 @@ async fn merging_on_load_gives_the_same_model_without_the_per_token_cost() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -398,6 +406,7 @@ async fn merging_on_load_gives_the_same_model_without_the_per_token_cost() {
         &base,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: Some(Format::Q8_0),
             threads: 1,
             adapter: Some(Arc::new(adapter.merged())),

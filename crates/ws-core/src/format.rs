@@ -286,6 +286,12 @@ fn scalar_size(t: u32) -> Option<u64> {
     })
 }
 
+/// Metadata key, set to `"row-major"`, of GGUF files that keep a Hugging Face checkpoint's tensor names (`quantize` writes
+/// them): their shapes are listed the way safetensors lists them, slowest dimension first.
+pub const LAYOUT: &str = "weightswarm.layout";
+/// Start of the metadata keys that hold the text files of the original checkpoint (`…config.json`, `…tokenizer.json`).
+pub const EMBEDDED_FILE: &str = "weightswarm.file.";
+
 const MAX_KEPT_STRING: usize = 512;
 const MAX_KEPT_ENTRIES: usize = 256;
 
@@ -402,6 +408,11 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
         }
     }
 
+    let row_major = parsed
+        .metadata
+        .get(LAYOUT)
+        .is_some_and(|l| l == "row-major");
+
     struct Info {
         name: String,
         dims: Vec<u64>,
@@ -418,6 +429,9 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
             dims.push(r.u64()?);
+        }
+        if row_major {
+            dims.reverse();
         }
         let ty = r.u32()?;
         let off = r.u64()?;
@@ -499,6 +513,41 @@ pub fn parse_gguf<R: Read>(r: R, size: u64, path: &str) -> Result<ParsedFile> {
 
 /// Synthetic file writers for tests (also exported with the `testing` feature
 /// so dependent crates can build fixtures).
+/// One tensor to write with [`safetensors`].
+pub struct StTensor<'a> {
+    pub name: &'a str,
+    pub dtype: &'a str,
+    pub shape: Vec<u64>,
+    pub data: Vec<u8>,
+}
+
+/// The bytes of a safetensors file.
+pub fn safetensors(tensors: &[StTensor<'_>], metadata: &[(&str, &str)]) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let m: serde_json::Map<String, serde_json::Value> = metadata
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+            .collect();
+        header.insert("__metadata__".into(), m.into());
+    }
+    let mut off = 0u64;
+    for t in tensors {
+        header.insert(
+            t.name.into(),
+            serde_json::json!({"dtype": t.dtype, "shape": t.shape, "data_offsets": [off, off + t.data.len() as u64]}),
+        );
+        off += t.data.len() as u64;
+    }
+    let hjson = serde_json::to_vec(&header).unwrap();
+    let mut out = (hjson.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&hjson);
+    for t in tensors {
+        out.extend_from_slice(&t.data);
+    }
+    out
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use std::collections::BTreeMap;
@@ -516,38 +565,7 @@ pub mod testing {
         out
     }
 
-    pub struct StTensor<'a> {
-        pub name: &'a str,
-        pub dtype: &'a str,
-        pub shape: Vec<u64>,
-        pub data: Vec<u8>,
-    }
-
-    pub fn safetensors(tensors: &[StTensor<'_>], metadata: &[(&str, &str)]) -> Vec<u8> {
-        let mut header = serde_json::Map::new();
-        if !metadata.is_empty() {
-            let m: serde_json::Map<String, serde_json::Value> = metadata
-                .iter()
-                .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
-                .collect();
-            header.insert("__metadata__".into(), m.into());
-        }
-        let mut off = 0u64;
-        for t in tensors {
-            header.insert(
-                t.name.into(),
-                serde_json::json!({"dtype": t.dtype, "shape": t.shape, "data_offsets": [off, off + t.data.len() as u64]}),
-            );
-            off += t.data.len() as u64;
-        }
-        let hjson = serde_json::to_vec(&header).unwrap();
-        let mut out = (hjson.len() as u64).to_le_bytes().to_vec();
-        out.extend_from_slice(&hjson);
-        for t in tensors {
-            out.extend_from_slice(&t.data);
-        }
-        out
-    }
+    pub use super::{StTensor, safetensors};
 
     pub struct GgufTensor<'a> {
         pub name: &'a str,

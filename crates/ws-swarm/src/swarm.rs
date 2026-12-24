@@ -79,11 +79,145 @@ pub struct Swarm {
     fetch_cfg: FetchConfig,
     credential: Option<Credential>,
     provider_ttl: u32,
+    /// Which nodes answered lately.
+    pub(crate) reachable:
+        std::sync::Mutex<std::collections::HashMap<ws_net::NodeId, (std::time::Instant, bool)>>,
     telemetry_enabled: bool,
     routing_path: std::path::PathBuf,
 }
 
+/// What a node does for the network on its own, besides answering requests.
+#[derive(Clone, Copy, Debug)]
+pub struct Upkeep {
+    pub every: std::time::Duration,
+    /// Chunks audited per round. Rounds walk through everything the node knows a commitment for.
+    pub audit: usize,
+    /// Fragments beyond the `k` needed that an object should keep; fewer triggers a repair. In percent of `k`
+    /// (README §15.5 asks for 20).
+    pub margin_percent: u32,
+    /// Holders asked to prove that they still have what they announced, per round.
+    pub challenges: usize,
+    /// Most-requested chunks to spread further, once asked for `hot_demand` times.
+    pub hot: usize,
+    pub hot_demand: u64,
+    pub hot_replicas: usize,
+    /// Peers whose availability summaries are refreshed.
+    pub summaries: usize,
+}
+
+impl Default for Upkeep {
+    fn default() -> Self {
+        Upkeep {
+            every: std::time::Duration::from_secs(600),
+            audit: 64,
+            margin_percent: 20,
+            challenges: 4,
+            hot: 32,
+            hot_demand: 8,
+            hot_replicas: 4,
+            summaries: 16,
+        }
+    }
+}
+
+/// What one round of [`Swarm::upkeep_once`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpkeepReport {
+    pub summaries: usize,
+    pub audited: usize,
+    pub healthy: usize,
+    pub repaired_chunks: usize,
+    pub fragments_placed: usize,
+    pub unrecoverable: usize,
+    pub challenged: usize,
+    pub failed_challenges: usize,
+    pub hot_copies: usize,
+}
+
 impl Swarm {
+    /// One round of upkeep: refresh summaries, audit and repair the next slice of known objects, challenge some
+    /// holders, spread what is in demand. `cursor` says where in the list of objects to continue and is advanced.
+    pub async fn upkeep_once(&self, u: &Upkeep, cursor: &mut usize) -> UpkeepReport {
+        let mut rep = UpkeepReport {
+            summaries: self.exchange_summaries(u.summaries).await,
+            ..Default::default()
+        };
+        let known = self.commitments.chunks();
+        let n = u.audit.min(known.len());
+        let slice: Vec<ObjectId> = (0..n).map(|i| known[(*cursor + i) % known.len()]).collect();
+        if !known.is_empty() {
+            *cursor = (*cursor + n) % known.len();
+        }
+        for chunk in &slice {
+            let Some(c) = self.commitments.get(chunk) else {
+                continue;
+            };
+            let margin = (i64::from(c.params.k) * i64::from(u.margin_percent)).div_euclid(100);
+            // a code with less redundancy than the target cannot reach it: ask for all it has
+            let margin = margin.min(i64::from(c.params.n) - i64::from(c.params.k));
+            let r = self.repair(std::slice::from_ref(chunk), margin).await;
+            rep.audited += r.audited;
+            rep.healthy += r.healthy;
+            rep.repaired_chunks += r.repaired_chunks;
+            rep.fragments_placed += r.fragments_placed;
+            rep.unrecoverable += r.unrecoverable.len();
+        }
+        for chunk in slice.iter().take(u.challenges) {
+            if let Some((_, ok)) = self.challenge_a_provider(chunk).await {
+                rep.challenged += 1;
+                rep.failed_challenges += usize::from(!ok);
+            }
+        }
+        rep.hot_copies = self
+            .replicate_hot(u.hot, u.hot_demand, u.hot_replicas)
+            .await;
+        rep
+    }
+
+    /// Runs [`Self::upkeep_once`] until the task is dropped. Nodes start at different times and places in the list, so
+    /// they do not all look at the same object; a repair that two nodes start at once places the same fragments twice at
+    /// worst.
+    pub fn start_upkeep(self: &Arc<Self>, u: Upkeep) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let id = this.node.id().0;
+            let seed = u64::from_le_bytes(id[..8].try_into().expect("8 bytes"));
+            let mut cursor = (seed % (1 << 20)) as usize;
+            let jitter = u.every.mul_f64((seed % 1000) as f64 / 1000.0);
+            tokio::time::sleep(jitter).await;
+            loop {
+                let started = std::time::Instant::now();
+                let rep = this.upkeep_once(&u, &mut cursor).await;
+                if rep.repaired_chunks + rep.unrecoverable + rep.hot_copies + rep.failed_challenges
+                    > 0
+                {
+                    tracing::info!(?rep, "upkeep");
+                } else {
+                    tracing::debug!(?rep, "upkeep");
+                }
+                tokio::time::sleep(u.every.saturating_sub(started.elapsed())).await;
+            }
+        })
+    }
+
+    /// Throttles seeding while an inference runs on this machine, as told by the marks inference processes leave in the
+    /// store ([`ws_store::activity`]).
+    pub fn watch_inference(self: &Arc<Self>, home: std::path::PathBuf) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut was = false;
+            loop {
+                let now = ws_store::activity::inference_running(&home);
+                if now != was {
+                    this.set_inference_active(now);
+                    tracing::debug!(active = now, "local inference");
+                    was = now;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        })
+    }
+
     pub async fn start(identity: Identity, mut cfg: SwarmConfig) -> Result<Arc<Swarm>> {
         let store = ObjectStore::open(&cfg.home)?;
         let frags = FragmentStore::open(&cfg.home)?;
@@ -149,6 +283,7 @@ impl Swarm {
             fetch_cfg: cfg.fetch,
             credential: cfg.credential,
             provider_ttl: cfg.provider_ttl,
+            reachable: Default::default(),
             telemetry_enabled: cfg.telemetry_enabled,
             routing_path: cfg.home.join("routing.bin"),
         }))
@@ -224,6 +359,7 @@ impl Swarm {
                     self.fetch_cfg.clone(),
                 )
                 .with_summaries(self.summaries.clone())
+                .with_fragments(self.frags.clone())
                 .with_stats(self.fetch_stats.clone()),
             ));
         }
@@ -236,6 +372,7 @@ impl Swarm {
                 self.fetch_cfg.clone(),
             )
             .with_summaries(self.summaries.clone())
+            .with_fragments(self.frags.clone())
             .with_stats(self.fetch_stats.clone()),
         ));
         v
@@ -618,7 +755,10 @@ impl Swarm {
     /// The nodes that aggregate measurements for a profile key: the DHT
     /// neighbourhood of the key's hash, so every participant agrees on them.
     async fn aggregators(&self, key: &ws_telemetry::ProfileKey) -> Vec<Contact> {
-        let target = ObjectId::of(key.id().as_bytes());
+        self.aggregators_at(ObjectId::of(key.id().as_bytes())).await
+    }
+
+    async fn aggregators_at(&self, target: ObjectId) -> Vec<Contact> {
         self.dht
             .lookup_nodes(&self.node, *target.as_bytes(), &LookupOptions { paths: 1 })
             .await
@@ -717,6 +857,62 @@ impl Swarm {
                 })
             {
                 best = Some(p);
+            }
+        }
+        Ok(best)
+    }
+
+    fn usage_key(model: &ObjectId) -> ObjectId {
+        ObjectId::of(&[b"expert usage ".as_slice(), model.as_bytes()].concat())
+    }
+
+    fn telemetry_on(&self) -> Result<()> {
+        if self.telemetry_enabled {
+            Ok(())
+        } else {
+            Err(Error::Store(
+                "telemetry is disabled (strict privacy mode)".into(),
+            ))
+        }
+    }
+
+    /// Contributes how often the experts of `model` are used here. Returns how many aggregators took it.
+    pub async fn submit_usage(
+        &self,
+        model: &ObjectId,
+        usage: ws_telemetry::Usage,
+    ) -> Result<usize> {
+        self.telemetry_on()?;
+        let mut ok = 0;
+        for a in self.aggregators_at(Self::usage_key(model)).await {
+            let q = Request::SubmitUsage {
+                model: *model,
+                usage: usage.clone(),
+            };
+            if a.id != self.node.id() && matches!(self.node.request(&a, &q).await, Ok(Response::Ok))
+            {
+                ok += 1;
+            }
+        }
+        Ok(ok)
+    }
+
+    /// How often the experts of `model` are typically used, from the aggregator with the most reporters.
+    pub async fn fetch_usage(
+        &self,
+        model: &ObjectId,
+    ) -> Result<Option<(u32, ws_telemetry::Usage)>> {
+        self.telemetry_on()?;
+        let mut best: Option<(u32, ws_telemetry::Usage)> = None;
+        for a in self.aggregators_at(Self::usage_key(model)).await {
+            if let Ok(Response::Usage(Some((n, u)))) = self
+                .node
+                .request(&a, &Request::GetUsage { model: *model })
+                .await
+                && ws_telemetry::UsageBook::valid(&u)
+                && best.as_ref().is_none_or(|b| n > b.0)
+            {
+                best = Some((n, u));
             }
         }
         Ok(best)

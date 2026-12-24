@@ -83,6 +83,7 @@ impl Drop for InFlight {
 }
 
 pub struct Node {
+    local_ip: std::sync::OnceLock<std::net::IpAddr>,
     endpoint: quinn::Endpoint,
     identity: Identity,
     cfg: NodeConfig,
@@ -160,6 +161,7 @@ impl Node {
         // Default client config is replaced per dial (expected identity differs).
         endpoint.set_default_client_config(client_config(&identity, None, &cfg)?);
         let node = Arc::new(Node {
+            local_ip: Default::default(),
             endpoint,
             identity,
             cfg,
@@ -185,6 +187,24 @@ impl Node {
 
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// The address this machine reaches others from: the one it listens on, or, when it listens on every interface, the
+    /// one the system would route from. Used to prefer nearby peers.
+    pub fn local_ip(&self) -> std::net::IpAddr {
+        *self.local_ip.get_or_init(|| {
+            let ip = self.local_addr().ip();
+            if !ip.is_unspecified() {
+                return ip;
+            }
+            // connecting a UDP socket sends nothing; it only asks the routing table
+            std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|s| {
+                    s.connect("192.0.2.1:9")?;
+                    s.local_addr()
+                })
+                .map_or(ip, |a| a.ip())
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {

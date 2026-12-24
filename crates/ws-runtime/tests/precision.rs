@@ -52,6 +52,7 @@ fn logits(m: &ws_runtime::Model, toks: &[u32]) -> Vec<f32> {
 
 fn opts(q: Option<Format>) -> LoadOptions {
     LoadOptions {
+        prepack: false,
         quantize: q,
         threads: 1,
         adapter: None,

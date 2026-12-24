@@ -78,6 +78,7 @@ async fn one_pass(depth: usize) -> (Duration, ws_runtime::loader::OverlapReport,
         &p,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -151,6 +152,7 @@ async fn background_completion_loads_the_rest_while_the_model_runs_and_later_pas
     let (_home, p) = provider(Duration::from_millis(30));
     let cfg = config();
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,

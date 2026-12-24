@@ -3,7 +3,7 @@
 /// `out = x / rms(x) * weight`.
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     debug_assert!(out.len() == x.len() && x.len() == weight.len());
-    let ss = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let ss = ws_quant::vmath::sum_squares(x) / x.len() as f64;
     let inv = 1.0 / ((ss + eps as f64).sqrt() as f32);
     for ((o, v), w) in out.iter_mut().zip(x).zip(weight) {
         *o = v * inv * w;
@@ -29,38 +29,14 @@ pub fn layernorm(out: &mut [f32], x: &[f32], weight: &[f32], bias: Option<&[f32]
 
 /// RMS normalisation without a learned weight.
 pub fn rmsnorm_plain(out: &mut [f32], x: &[f32], eps: f32) {
-    let ss = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let ss = ws_quant::vmath::sum_squares(x) / x.len() as f64;
     let inv = 1.0 / ((ss + eps as f64).sqrt() as f32);
     for (o, v) in out.iter_mut().zip(x) {
         *o = v * inv;
     }
 }
 
-/// In-place softmax with the usual max subtraction.
-pub fn softmax(x: &mut [f32]) {
-    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    if !m.is_finite() {
-        let n = x.len() as f32;
-        x.iter_mut().for_each(|v| *v = 1.0 / n);
-        return;
-    }
-    let mut sum = 0.0f32;
-    for v in x.iter_mut() {
-        *v = (*v - m).exp();
-        sum += *v;
-    }
-    let inv = 1.0 / sum;
-    x.iter_mut().for_each(|v| *v *= inv);
-}
-
-pub fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
-/// The tanh approximation of GELU (`gelu_pytorch_tanh`).
-pub fn gelu_tanh(x: f32) -> f32 {
-    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
-}
+pub use ws_quant::vmath::{gelu_tanh, silu, softmax};
 
 /// Exact GELU, `x · Φ(x)`.
 pub fn gelu(x: f32) -> f32 {

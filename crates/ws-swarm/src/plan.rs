@@ -251,6 +251,19 @@ impl CommitmentBook {
             .copied()
     }
 
+    /// Every chunk with a commitment, in a stable order.
+    pub fn chunks(&self) -> Vec<ObjectId> {
+        let mut v: Vec<ObjectId> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        v.sort();
+        v
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
     }

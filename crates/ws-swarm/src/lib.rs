@@ -11,6 +11,7 @@ pub mod plan;
 pub mod ratelimit;
 pub mod repair;
 pub mod service;
+pub mod sim;
 pub mod source;
 pub mod swarm;
 pub mod trust;

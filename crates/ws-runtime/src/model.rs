@@ -1,11 +1,10 @@
 use crate::config::Activation;
 use crate::kv::KvCache;
 use crate::matrix::Matrix;
-use crate::ops::{
-    dot, gelu, gelu_tanh, layernorm, rmsnorm, rmsnorm_plain, rope, rope_freqs, silu, softmax,
-};
+use crate::ops::{dot, gelu, layernorm, rmsnorm, rmsnorm_plain, rope, rope_freqs, softmax};
 use crate::{Config, Error, Result};
 use std::sync::Arc;
+use ws_quant::vmath;
 
 /// Per-token final hidden states and logits from one pass.
 pub type HiddenAndLogits = (Vec<Vec<f32>>, Vec<Vec<f32>>);
@@ -18,6 +17,35 @@ pub struct Expert {
 }
 
 impl Expert {
+    fn parts(&self) -> [&Matrix; 3] {
+        [&self.gate, &self.up, &self.down]
+    }
+
+    /// The same expert in another format.
+    pub fn requantized(&self, to: ws_quant::Format) -> Expert {
+        let q = |m: &Matrix| {
+            let (rows, cols) = (m.rows(), m.cols());
+            Matrix::quantized(rows, cols, &m.dense(), to)
+        };
+        Expert {
+            gate: q(&self.gate),
+            up: q(&self.up),
+            down: q(&self.down),
+        }
+    }
+
+    /// Relative difference of the weights: ‖self − other‖ / ‖self‖.
+    pub fn distance(&self, other: &Expert) -> f64 {
+        let (mut d, mut n) = (0.0f64, 0.0f64);
+        for (a, b) in self.parts().iter().zip(other.parts()) {
+            for (x, y) in a.dense().iter().zip(b.dense()) {
+                d += f64::from(x - y).powi(2);
+                n += f64::from(*x).powi(2);
+            }
+        }
+        (d / n.max(1e-300)).sqrt()
+    }
+
     pub fn bytes(&self) -> usize {
         self.gate.bytes() + self.up.bytes() + self.down.bytes()
     }
@@ -30,8 +58,50 @@ pub trait ExpertSource: Send + Sync {
     /// The experts chosen for each token at `layer`, reported after routing so a source can learn
     /// routes and prefetch for the next layer.
     fn observe(&self, _layer: usize, _chosen: &[Vec<usize>]) {}
+    /// A pass over these tokens is about to start.
+    fn begin(&self, _tokens: &[u32]) {}
+    /// The router's choice for each token at `layer`, with gate weights and the router's inputs. Called before the first
+    /// [`get`](Self::get) of the layer, so every expert it needs can be read at once.
+    fn routed(&self, layer: usize, routes: &[Vec<(usize, f32)>], _hidden: &[f32]) {
+        let chosen: Vec<Vec<usize>> = routes
+            .iter()
+            .map(|p| p.iter().map(|(e, _)| *e).collect())
+            .collect();
+        self.observe(layer, &chosen);
+    }
+    /// What was learned about expert use, for the next session ([`ws_moe::controller`]).
+    fn learned(&self) -> Option<ws_moe::controller::Learned> {
+        None
+    }
+    /// Starts from an earlier session's [`learned`](Self::learned). False if it does not fit this model.
+    fn start_from(&self, _l: &ws_moe::controller::Learned) -> bool {
+        false
+    }
+    /// The correction to add to an expert whose stored weights are a coarse base ([`crate::loader::REFINE`]), if it is to
+    /// run at the higher precision now. Its matrices hold what the base's rounding left over.
+    fn refinement(&self, _layer: usize, _expert: usize) -> Result<Option<Arc<Expert>>> {
+        Ok(None)
+    }
     /// Bytes of expert weights currently held in memory.
     fn resident_bytes(&self) -> usize;
+}
+
+/// Every expert and every refinement of a nested checkpoint in memory.
+pub struct ResidentNested {
+    pub base: ResidentExperts,
+    pub refine: ResidentExperts,
+}
+
+impl ExpertSource for ResidentNested {
+    fn get(&self, layer: usize, expert: usize) -> Result<Arc<Expert>> {
+        self.base.get(layer, expert)
+    }
+    fn refinement(&self, layer: usize, expert: usize) -> Result<Option<Arc<Expert>>> {
+        self.refine.get(layer, expert).map(Some)
+    }
+    fn resident_bytes(&self) -> usize {
+        self.base.resident_bytes() + self.refine.resident_bytes()
+    }
 }
 
 /// Every expert in memory, indexed `[layer][expert]` (`None` for dense layers).
@@ -62,7 +132,37 @@ pub struct MoeFfn {
     pub router: Matrix,
     pub experts: Arc<dyn ExpertSource>,
     pub shared: Option<SharedExpert>,
+    /// Added to each expert's score when choosing, not when weighting (DeepSeek V3's load balancing).
+    pub bias: Option<Vec<f32>>,
 }
+
+/// The parts of latent attention that ordinary attention does not have. `Layer::wq` holds the query projection (the second half
+/// of it when queries have a bottleneck); `wk` and `wv` are empty.
+pub struct Latent {
+    /// `[q_rank, dim]` and the norm after it.
+    pub q_a: Option<(Matrix, Vec<f32>)>,
+    /// `[kv_rank + rope_dim, dim]`
+    pub kv_a: Matrix,
+    pub kv_norm: Vec<f32>,
+    /// `[heads · (head_dim − rope_dim + v_dim), kv_rank]` as floats: it is applied from both sides.
+    pub kv_b: Vec<f32>,
+    /// The scorer of sparse attention, in layers that choose positions themselves.
+    pub index: Option<Indexer>,
+}
+
+/// Scores every cached position against the present token: `Σ_h w_h · max(0, q_h · k)`.
+pub struct Indexer {
+    /// `[heads · head_dim, q_rank]`, reads the narrowed queries.
+    pub q: Matrix,
+    /// `[head_dim, dim]` and the weight and bias of the LayerNorm after it.
+    pub k: Matrix,
+    pub k_norm: [Vec<f32>; 2],
+    /// `[heads, dim]`
+    pub weights: Matrix,
+}
+
+/// Positions one token attends to, in order; `None` for all it can see.
+type Chosen = Option<Arc<Vec<usize>>>;
 
 pub enum Ffn {
     Dense {
@@ -97,6 +197,8 @@ pub struct Layer {
     pub post_attn_norm: Option<Vec<f32>>,
     /// Norm on the FFN output before it joins the residual stream (Gemma 2/3).
     pub post_ffn_norm: Option<Vec<f32>>,
+    /// Norms in front of the attention's and the feed-forward's last projection (BitNet).
+    pub sub_norms: Option<[Vec<f32>; 2]>,
     /// Per-head RMS norms on queries and keys (Gemma 3).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
@@ -109,6 +211,32 @@ pub struct Layer {
     pub bv: Option<Vec<f32>>,
     /// The attention output gate's projection (Muse Glimmer).
     pub attn_gate: Option<Matrix>,
+    /// Latent attention (DeepSeek).
+    pub mla: Option<Latent>,
+}
+
+/// The matrices of a dense layer, by role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Q,
+    K,
+    V,
+    O,
+    Gate,
+    Up,
+    Down,
+}
+
+impl Role {
+    pub const ALL: [Role; 7] = [
+        Role::Q,
+        Role::K,
+        Role::V,
+        Role::O,
+        Role::Gate,
+        Role::Up,
+        Role::Down,
+    ];
 }
 
 /// Where layer weights come from: all in memory, or streamed on demand.
@@ -138,12 +266,121 @@ impl LayerSource for Resident {
     }
 }
 
+impl std::fmt::Debug for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Layer({} bytes)", self.bytes())
+    }
+}
+
 impl Layer {
+    /// One of the layer's matrices; `None` for a feed-forward role this layer does not have.
+    pub fn matrix(&self, s: Role) -> Option<&Matrix> {
+        Some(match (s, &self.ffn) {
+            (Role::Q, _) => &self.wq,
+            (Role::K, _) => &self.wk,
+            (Role::V, _) => &self.wv,
+            (Role::O, _) => &self.wo,
+            (Role::Gate, Ffn::Dense { gate, .. }) => gate,
+            (Role::Up, Ffn::Dense { up, .. } | Ffn::Plain { up, .. }) => up,
+            (Role::Down, Ffn::Dense { down, .. } | Ffn::Plain { down, .. }) => down,
+            _ => return None,
+        })
+    }
+
+    /// Every matrix the layer multiplies by.
+    pub fn matrices_mut(&mut self) -> Vec<&mut Matrix> {
+        let mut v = vec![&mut self.wq, &mut self.wk, &mut self.wv, &mut self.wo];
+        v.extend(self.attn_gate.as_mut());
+        if let Some(m) = &mut self.mla {
+            v.push(&mut m.kv_a);
+            v.extend(m.q_a.as_mut().map(|(m, _)| m));
+        }
+        match &mut self.ffn {
+            Ffn::Dense { gate, up, down } => v.extend([gate, up, down]),
+            Ffn::Plain { up, down } => v.extend([up, down]),
+            Ffn::Moe(m) => {
+                if let Some(s) = &mut m.shared {
+                    v.extend([&mut s.expert.gate, &mut s.expert.up, &mut s.expert.down]);
+                }
+            }
+        }
+        v
+    }
+
+    /// This layer with low-rank updates applied beside its matrices. The matrices themselves stay shared with `base`.
+    fn adapted(
+        base: &Arc<Layer>,
+        update: &dyn Fn(Role) -> Option<crate::lora::Lora>,
+    ) -> Result<Layer> {
+        let m = |s: Role| {
+            let shared = Matrix::Of(base.clone(), s);
+            match update(s) {
+                Some(l) => Matrix::Adapted {
+                    base: Box::new(shared),
+                    lora: Box::new(l),
+                },
+                None => shared,
+            }
+        };
+        let ffn = match &base.ffn {
+            Ffn::Dense { .. } => Ffn::Dense {
+                gate: m(Role::Gate),
+                up: m(Role::Up),
+                down: m(Role::Down),
+            },
+            Ffn::Plain { .. } => Ffn::Plain {
+                up: m(Role::Up),
+                down: m(Role::Down),
+            },
+            Ffn::Moe(_) => {
+                return Err(Error::Config(
+                    "adapters that share a base's weights need dense feed-forward layers".into(),
+                ));
+            }
+        };
+        if base.attn_gate.is_some() || base.mla.is_some() {
+            return Err(Error::Config(
+                "adapters that share a base's weights do not support gated or latent attention"
+                    .into(),
+            ));
+        }
+        let l = &**base;
+        Ok(Layer {
+            attn_norm: l.attn_norm.clone(),
+            wq: m(Role::Q),
+            wk: m(Role::K),
+            wv: m(Role::V),
+            wo: m(Role::O),
+            ffn_norm: l.ffn_norm.clone(),
+            attn_norm_bias: l.attn_norm_bias.clone(),
+            ffn_norm_bias: l.ffn_norm_bias.clone(),
+            bo: l.bo.clone(),
+            b_up: l.b_up.clone(),
+            b_down: l.b_down.clone(),
+            ffn,
+            post_attn_norm: l.post_attn_norm.clone(),
+            post_ffn_norm: l.post_ffn_norm.clone(),
+            sub_norms: l.sub_norms.clone(),
+            q_norm: l.q_norm.clone(),
+            k_norm: l.k_norm.clone(),
+            q_norm_bias: l.q_norm_bias.clone(),
+            k_norm_bias: l.k_norm_bias.clone(),
+            bq: l.bq.clone(),
+            bk: l.bk.clone(),
+            bv: l.bv.clone(),
+            attn_gate: None,
+            mla: None,
+        })
+    }
+
     pub fn bytes(&self) -> usize {
         [&self.wq, &self.wk, &self.wv, &self.wo]
             .iter()
             .map(|m| m.bytes())
             .sum::<usize>()
+            + self.mla.as_ref().map_or(0, |m| {
+                m.kv_a.bytes() + m.kv_b.len() * 4 + m.q_a.as_ref().map_or(0, |(m, _)| m.bytes())
+            })
             + match &self.ffn {
                 Ffn::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
                 Ffn::Plain { up, down } => up.bytes() + down.bytes(),
@@ -180,10 +417,53 @@ impl Layer {
                 )))
             }
         };
-        shape(&self.wq, cfg.q_dim(), cfg.dim, "wq")?;
-        shape(&self.wk, cfg.kv_dim(), cfg.dim, "wk")?;
-        shape(&self.wv, cfg.kv_dim(), cfg.dim, "wv")?;
-        shape(&self.wo, cfg.dim, cfg.q_dim(), "wo")?;
+        match (&cfg.arch.mla, &self.mla) {
+            (None, None) => {
+                shape(&self.wq, cfg.q_dim(), cfg.dim, "wq")?;
+                shape(&self.wk, cfg.kv_dim(), cfg.dim, "wk")?;
+                shape(&self.wv, cfg.kv_dim(), cfg.dim, "wv")?;
+                shape(&self.wo, cfg.dim, cfg.q_dim(), "wo")?;
+            }
+            (Some(m), Some(l)) => {
+                shape(&self.wq, cfg.q_dim(), m.q_rank.unwrap_or(cfg.dim), "wq")?;
+                shape(&l.kv_a, m.kv_rank + m.rope_dim, cfg.dim, "kv_a")?;
+                shape(&self.wo, cfg.dim, cfg.heads * m.v_dim, "wo")?;
+                let up = cfg.heads * (cfg.head_dim - m.rope_dim + m.v_dim) * m.kv_rank;
+                let q_ok = match (&l.q_a, m.q_rank) {
+                    (Some((a, n)), Some(r)) => {
+                        shape(a, r, cfg.dim, "q_a")?;
+                        n.len() == r
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                let picks = cfg.selects().filter(|ix| ix.full[i]);
+                match (&l.index, picks) {
+                    (Some(x), Some(ix)) => {
+                        let rank = m.q_rank.unwrap_or(cfg.dim);
+                        shape(&x.q, ix.heads * ix.head_dim, rank, "index queries")?;
+                        shape(&x.k, ix.head_dim, cfg.dim, "index keys")?;
+                        shape(&x.weights, ix.heads, cfg.dim, "index weights")?;
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "layer {i}: the sparse attention does not match the configuration"
+                        )));
+                    }
+                }
+                if !q_ok || l.kv_norm.len() != m.kv_rank || l.kv_b.len() != up {
+                    return Err(Error::Config(format!(
+                        "layer {i}: the latent attention tensors do not fit the configuration"
+                    )));
+                }
+            }
+            _ => {
+                return Err(Error::Config(format!(
+                    "layer {i}: the attention kind does not match the configuration"
+                )));
+            }
+        }
         match (
             &self.ffn,
             cfg.arch
@@ -329,24 +609,32 @@ impl Layer {
 pub struct Model {
     pub cfg: Config,
     /// Shared by every MoE layer; kept here for memory accounting and statistics.
+    /// Pictures in prompts ([`crate::vision`]).
+    pub images: Arc<crate::vision::Images>,
     pub experts: Option<Arc<dyn ExpertSource>>,
-    pub embed: Matrix,
+    pub embed: Arc<Matrix>,
     pub source: Box<dyn LayerSource>,
     pub final_norm: Vec<f32>,
     pub final_norm_bias: Option<Vec<f32>>,
     /// A bias on the output head (Phi-2).
     pub output_bias: Option<Vec<f32>>,
     /// `None` when the embedding matrix is tied to the output.
-    pub output: Option<Matrix>,
+    pub output: Option<Arc<Matrix>>,
     pub threads: usize,
     freqs: Vec<f32>,
     freqs_local: Vec<f32>,
     /// Multiplier applied to rotated queries and keys (LongRoPE attention scaling).
     rope_mscale: f32,
+    /// For every round of the repeated layers the weights and bias of its gate ([`crate::config::LoopBlock`]).
+    pub loop_gates: Arc<Vec<(Vec<f32>, f32)>>,
     /// Skip the first layer's input norm (EAGLE draft layers have none).
     pub skip_first_attn_norm: bool,
     /// `forward_from_embeddings` returns the residual stream as it is, without the final norm (EAGLE).
     pub raw_output: bool,
+    /// Largest share of a feed-forward activation's energy that may be dropped to skip work (0: exact).
+    pub ffn_drop: f64,
+    /// Feed-forward input blocks skipped and seen while `ffn_drop` is set.
+    pub ffn_skipped: [std::sync::atomic::AtomicU64; 2],
 }
 
 /// Per-token concatenated layer features and per-token logits.
@@ -469,6 +757,9 @@ impl Model {
         if let Some(l3) = &cfg.arch.rope_llama3 {
             l3.apply(&mut freqs);
         }
+        if let Some(y) = &cfg.arch.rope_yarn {
+            y.apply(&mut freqs, cfg.rope_theta);
+        }
         if let Some(fac) = &cfg.arch.rope_freq_factors {
             if fac.len() != freqs.len() {
                 return Err(Error::Config(format!(
@@ -479,27 +770,105 @@ impl Model {
             }
             freqs.iter_mut().zip(fac).for_each(|(f, d)| *f /= d);
         }
-        let freqs_local = rope_freqs(rotary, cfg.arch.rope_local_theta.unwrap_or(cfg.rope_theta));
+        // a base of their own also exempts the layers with a window from context extension
+        let freqs_local = match cfg.arch.rope_local_theta {
+            Some(theta) => rope_freqs(rotary, theta),
+            None => freqs.clone(),
+        };
         let rope_mscale = cfg
             .arch
             .longrope
             .as_ref()
-            .map_or(1.0, |l| l.attention_factor);
+            .map(|l| l.attention_factor)
+            .or(cfg.arch.rope_yarn.map(|y| y.attention_factor))
+            .unwrap_or(1.0);
         Ok(Model {
             cfg,
+            images: Arc::default(),
             experts: None,
-            embed,
+            embed: Arc::new(embed),
             source,
             final_norm,
             final_norm_bias: None,
             output_bias: None,
-            output,
+            output: output.map(Arc::new),
             threads: threads.max(1),
             freqs,
             freqs_local,
             rope_mscale,
+            loop_gates: Arc::default(),
             skip_first_attn_norm: false,
+            ffn_drop: 0.0,
+            ffn_skipped: Default::default(),
             raw_output: false,
+        })
+    }
+
+    /// The same model with a LoRA adapter applied beside its weights, which stay shared: a server can hold one base and
+    /// many adapters for the memory of one base plus the adapters. `name(layer, slot)` is the tensor name an update uses.
+    pub fn with_adapter(
+        &self,
+        adapter: &crate::lora::Adapter,
+        name: &dyn Fn(usize, Role) -> String,
+    ) -> Result<Model> {
+        let mut used = 0;
+        let mut layers = Vec::with_capacity(self.cfg.layers);
+        for i in 0..self.cfg.layers {
+            let base = self.source.get(i)?;
+            let find = |s: Role| adapter.updates.get(&name(i, s));
+            let here: Vec<Role> = Role::ALL
+                .into_iter()
+                .filter(|s| find(*s).is_some())
+                .collect();
+            for s in &here {
+                let l = find(*s).expect("just found");
+                let m = base.matrix(*s).ok_or_else(|| {
+                    Error::Config(format!("layer {i} has no {s:?} matrix to adapt"))
+                })?;
+                if (l.rows, l.cols) != (m.rows(), m.cols()) {
+                    return Err(Error::Config(format!(
+                        "the adapter's update for '{}' is {}×{}, the base matrix is {}×{}",
+                        name(i, *s),
+                        l.rows,
+                        l.cols,
+                        m.rows(),
+                        m.cols()
+                    )));
+                }
+            }
+            used += here.len();
+            layers.push(if here.is_empty() {
+                base
+            } else {
+                Arc::new(Layer::adapted(&base, &|s| find(s).cloned())?)
+            });
+        }
+        if used != adapter.updates.len() {
+            return Err(Error::Config(format!(
+                "{} of the adapter's {} updates name no matrix of this base model",
+                adapter.updates.len() - used,
+                adapter.updates.len()
+            )));
+        }
+        Ok(Model {
+            cfg: self.cfg.clone(),
+            images: self.images.clone(),
+            experts: self.experts.clone(),
+            embed: self.embed.clone(),
+            source: Box::new(Resident(layers)),
+            final_norm: self.final_norm.clone(),
+            final_norm_bias: self.final_norm_bias.clone(),
+            output_bias: self.output_bias.clone(),
+            output: self.output.clone(),
+            threads: self.threads,
+            freqs: self.freqs.clone(),
+            freqs_local: self.freqs_local.clone(),
+            rope_mscale: self.rope_mscale,
+            loop_gates: self.loop_gates.clone(),
+            skip_first_attn_norm: self.skip_first_attn_norm,
+            ffn_drop: self.ffn_drop,
+            ffn_skipped: Default::default(),
+            raw_output: self.raw_output,
         })
     }
 
@@ -533,8 +902,13 @@ impl Model {
         depth: usize,
         tree: Option<&TreeShape>,
     ) -> Result<()> {
+        if let Some(e) = &self.experts {
+            let tokens: Vec<u32> = items.iter().map(|(_, t)| *t).collect();
+            e.begin(&tokens);
+        }
         let c = &self.cfg;
         let bn = items.len();
+        let _pace = crate::pace::Pass::of(bn);
         // an item's position is its cache's length plus the number of earlier items on the same cache,
         // so one sequence may contribute several consecutive tokens (prompt chunks) to a single pass
         let base: Vec<usize> = caches.iter().map(|k| k.len()).collect();
@@ -553,7 +927,7 @@ impl Model {
                 Some(t) => base[*ci] + t.depth[b],
                 None => slot,
             };
-            if *token as usize >= c.vocab {
+            if *token as usize >= c.vocab && *token < crate::vision::IMAGE_BASE {
                 return Err(Error::Context(format!(
                     "token {token} is outside the vocabulary of {}",
                     c.vocab
@@ -562,7 +936,9 @@ impl Model {
             positions.push(pos);
             seen[*ci] += 1;
         }
-        let (dim, qd, kvd) = (c.dim, c.q_dim(), c.kv_dim());
+        // the widths attention works at: those of what the cache holds
+        let (kv_rows, hd, _) = c.kv_shape();
+        let (dim, qd, kvd) = (c.dim, c.heads * hd, kv_rows * hd);
         let injected = s.inject.take();
         if let Some(rows) = &injected {
             s.x[..rows.len()].copy_from_slice(rows);
@@ -572,6 +948,10 @@ impl Model {
                 break;
             }
             let x = &mut s.x[b * dim..(b + 1) * dim];
+            if *token >= crate::vision::IMAGE_BASE {
+                self.image_row(*token, x)?;
+                continue;
+            }
             self.embed.row(*token as usize, x);
             if let Some(k) = c.arch.embed_scale {
                 x.iter_mut().for_each(|v| *v *= k);
@@ -581,12 +961,39 @@ impl Model {
                 rmsnorm_plain(x, &s.row2, c.norm_eps);
             }
         }
-        let group = c.heads / c.kv_heads;
         let scale = c
             .arch
             .attn_scale
             .unwrap_or(1.0 / (c.head_dim as f32).sqrt());
-        for li in 0..depth.min(self.source.count()) {
+        let looped = c.arch.looped;
+        if let Some(l) = looped
+            && (self.loop_gates.len() != l.rounds
+                || self.loop_gates.iter().any(|(w, _)| w.len() != dim))
+        {
+            return Err(Error::Config(
+                "the gates of the repeated layers are missing".into(),
+            ));
+        }
+        // stopping early is possible in front of the repeated layers only
+        let slots = match looped {
+            _ if depth >= self.source.count() => c.slots(),
+            Some(l) => depth.min(l.first),
+            None => depth,
+        };
+        // sparse attention: the present choice of each token, and those made in the first round of the repeated layers
+        let mut chosen: Vec<Chosen> = vec![None; bn];
+        let mut round_one: Vec<Vec<Chosen>> = Vec::new();
+        let mut index_layers = 0;
+        // the stream as it entered the present round, and how much of the round's work is to join it
+        let mut entered: (Vec<f32>, Vec<f32>) = Default::default();
+        for slot in 0..slots {
+            let (li, round) = c.slot(slot);
+            let in_block = looped.filter(|l| (l.first..l.first + l.layers).contains(&li));
+            if let Some(l) = in_block
+                && li == l.first
+            {
+                entered = self.enter_round(&s.x[..bn * dim], round);
+            }
             let layer = self.source.get(li)?;
             let l = &*layer;
             let local = c.arch.is_local(li);
@@ -609,46 +1016,61 @@ impl Model {
                     );
                 }
             }
-            l.wq.matmul(&s.xb[..bn * dim], bn, &mut s.q[..bn * qd], self.threads);
-            l.wk.matmul(&s.xb[..bn * dim], bn, &mut s.k[..bn * kvd], self.threads);
-            l.wv.matmul(&s.xb[..bn * dim], bn, &mut s.v[..bn * kvd], self.threads);
-            for (bias, buf, width) in [
-                (&l.bq, &mut s.q, qd),
-                (&l.bk, &mut s.k, kvd),
-                (&l.bv, &mut s.v, kvd),
-            ] {
-                if let Some(bv) = bias {
-                    for b in 0..bn {
-                        buf[b * width..(b + 1) * width]
-                            .iter_mut()
-                            .zip(bv)
-                            .for_each(|(x, y)| *x += y);
+            let narrow = match &l.mla {
+                Some(m) => self.latent_inputs(l, m, bn, &positions, s),
+                None => None,
+            };
+            if l.mla.is_none() {
+                Matrix::matmul_shared(
+                    &[&l.wq, &l.wk, &l.wv],
+                    &s.xb[..bn * dim],
+                    bn,
+                    &mut [
+                        &mut s.q[..bn * qd],
+                        &mut s.k[..bn * kvd],
+                        &mut s.v[..bn * kvd],
+                    ],
+                    self.threads,
+                );
+                for (bias, buf, width) in [
+                    (&l.bq, &mut s.q, qd),
+                    (&l.bk, &mut s.k, kvd),
+                    (&l.bv, &mut s.v, kvd),
+                ] {
+                    if let Some(bv) = bias {
+                        for b in 0..bn {
+                            buf[b * width..(b + 1) * width]
+                                .iter_mut()
+                                .zip(bv)
+                                .for_each(|(x, y)| *x += y);
+                        }
                     }
                 }
-            }
-            if let Some(cl) = c.arch.clip_qkv {
-                for buf in [
-                    &mut s.q[..bn * qd],
-                    &mut s.k[..bn * kvd],
-                    &mut s.v[..bn * kvd],
-                ] {
-                    buf.iter_mut().for_each(|x| *x = x.clamp(-cl, cl));
+                if let Some(cl) = c.arch.clip_qkv {
+                    for buf in [
+                        &mut s.q[..bn * qd],
+                        &mut s.k[..bn * kvd],
+                        &mut s.v[..bn * kvd],
+                    ] {
+                        buf.iter_mut().for_each(|x| *x = x.clamp(-cl, cl));
+                    }
                 }
             }
             for (b, (ci, _)) in items.iter().enumerate() {
                 let pos = positions[b];
                 let cache: &mut KvCache = &mut *caches[*ci];
-                // sliding-window layers see only the most recent `window` positions
-                let first = match (local, c.arch.sliding_window) {
-                    (true, Some(w)) => (pos + 1).saturating_sub(w),
-                    _ => 0,
-                };
+                if l.mla.is_some() {
+                    cache.push(slot, &s.k[b * kvd..(b + 1) * kvd], &[]);
+                    cache.note_queries(slot, &s.q[b * qd..(b + 1) * qd]);
+                    continue;
+                }
                 let (q, k, v) = (
                     &mut s.q[b * qd..(b + 1) * qd],
                     &mut s.k[b * kvd..(b + 1) * kvd],
                     &s.v[b * kvd..(b + 1) * kvd],
                 );
-                if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
+                if let (Some(qn), Some(kn), false) = (&l.q_norm, &l.k_norm, c.arch.qk_norm_rotated)
+                {
                     if c.arch.qk_norm_full {
                         // one norm over the whole projection, before it is split into heads
                         let (qc, kc) = (q.to_vec(), k.to_vec());
@@ -722,70 +1144,80 @@ impl Model {
                 {
                     rope(q, c.heads, c.head_dim, pos, freqs, c.rope_interleaved);
                     rope(k, c.kv_heads, c.head_dim, pos, freqs, c.rope_interleaved);
-                    if self.rope_mscale != 1.0 {
+                    if self.rope_mscale != 1.0 && !(local && c.arch.rope_local_theta.is_some()) {
                         q.iter_mut().for_each(|v| *v *= self.rope_mscale);
                         k.iter_mut().for_each(|v| *v *= self.rope_mscale);
                     }
                 }
-                cache.push(li, k, v);
-                let n = pos + 1;
-                // In a token tree an item attends to the cache prefix and to its own ancestors only, in
-                // position order, so its scores are summed exactly as if that branch had run alone.
-                let visible: Option<&[usize]> = tree.map(|t| {
-                    s.slots.clear();
-                    s.slots.extend(first..base[*ci]);
-                    s.slots.extend(
-                        t.anc[b]
-                            .iter()
-                            .filter(|a| base[*ci] + t.depth[**a] >= first)
-                            .map(|a| base[*ci] + a),
-                    );
-                    &s.slots[..]
-                });
-                let n_att = visible.map_or(n - first, <[usize]>::len);
-                for h in 0..c.heads {
-                    let kvh = h / group;
-                    let qh = &q[h * c.head_dim..(h + 1) * c.head_dim];
-                    let scores = &mut s.scores[..n_att];
-                    if cache.tiled_keys() && visible.is_none() {
-                        // 8 positions per pass from the tiled keys; the scale and soft-cap follow below
-                        cache.tile_scores(li, kvh, qh, first, n, scores);
-                    }
-                    for (i, sc) in scores.iter_mut().enumerate() {
-                        let t = visible.map_or(first + i, |v| v[i]);
-                        let raw = if cache.tiled_keys() {
-                            if visible.is_none() {
-                                *sc
-                            } else {
-                                cache.tile_score(li, kvh, qh, t)
-                            }
-                        } else {
-                            match cache.row_f32(li, true, t, kvh) {
-                                Some(kr) => dot(qh, kr),
-                                None => {
-                                    cache.read(li, true, t, kvh, &mut s.row);
-                                    dot(qh, &s.row)
-                                }
-                            }
-                        } * scale;
-                        *sc = match c.arch.attn_softcap {
-                            Some(cap) => cap * (raw / cap).tanh(),
-                            None => raw,
-                        };
-                    }
-                    softmax(scores);
-                    let out = &mut s.att[b * qd + h * c.head_dim..b * qd + (h + 1) * c.head_dim];
-                    out.fill(0.0);
-                    for (i, w) in scores.iter().enumerate() {
-                        let t = visible.map_or(first + i, |v| v[i]);
-                        match cache.row_f32(li, false, t, kvh) {
-                            Some(vr) => out.iter_mut().zip(vr).for_each(|(o, x)| *o += w * x),
-                            None => {
-                                cache.read(li, false, t, kvh, &mut s.row);
-                                out.iter_mut().zip(&s.row).for_each(|(o, x)| *o += w * x);
-                            }
+                if let (Some(qn), Some(kn), true) = (&l.q_norm, &l.k_norm, c.arch.qk_norm_rotated) {
+                    for (heads, norm) in [(&mut *q, qn), (&mut *k, kn)] {
+                        for h in heads.chunks_exact_mut(c.head_dim) {
+                            s.row.copy_from_slice(h);
+                            rmsnorm(h, &s.row, norm, c.norm_eps);
                         }
                     }
+                }
+                if let Some((beta, n)) = c.arch.q_growth {
+                    let by = 1.0 + beta * (pos as f32 / n).floor().ln_1p();
+                    q.iter_mut().for_each(|v| *v *= by);
+                }
+                cache.push(slot, k, v);
+                cache.note_queries(slot, q);
+            }
+            let here: &[Chosen] = if round > 0 {
+                round_one
+                    .get(li - looped.map_or(0, |l| l.first))
+                    .map_or(&[], |c| c)
+            } else {
+                if let (Some(x), Some(q)) = (l.mla.as_ref().and_then(|m| m.index.as_ref()), &narrow)
+                {
+                    let xb = &s.xb[..bn * dim];
+                    let at = Placed {
+                        items,
+                        base: &base,
+                        positions: &positions,
+                        tree,
+                    };
+                    chosen = self.choose(x, xb, q, &at, caches, index_layers);
+                    index_layers += 1;
+                }
+                if in_block.is_some() {
+                    round_one.push(chosen.clone());
+                }
+                &chosen
+            };
+            let ctx = Attend {
+                c,
+                kv_rows,
+                values: c.arch.mla.map_or(hd, |m| m.kv_rank),
+                bank: slot - looped.map_or(0, |l| round * l.layers),
+                local,
+                recent: looped.filter(|_| round > 0).map(|l| (slot, l.window)),
+                chosen: here,
+                scale,
+                caches: &*caches,
+                base: &base,
+                positions: &positions,
+                items,
+                tree,
+            };
+            // every token's key and value are in the cache now; attending only reads, so heads run in parallel
+            let (q, att) = (&s.q[..bn * qd], &mut s.att[..bn * qd]);
+            let reach = positions.iter().max().map_or(0, |p| p + 1);
+            if self.threads > 1 && bn * qd * reach >= 1 << 17 {
+                crate::matrix::pool(self.threads).install(|| {
+                    use rayon::prelude::*;
+                    att.par_chunks_mut(hd).enumerate().for_each_init(
+                        AttendScratch::default,
+                        |tmp, (i, out)| {
+                            ctx.head(i / c.heads, i % c.heads, &q[i * hd..(i + 1) * hd], out, tmp)
+                        },
+                    );
+                });
+            } else {
+                for (i, out) in att.chunks_exact_mut(hd).enumerate() {
+                    let qh = &q[i * hd..(i + 1) * hd];
+                    ctx.head(i / c.heads, i % c.heads, qh, out, &mut s.attend);
                 }
             }
             if let Some(g) = &l.attn_gate {
@@ -796,7 +1228,15 @@ impl Model {
                     .zip(&s.gate[..bn * qd])
                     .for_each(|(a, gv)| *a *= 1.0 / (1.0 + (-gv).exp()));
             }
-            l.wo.matmul(&s.att[..bn * qd], bn, &mut s.xb[..bn * dim], self.threads);
+            if let Some(m) = &l.mla {
+                let values = self.latent_values(m, bn, &s.att[..bn * qd]);
+                l.wo.matmul(&values, bn, &mut s.xb[..bn * dim], self.threads);
+            } else {
+                if let Some([w, _]) = &l.sub_norms {
+                    renorm(&mut s.att[..bn * qd], w, c.norm_eps);
+                }
+                l.wo.matmul(&s.att[..bn * qd], bn, &mut s.xb[..bn * dim], self.threads);
+            }
             if let Some(bo) = &l.bo {
                 s.xb[..bn * dim]
                     .chunks_exact_mut(dim)
@@ -842,18 +1282,23 @@ impl Model {
             }
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    gate.matmul(&s.xb[..bn * dim], bn, &mut s.hb[..bn * c.ffn], self.threads);
-                    up.matmul(
+                    Matrix::matmul_shared(
+                        &[gate, up],
                         &s.xb[..bn * dim],
                         bn,
-                        &mut s.hb2[..bn * c.ffn],
+                        &mut [&mut s.hb[..bn * c.ffn], &mut s.hb2[..bn * c.ffn]],
                         self.threads,
                     );
-                    activate(
-                        c.arch.activation,
+                    crate::matrix::par_elementwise(
+                        self.threads,
                         &mut s.hb[..bn * c.ffn],
                         &s.hb2[..bn * c.ffn],
+                        |g, u| activate(c.arch.activation, g, u),
                     );
+                    if let Some([_, w]) = &l.sub_norms {
+                        renorm(&mut s.hb[..bn * c.ffn], w, c.norm_eps);
+                    }
+                    self.silence(&mut s.hb[..bn * c.ffn]);
                     down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
                 }
                 Ffn::Plain { up, down } => {
@@ -863,7 +1308,10 @@ impl Model {
                             .chunks_exact_mut(c.ffn)
                             .for_each(|row| row.iter_mut().zip(bu).for_each(|(x, y)| *x += y));
                     }
-                    activate_plain(c.arch.activation, &mut s.hb[..bn * c.ffn]);
+                    crate::matrix::par_elementwise1(self.threads, &mut s.hb[..bn * c.ffn], |h| {
+                        activate_plain(c.arch.activation, h)
+                    });
+                    self.silence(&mut s.hb[..bn * c.ffn]);
                     down.matmul(&s.hb[..bn * c.ffn], bn, &mut s.xb[..bn * dim], self.threads);
                     if let Some(bd) = &l.b_down {
                         s.xb[..bn * dim]
@@ -885,6 +1333,21 @@ impl Model {
                     .zip(xb.iter())
                     .for_each(|(a, v)| *a += v * rs);
             }
+            if let Some(l) = in_block
+                && li + 1 == l.first + l.layers
+            {
+                // only the gated share of what the round added stays
+                let (before, share) = &entered;
+                for ((x, x0), g) in s.x[..bn * dim]
+                    .chunks_exact_mut(dim)
+                    .zip(before.chunks_exact(dim))
+                    .zip(share)
+                {
+                    x.iter_mut()
+                        .zip(x0)
+                        .for_each(|(x, x0)| *x = x0 + g * (*x - x0));
+                }
+            }
             if let Some(k) = s.capture.iter().position(|&id| id == li) {
                 let width = s.capture.len() * dim;
                 if s.captured.len() < bn * width {
@@ -904,6 +1367,227 @@ impl Model {
         Ok(())
     }
 
+    /// Latent attention: fills `s.k` with each token's latent vector and rotated position key (what the cache stores), and
+    /// `s.q` with queries that can be scored directly against such rows.
+    ///
+    /// A head's key is `[Wuk·c, r]` for the latent `c` and position part `r`, so its score `q·k` equals
+    /// `[Wukᵀ·q₀, q₁]·[c, r]`: carrying the query over to the latent space once is cheaper than expanding every cached token's
+    /// key and value again, and the cache stays small.
+    fn latent_inputs(
+        &self,
+        l: &Layer,
+        m: &Latent,
+        bn: usize,
+        positions: &[usize],
+        s: &mut Scratch,
+    ) -> Option<Vec<f32>> {
+        let c = &self.cfg;
+        let a = c.arch.mla.as_ref().expect("checked by `validate`");
+        let (dim, r, plain) = (c.dim, a.kv_rank, c.head_dim - a.rope_dim);
+        let x = &s.xb[..bn * dim];
+        let narrow = m.q_a.as_ref().map(|(w, norm)| {
+            let mut t = vec![0f32; bn * norm.len()];
+            w.matmul(x, bn, &mut t, self.threads);
+            let mut out = vec![0f32; t.len()];
+            for (o, t) in out
+                .chunks_exact_mut(norm.len())
+                .zip(t.chunks_exact(norm.len()))
+            {
+                rmsnorm(o, t, norm, a.eps);
+            }
+            out
+        });
+        let mut q = vec![0f32; bn * c.q_dim()];
+        l.wq.matmul(narrow.as_deref().unwrap_or(x), bn, &mut q, self.threads);
+        let width = r + a.rope_dim;
+        let mut kv = vec![0f32; bn * width];
+        m.kv_a.matmul(x, bn, &mut kv, self.threads);
+        let turn = |v: &mut [f32], pos: usize| {
+            rope(v, 1, a.rope_dim, pos, &self.freqs, a.interleaved);
+            if self.rope_mscale != 1.0 {
+                v.iter_mut().for_each(|x| *x *= self.rope_mscale);
+            }
+        };
+        for (b, (row, kv)) in
+            s.k.chunks_exact_mut(width)
+                .zip(kv.chunks_exact(width))
+                .enumerate()
+        {
+            rmsnorm(&mut row[..r], &kv[..r], &m.kv_norm, a.eps);
+            row[r..].copy_from_slice(&kv[r..]);
+            turn(&mut row[r..], positions[b]);
+        }
+        let rows = plain + a.v_dim;
+        let head = |(i, out): (usize, &mut [f32])| {
+            let (b, h) = (i / c.heads, i % c.heads);
+            let qh = &q[i * c.head_dim..(i + 1) * c.head_dim];
+            out[..r].fill(0.0);
+            vmath::add_weighted(&mut out[..r], &qh[..plain], &m.kv_b[h * rows * r..], r);
+            out[r..].copy_from_slice(&qh[plain..]);
+            turn(&mut out[r..], positions[b]);
+        };
+        let out = &mut s.q[..bn * c.heads * width];
+        self.each_head(out, width, bn * c.heads * plain * r, head);
+        narrow
+    }
+
+    /// At the start of a round of the repeated layers: the stream as it is, and each token's gate.
+    fn enter_round(&self, x: &[f32], round: usize) -> (Vec<f32>, Vec<f32>) {
+        let (w, bias) = &self.loop_gates[round];
+        let mut normed = vec![0f32; w.len()];
+        let share = x
+            .chunks_exact(w.len())
+            .map(|row| {
+                rmsnorm_plain(&mut normed, row, f32::EPSILON);
+                1.0 / (1.0 + (-(dot(&normed, w) + bias)).exp())
+            })
+            .collect();
+        (x.to_vec(), share)
+    }
+
+    /// Sparse attention: stores the tokens' index keys and picks the positions each will look at. `nth` counts the layers that do
+    /// this.
+    fn choose(
+        &self,
+        x: &Indexer,
+        xb: &[f32],
+        narrow: &[f32],
+        at: &Placed<'_>,
+        caches: &mut [&mut KvCache],
+        nth: usize,
+    ) -> Vec<Chosen> {
+        let c = &self.cfg;
+        let (Some(ix), Some(a)) = (c.selects(), &c.arch.mla) else {
+            return vec![None; at.items.len()];
+        };
+        let (bn, hd) = (at.items.len(), ix.head_dim);
+        let mut q = vec![0f32; bn * ix.heads * hd];
+        x.q.matmul(narrow, bn, &mut q, self.threads);
+        let mut w = vec![0f32; bn * ix.heads];
+        x.weights.matmul(xb, bn, &mut w, self.threads);
+        let mut raw = vec![0f32; bn * hd];
+        x.k.matmul(xb, bn, &mut raw, self.threads);
+        let turn = |v: &mut [f32], pos: usize| {
+            rope(
+                &mut v[..a.rope_dim],
+                1,
+                a.rope_dim,
+                pos,
+                &self.freqs,
+                ix.interleaved,
+            )
+        };
+        let mut k = vec![0f32; hd];
+        for (b, (ci, _)) in at.items.iter().enumerate() {
+            let row = &raw[b * hd..(b + 1) * hd];
+            layernorm(&mut k, row, &x.k_norm[0], Some(&x.k_norm[1]), 1e-6);
+            turn(&mut k, at.positions[b]);
+            let bank = caches[*ci].index_layer(nth);
+            caches[*ci].push(bank, &k, &[]);
+            q[b * ix.heads * hd..(b + 1) * ix.heads * hd]
+                .chunks_exact_mut(hd)
+                .for_each(|h| turn(h, at.positions[b]));
+        }
+        let pick = |b: usize| -> Chosen {
+            let mut seen = Vec::new();
+            at.visible(b, 0, &mut seen);
+            if seen.len() <= ix.top_k {
+                return None;
+            }
+            let cache: &KvCache = &*caches[at.items[b].0];
+            let bank = cache.index_layer(nth);
+            let (q, w) = (
+                &q[b * ix.heads * hd..(b + 1) * ix.heads * hd],
+                &w[b * ix.heads..(b + 1) * ix.heads],
+            );
+            let mut row = vec![0f32; hd];
+            let mut scored: Vec<(f32, usize)> = seen
+                .iter()
+                .map(|t| {
+                    let k = match cache.row_f32(bank, true, *t, 0) {
+                        Some(k) => k,
+                        None => {
+                            cache.read(bank, true, *t, 0, &mut row);
+                            &row
+                        }
+                    };
+                    // the two constant factors (1/√head_dim, 1/√heads) do not change the order
+                    let score = q
+                        .chunks_exact(hd)
+                        .zip(w)
+                        .map(|(h, w)| w * dot(h, k).max(0.0))
+                        .sum::<f32>();
+                    (score, *t)
+                })
+                .collect();
+            scored.select_nth_unstable_by(ix.top_k - 1, |a, b| {
+                b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+            });
+            let mut best: Vec<usize> = scored[..ix.top_k].iter().map(|s| s.1).collect();
+            best.sort_unstable();
+            Some(Arc::new(best))
+        };
+        let longest = at.positions.iter().max().map_or(0, |p| p + 1);
+        if self.threads > 1 && bn * longest * ix.heads * hd >= 1 << 17 {
+            crate::matrix::pool(self.threads).install(|| {
+                use rayon::prelude::*;
+                (0..bn).into_par_iter().map(pick).collect()
+            })
+        } else {
+            (0..bn).map(pick).collect()
+        }
+    }
+
+    /// The other half: each head's weighted sum of latent vectors, expanded into its value.
+    fn latent_values(&self, m: &Latent, bn: usize, sums: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let a = c.arch.mla.as_ref().expect("checked by `validate`");
+        let (r, plain) = (a.kv_rank, c.head_dim - a.rope_dim);
+        let (width, rows) = (r + a.rope_dim, plain + a.v_dim);
+        let mut out = vec![0f32; bn * c.heads * a.v_dim];
+        self.each_head(&mut out, a.v_dim, bn * c.heads * a.v_dim * r, |(i, out)| {
+            let z = &sums[i * width..i * width + r];
+            let first = (i % c.heads) * rows + plain;
+            for (j, o) in out.iter_mut().enumerate() {
+                *o = dot(&m.kv_b[(first + j) * r..(first + j + 1) * r], z);
+            }
+        });
+        out
+    }
+
+    /// Runs `f` on every `width`-wide piece of `out`, on the thread pool when there is enough `work`.
+    fn each_head(
+        &self,
+        out: &mut [f32],
+        width: usize,
+        work: usize,
+        f: impl Fn((usize, &mut [f32])) + Sync + Send,
+    ) {
+        if self.threads > 1 && work >= 1 << 17 {
+            crate::matrix::pool(self.threads).install(|| {
+                use rayon::prelude::*;
+                out.par_chunks_mut(width).enumerate().for_each(&f);
+            });
+        } else {
+            out.chunks_exact_mut(width).enumerate().for_each(f);
+        }
+    }
+
+    /// Drops the quiet blocks of each token's feed-forward activation, when asked to.
+    fn silence(&self, h: &mut [f32]) {
+        if self.ffn_drop <= 0.0 {
+            return;
+        }
+        let (mut zero, mut all) = (0, 0);
+        for row in h.chunks_exact_mut(self.cfg.ffn) {
+            let (z, n) = ws_quant::activation::silence(row, self.ffn_drop);
+            (zero, all) = (zero + z as u64, all + n as u64);
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ffn_skipped[0].fetch_add(zero, Relaxed);
+        self.ffn_skipped[1].fetch_add(all, Relaxed);
+    }
+
     /// The routed (and shared) feed-forward of a mixture-of-experts layer. `x` holds the `bn` normalised
     /// token vectors on entry and the block's output on return. Tokens that chose the same expert are
     /// processed together, so each expert's weights are decoded once per pass.
@@ -917,27 +1601,26 @@ impl Model {
         let dim = c.dim;
         let mut logits = vec![0f32; bn * moe.experts];
         m.router.matmul(x, bn, &mut logits, self.threads);
-        // route: softmax over all experts, keep the top-k, optionally renormalise
-        let mut picks: Vec<Vec<(usize, f32)>> = Vec::with_capacity(bn);
-        for l in logits.chunks_exact_mut(moe.experts) {
-            softmax(l);
-            let mut idx: Vec<usize> = (0..moe.experts).collect();
-            idx.sort_by(|a, b| l[*b].total_cmp(&l[*a]).then(a.cmp(b)));
-            idx.truncate(moe.top_k);
-            let total: f32 = idx.iter().map(|i| l[*i]).sum();
-            picks.push(
-                idx.iter()
-                    .map(|i| (*i, if moe.norm_topk { l[*i] / total } else { l[*i] }))
-                    .collect(),
-            );
-        }
-        m.experts.observe(
-            m.layer,
-            &picks
-                .iter()
-                .map(|p| p.iter().map(|(e, _)| *e).collect())
-                .collect::<Vec<Vec<usize>>>(),
-        );
+        let picks: Vec<Vec<(usize, f32)>> = logits
+            .chunks_exact_mut(moe.experts)
+            .map(|l| {
+                let mut p = route(moe, m.bias.as_deref(), l);
+                if moe.alias.is_empty() {
+                    return p;
+                }
+                // two choices may have the same stand-in, which then runs once with both weights
+                let mut own: Vec<(usize, f32)> = Vec::with_capacity(p.len());
+                for (e, w) in p.drain(..) {
+                    let e = moe.stored(m.layer, e);
+                    match own.iter_mut().find(|(o, _)| *o == e) {
+                        Some((_, sum)) => *sum += w,
+                        None => own.push((e, w)),
+                    }
+                }
+                own
+            })
+            .collect();
+        m.experts.routed(m.layer, &picks, x);
         let mut acc = vec![0f32; bn * dim];
         let mut by_expert: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
             Default::default();
@@ -948,12 +1631,13 @@ impl Model {
         }
         for (e, tokens) in by_expert {
             let ex = m.experts.get(m.layer, e)?;
+            let refine = m.experts.refinement(m.layer, e)?;
             let n = tokens.len();
             let mut xs = vec![0f32; n * dim];
             for (i, (b, _)) in tokens.iter().enumerate() {
                 xs[i * dim..(i + 1) * dim].copy_from_slice(&x[b * dim..(b + 1) * dim]);
             }
-            let out = self.run_expert(&ex, &xs, n);
+            let out = self.run_expert(&ex, refine.as_deref(), &xs, n);
             for (i, (b, w)) in tokens.iter().enumerate() {
                 acc[b * dim..(b + 1) * dim]
                     .iter_mut()
@@ -962,7 +1646,7 @@ impl Model {
             }
         }
         if let Some(sh) = &m.shared {
-            let out = self.run_expert(&sh.expert, x, bn);
+            let out = self.run_expert(&sh.expert, None, x, bn);
             let scale: Vec<f32> = match &sh.gate {
                 Some(g) => {
                     let mut gl = vec![0f32; bn];
@@ -982,16 +1666,22 @@ impl Model {
         Ok(())
     }
 
-    fn run_expert(&self, ex: &Expert, xs: &[f32], n: usize) -> Vec<f32> {
-        let ff = ex.gate.rows();
-        let mut h = vec![0f32; n * ff];
-        let mut u = vec![0f32; n * ff];
-        ex.gate.matmul(xs, n, &mut h, self.threads);
-        ex.up.matmul(xs, n, &mut u, self.threads);
+    fn run_expert(&self, ex: &Expert, refine: Option<&Expert>, xs: &[f32], n: usize) -> Vec<f32> {
+        // base · x, plus the refinement's share where there is one
+        let product = |m: &Matrix, r: Option<&Matrix>, x: &[f32]| {
+            let mut out = vec![0f32; n * m.rows()];
+            m.matmul(x, n, &mut out, self.threads);
+            if let Some(r) = r {
+                let mut more = vec![0f32; out.len()];
+                r.matmul(x, n, &mut more, self.threads);
+                out.iter_mut().zip(more).for_each(|(o, m)| *o += m);
+            }
+            out
+        };
+        let mut h = product(&ex.gate, refine.map(|r| &r.gate), xs);
+        let u = product(&ex.up, refine.map(|r| &r.up), xs);
         activate(self.cfg.arch.activation, &mut h, &u);
-        let mut out = vec![0f32; n * self.cfg.dim];
-        ex.down.matmul(&h, n, &mut out, self.threads);
-        out
+        product(&ex.down, refine.map(|r| &r.down), &h)
     }
 
     /// Output logits for the hidden states in `s.x` at `rows`.
@@ -1003,6 +1693,7 @@ impl Model {
     fn logits_and_hidden(&self, s: &mut Scratch, rows: &[usize]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let dim = self.cfg.dim;
         let bn = rows.len();
+        let _pace = crate::pace::Pass::of(bn);
         let mut normed = vec![0.0f32; bn * dim];
         for (i, b) in rows.iter().enumerate() {
             norm(
@@ -1022,8 +1713,13 @@ impl Model {
         )
     }
 
+    /// The rotary tables (global, sliding-window layers) and the attention scale applied to rotated vectors.
+    pub(crate) fn rope_tables(&self) -> (&[f32], &[f32], f32) {
+        (&self.freqs, &self.freqs_local, self.rope_mscale)
+    }
+
     /// The output head (matrix, bias, multiplier, soft-cap) applied to `bn` final-normed hidden states.
-    fn apply_head(&self, normed: &[f32], bn: usize) -> Vec<f32> {
+    pub(crate) fn apply_head(&self, normed: &[f32], bn: usize) -> Vec<f32> {
         let vocab = self.cfg.vocab;
         let mut out = vec![0.0; bn * vocab];
         self.output
@@ -1243,9 +1939,25 @@ impl Model {
         Ok(out)
     }
 
+    fn image_row(&self, token: u32, out: &mut [f32]) -> Result<()> {
+        if self.images.row(token, out) {
+            Ok(())
+        } else {
+            Err(Error::Context(
+                "the picture this prompt refers to is no longer known".into(),
+            ))
+        }
+    }
+
     /// Writes the embedding the model gives `token` (scale and norm included) into `out`.
     pub fn embed_token(&self, token: u32, out: &mut [f32]) {
         let c = &self.cfg;
+        if token >= crate::vision::IMAGE_BASE {
+            if self.image_row(token, out).is_err() {
+                out.fill(0.0);
+            }
+            return;
+        }
         self.embed.row(token as usize, out);
         if let Some(k) = c.arch.embed_scale {
             out.iter_mut().for_each(|v| *v *= k);
@@ -1300,19 +2012,38 @@ impl Model {
     /// Equivalent — bit for bit — to calling [`forward`](Self::forward) on
     /// each sequence separately, but the weights are read once.
     pub fn decode_batch(&self, slots: &mut [Slot<'_>]) -> Result<Vec<Vec<f32>>> {
-        if slots.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut s = Scratch::new(&self.cfg, slots.len());
-        let items: Vec<(usize, u32)> = slots
+        let mut runs: Vec<Run<'_>> = slots
+            .iter_mut()
+            .map(|s| Run {
+                cache: &mut *s.cache,
+                tokens: vec![s.token],
+            })
+            .collect();
+        let out = self.decode_runs(&mut runs)?;
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// As [`decode_batch`](Self::decode_batch) with any number of consecutive tokens per sequence; returns the logits after
+    /// each of them. Tokens after the first are usually guesses: truncate a cache to take wrong ones back.
+    pub fn decode_runs(&self, runs: &mut [Run<'_>]) -> Result<Vec<Vec<Vec<f32>>>> {
+        let items: Vec<(usize, u32)> = runs
             .iter()
             .enumerate()
-            .map(|(i, sl)| (i, sl.token))
+            .flat_map(|(i, r)| r.tokens.iter().map(move |t| (i, *t)))
             .collect();
-        let mut caches: Vec<&mut KvCache> = slots.iter_mut().map(|sl| &mut *sl.cache).collect();
+        if items.is_empty() {
+            return Ok(runs.iter().map(|_| Vec::new()).collect());
+        }
+        let mut s = Scratch::new(&self.cfg, items.len());
+        let lens: Vec<usize> = runs.iter().map(|r| r.tokens.len()).collect();
+        let mut caches: Vec<&mut KvCache> = runs.iter_mut().map(|r| &mut *r.cache).collect();
         self.step_batch(&mut caches, &items, &mut s, usize::MAX, None)?;
-        let rows: Vec<usize> = (0..slots.len()).collect();
-        Ok(self.logits_batch(&mut s, &rows))
+        let rows: Vec<usize> = (0..items.len()).collect();
+        let mut logits = self.logits_batch(&mut s, &rows).into_iter();
+        Ok(lens
+            .into_iter()
+            .map(|n| logits.by_ref().take(n).collect())
+            .collect())
     }
 }
 
@@ -1335,29 +2066,313 @@ fn norm(c: &Config, out: &mut [f32], x: &[f32], w: &[f32], bias: Option<&[f32]>)
 }
 
 /// `x ← act(x)`, element-wise (feed-forwards without a gate).
+/// RMS-norms every row of `xs` in place.
+fn renorm(xs: &mut [f32], w: &[f32], eps: f32) {
+    for row in xs.chunks_exact_mut(w.len()) {
+        let raw = row.to_vec();
+        rmsnorm(row, &raw, w, eps);
+    }
+}
+
 fn activate_plain(a: Activation, x: &mut [f32]) {
     match a {
-        Activation::Silu => x.iter_mut().for_each(|v| *v = silu(*v)),
-        Activation::GeluTanh => x.iter_mut().for_each(|v| *v = gelu_tanh(*v)),
+        Activation::Silu => vmath::silu_all(x),
+        Activation::GeluTanh => vmath::gelu_tanh_all(x),
         Activation::Gelu => x.iter_mut().for_each(|v| *v = gelu(*v)),
         Activation::Relu => x.iter_mut().for_each(|v| *v = v.max(0.0)),
+        Activation::ReluSquared => x.iter_mut().for_each(|v| *v = v.max(0.0).powi(2)),
+    }
+}
+
+/// The experts one token goes to, with their weights: scores by the model's gate, the best `top_k`, optionally renormalised.
+fn route(moe: &crate::config::Moe, bias: Option<&[f32]>, l: &mut [f32]) -> Vec<(usize, f32)> {
+    use crate::config::Gate;
+    let order = |a: f32, b: f32, i: usize, j: usize| b.total_cmp(&a).then(i.cmp(&j));
+    // the experts of the `keep` best groups
+    let within = |s: &[f32], groups: usize, keep: usize, best: usize| -> Vec<usize> {
+        let size = s.len() / groups;
+        let worth: Vec<f32> = s
+            .chunks_exact(size)
+            .map(|g| {
+                let mut g = g.to_vec();
+                g.sort_by(|a, b| b.total_cmp(a));
+                g.iter().take(best).sum()
+            })
+            .collect();
+        let mut g: Vec<usize> = (0..groups).collect();
+        g.sort_by(|a, b| order(worth[*a], worth[*b], *a, *b));
+        g.truncate(keep);
+        g.iter().flat_map(|g| g * size..(g + 1) * size).collect()
+    };
+    let choice: Vec<f32>;
+    let (mut idx, by): (Vec<usize>, &[f32]) = match moe.gate {
+        Gate::Softmax => {
+            softmax(l);
+            ((0..l.len()).collect(), l)
+        }
+        Gate::SoftmaxGroups { groups, keep } => {
+            softmax(l);
+            (within(l, groups, keep, 1), l)
+        }
+        Gate::Sigmoid { groups, keep } => {
+            l.iter_mut().for_each(|v| *v = 1.0 / (1.0 + (-*v).exp()));
+            choice = match bias {
+                Some(b) => l.iter().zip(b).map(|(s, b)| s + b).collect(),
+                None => l.to_vec(),
+            };
+            (within(&choice, groups, keep, 2), &choice)
+        }
+    };
+    idx.sort_by(|a, b| order(by[*a], by[*b], *a, *b));
+    idx.truncate(moe.top_k);
+    let total: f32 = idx.iter().map(|i| l[*i]).sum();
+    idx.iter()
+        .map(|i| {
+            let w = if moe.norm_topk { l[*i] / total } else { l[*i] };
+            (*i, w * moe.scale)
+        })
+        .collect()
+}
+
+/// What attending needs to know about a pass at one layer; shared by the threads that compute its heads.
+struct Attend<'a, 'c> {
+    c: &'a Config,
+    /// Rows per position in the cache.
+    kv_rows: usize,
+    /// How much of a stored row is value.
+    values: usize,
+    /// Which bank of the cache holds the context.
+    bank: usize,
+    local: bool,
+    /// In later rounds of repeated layers: the round's own bank, and how many of the latest positions of it are seen.
+    recent: Option<(usize, usize)>,
+    /// Per item the positions of `bank` it looks at, where sparse attention chose some.
+    chosen: &'a [Chosen],
+    scale: f32,
+    caches: &'a [&'c mut KvCache],
+    base: &'a [usize],
+    positions: &'a [usize],
+    items: &'a [(usize, u32)],
+    tree: Option<&'a TreeShape>,
+}
+
+/// Where the tokens of a pass stand.
+struct Placed<'a> {
+    items: &'a [(usize, u32)],
+    base: &'a [usize],
+    positions: &'a [usize],
+    tree: Option<&'a TreeShape>,
+}
+
+impl Placed<'_> {
+    /// Appends the cache positions item `b` may look at, from `first` on. In a token tree an item sees the cache prefix and its
+    /// own ancestors only, in position order, so its scores are summed exactly as if that branch had run alone.
+    fn visible(&self, b: usize, first: usize, out: &mut Vec<usize>) {
+        match self.tree {
+            None => out.extend(first..self.positions[b] + 1),
+            Some(t) => {
+                let base = self.base[self.items[b].0];
+                out.extend(first..base);
+                out.extend(
+                    t.anc[b]
+                        .iter()
+                        .filter(|a| base + t.depth[**a] >= first)
+                        .map(|a| base + a),
+                );
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AttendScratch {
+    scores: Vec<f32>,
+    row: Vec<f32>,
+    /// Cache slots one tree node attends to.
+    slots: Vec<usize>,
+}
+
+/// Positions of one bank: a run, or a list.
+#[derive(Clone, Copy)]
+enum Seen<'a> {
+    Run(usize, usize),
+    List(&'a [usize]),
+}
+
+impl Seen<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Seen::Run(a, b) => b - a,
+            Seen::List(l) => l.len(),
+        }
+    }
+
+    fn at(&self, i: usize) -> usize {
+        match self {
+            Seen::Run(a, _) => a + i,
+            Seen::List(l) => l[i],
+        }
+    }
+}
+
+impl Attend<'_, '_> {
+    /// Head `h` of item `b`: scores against every visible key, softmax, weighted sum of the values.
+    fn head(&self, b: usize, h: usize, qh: &[f32], out: &mut [f32], tmp: &mut AttendScratch) {
+        let c = self.c;
+        let pos = self.positions[b];
+        let cache: &KvCache = &*self.caches[self.items[b].0];
+        let at = Placed {
+            items: self.items,
+            base: self.base,
+            positions: self.positions,
+            tree: self.tree,
+        };
+        // sliding-window layers see only the most recent `window` positions
+        let first = match (self.local, c.arch.sliding_window) {
+            (true, Some(w)) => (pos + 1).saturating_sub(w),
+            _ => 0,
+        };
+        let late = self
+            .recent
+            .map(|(bank, w)| (bank, (pos + 1).saturating_sub(w)));
+        let chosen = self.chosen.get(b).and_then(|c| c.as_ref());
+        tmp.slots.clear();
+        let mut cut = 0;
+        if self.tree.is_some() {
+            if chosen.is_none() {
+                at.visible(b, first, &mut tmp.slots);
+            }
+            cut = tmp.slots.len();
+            if let Some((_, from)) = late {
+                at.visible(b, from, &mut tmp.slots);
+            }
+        }
+        let run = |from: usize, listed: std::ops::Range<usize>| match self.tree {
+            Some(_) => Seen::List(&tmp.slots[listed]),
+            None => Seen::Run(from, pos + 1),
+        };
+        // one softmax over both banks
+        let banks = [
+            Some((
+                self.bank,
+                chosen.map_or_else(|| run(first, 0..cut), |c| Seen::List(c)),
+            )),
+            late.map(|(bank, from)| (bank, run(from, cut..tmp.slots.len()))),
+        ];
+        let kvh = h / (c.heads / self.kv_rows);
+        tmp.row.resize(qh.len(), 0.0);
+        let total = banks.iter().flatten().map(|(_, s)| s.len()).sum();
+        tmp.scores.resize(total, 0.0);
+        let row = &mut tmp.row[..];
+        let mut done = 0;
+        for (bank, seen) in banks.iter().flatten() {
+            let scores = &mut tmp.scores[done..done + seen.len()];
+            self.score(cache, *bank, kvh, qh, *seen, scores, row);
+            done += seen.len();
+        }
+        softmax(&mut tmp.scores);
+        out.fill(0.0);
+        let out = &mut out[..self.values];
+        let mut done = 0;
+        for (bank, seen) in banks.iter().flatten() {
+            let scores = &tmp.scores[done..done + seen.len()];
+            Self::gather(cache, *bank, kvh, *seen, scores, out, row);
+            done += seen.len();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score(
+        &self,
+        cache: &KvCache,
+        li: usize,
+        kvh: usize,
+        qh: &[f32],
+        seen: Seen<'_>,
+        scores: &mut [f32],
+        row: &mut [f32],
+    ) {
+        let tiled = cache.tiled_keys(li);
+        let mut ready = false;
+        if let (true, Seen::Run(first, n)) = (tiled, seen) {
+            // 8 positions per pass from the tiled keys; the scale and soft-cap follow below
+            cache.tile_scores(li, kvh, qh, first, n, scores);
+            ready = true;
+        }
+        for (i, sc) in scores.iter_mut().enumerate() {
+            let t = seen.at(i);
+            let raw = if ready {
+                *sc
+            } else if tiled {
+                cache.tile_score(li, kvh, qh, t)
+            } else {
+                match cache.row_f32(li, true, t, kvh) {
+                    Some(kr) => dot(qh, kr),
+                    None => {
+                        cache.read(li, true, t, kvh, row);
+                        dot(qh, row)
+                    }
+                }
+            } * self.scale;
+            *sc = match self.c.arch.attn_softcap {
+                Some(cap) => cap * (raw / cap).tanh(),
+                None => raw,
+            };
+        }
+    }
+
+    /// Adds the weighted values of one bank to `out`.
+    fn gather(
+        cache: &KvCache,
+        li: usize,
+        kvh: usize,
+        seen: Seen<'_>,
+        scores: &[f32],
+        out: &mut [f32],
+        row: &mut [f32],
+    ) {
+        let n_att = seen.len();
+        let mut i = 0;
+        while i < n_att {
+            let t = seen.at(i);
+            // neighbouring positions lie a fixed distance apart inside a block: take the whole run at once
+            if let Some((rows, stride)) = cache.run_f32(li, t, kvh) {
+                let most = (rows.len().div_ceil(stride)).min(n_att - i);
+                let run = match seen {
+                    Seen::Run(..) => most,
+                    Seen::List(v) => (1..most).find(|k| v[i + k] != t + k).unwrap_or(most),
+                };
+                vmath::add_weighted(out, &scores[i..i + run], rows, stride);
+                i += run;
+            } else {
+                cache.read(li, false, t, kvh, row);
+                vmath::add_weighted(out, &scores[i..=i], row, row.len());
+                i += 1;
+            }
+        }
     }
 }
 
 /// `gate ← act(gate) · up`, element-wise.
 fn activate(a: Activation, gate: &mut [f32], up: &[f32]) {
     match a {
-        Activation::Silu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = silu(*g) * u),
-        Activation::GeluTanh => gate
-            .iter_mut()
-            .zip(up)
-            .for_each(|(g, u)| *g = gelu_tanh(*g) * u),
+        Activation::Silu => vmath::silu_gate(gate, up),
+        Activation::GeluTanh => vmath::gelu_tanh_gate(gate, up),
         Activation::Gelu => gate.iter_mut().zip(up).for_each(|(g, u)| *g = gelu(*g) * u),
         Activation::Relu => gate
             .iter_mut()
             .zip(up)
             .for_each(|(g, u)| *g = g.max(0.0) * u),
+        Activation::ReluSquared => gate
+            .iter_mut()
+            .zip(up)
+            .for_each(|(g, u)| *g = g.max(0.0).powi(2) * u),
     }
+}
+
+/// [`activate`] for the resident decoder's host reference.
+pub(crate) fn activate_pub(a: Activation, gate: &mut [f32], up: &[f32]) {
+    activate(a, gate, up)
 }
 
 /// A finished token-tree pass whose output head has not been applied yet.
@@ -1420,6 +2435,12 @@ impl TreeShape {
     }
 }
 
+/// Several consecutive tokens of one sequence, with the cache they extend.
+pub struct Run<'a> {
+    pub cache: &'a mut KvCache,
+    pub tokens: Vec<u32>,
+}
+
 /// One sequence's next token to feed, with the cache it extends.
 pub struct Slot<'a> {
     pub cache: &'a mut KvCache,
@@ -1435,19 +2456,17 @@ struct Scratch {
     att: Vec<f32>,
     hb: Vec<f32>,
     hb2: Vec<f32>,
-    scores: Vec<f32>,
     row: Vec<f32>,
     row2: Vec<f32>,
     gate: Vec<f32>,
     /// Parallel-residual blocks: the feed-forward input, normed from the block's input before attention is added.
     pnorm: Vec<f32>,
-    /// Cache slots one tree node attends to (see `step_batch`).
+    attend: AttendScratch,
     /// When set, the pass starts from these rows (`batch × dim`) instead of looking tokens up.
     inject: Option<Vec<f32>>,
     /// Layers whose output residual is copied into `captured` (`bn × capture.len() × dim`).
     capture: Vec<usize>,
     captured: Vec<f32>,
-    slots: Vec<usize>,
 }
 
 impl Scratch {
@@ -1455,13 +2474,13 @@ impl Scratch {
         Scratch {
             x: vec![0.0; batch * c.dim],
             xb: vec![0.0; batch * c.dim],
-            q: vec![0.0; batch * c.q_dim()],
-            k: vec![0.0; batch * c.kv_dim()],
-            v: vec![0.0; batch * c.kv_dim()],
-            att: vec![0.0; batch * c.q_dim()],
+            q: vec![0.0; batch * c.heads * c.kv_shape().1],
+            k: vec![0.0; batch * c.kv_shape().0 * c.kv_shape().1],
+            v: vec![0.0; batch * c.kv_shape().0 * c.kv_shape().1],
+            att: vec![0.0; batch * c.heads * c.kv_shape().1],
             hb: vec![0.0; batch * c.ffn],
             hb2: vec![0.0; batch * c.ffn],
-            scores: vec![0.0; c.max_seq],
+            attend: AttendScratch::default(),
             row: vec![0.0; c.head_dim],
             row2: vec![0.0; c.dim],
             gate: vec![
@@ -1483,7 +2502,6 @@ impl Scratch {
             inject: None,
             capture: Vec::new(),
             captured: Vec::new(),
-            slots: Vec::new(),
         }
     }
 }

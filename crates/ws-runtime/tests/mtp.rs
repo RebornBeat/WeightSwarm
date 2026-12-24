@@ -299,6 +299,7 @@ mod loading {
         std::fs::write(src.join("model.safetensors"), set.safetensors("F32")).unwrap();
         let p = provider_for(&src, &store);
         let o = LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -366,6 +367,7 @@ mod loading {
             &p,
             &cfg,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -451,6 +453,7 @@ mod eagle {
             &p,
             &cfg,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -494,6 +497,7 @@ mod eagle {
             &p,
             &cfg,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -510,6 +514,7 @@ mod eagle {
                 &plain,
                 &cfg,
                 &LoadOptions {
+                    prepack: false,
                     quantize: None,
                     threads: 1,
                     adapter: None

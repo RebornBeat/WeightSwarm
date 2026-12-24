@@ -31,6 +31,9 @@ pub struct PlanRequest<'a> {
     pub vram_reserve: u64,
     /// Measured results, when available.
     pub measured: Option<&'a ProfileStore>,
+    /// What other machines of the same kind measured. A starting point only: any local measurement of the same
+    /// configuration replaces it.
+    pub priors: Option<&'a ProfileStore>,
     /// Prefer exactness-preserving speculation only.
     pub require_exact_speculation: bool,
 }
@@ -38,6 +41,8 @@ pub struct PlanRequest<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Source {
     Predicted,
+    /// Taken from other machines' measurements.
+    Population,
     /// Blended with this many local measurements.
     Measured(usize),
 }
@@ -158,7 +163,7 @@ pub fn plan(req: &PlanRequest<'_>) -> Plan {
             // measured profiles override predictions
             let mut decode = pred.decode_tps;
             let mut source = Source::Predicted;
-            if let Some(store) = req.measured {
+            if req.measured.is_some() || req.priors.is_some() {
                 let key = ProfileKey {
                     family: req.model.name.clone(),
                     model_core: v.name.clone(),
@@ -168,9 +173,19 @@ pub fn plan(req: &PlanRequest<'_>) -> Plan {
                     runtime: backend.name().into(),
                     workload: String::new(),
                 };
-                if let Some((_, s)) = store.best_available(&key, "decode_tps", 3) {
-                    decode = blend(pred.decode_tps, s.mean, s.n, 3.0);
+                let local = req
+                    .measured
+                    .and_then(|m| m.best_available(&key, "decode_tps", 3));
+                let cohort = req
+                    .priors
+                    .and_then(|p| p.best_available(&key, "decode_tps", 1));
+                if let Some((_, s)) = local {
+                    let start = cohort.map_or(pred.decode_tps, |(_, c)| c.mean);
+                    decode = blend(start, s.mean, s.n, 3.0);
                     source = Source::Measured(s.n);
+                } else if let Some((_, c)) = cohort {
+                    decode = c.mean;
+                    source = Source::Population;
                 }
             }
             // speculation only helps a resident, memory-bound decode
@@ -304,6 +319,10 @@ pub fn plan(req: &PlanRequest<'_>) -> Plan {
         Source::Predicted => {
             reasons.push("speed is a roofline prediction; no local measurements yet".into())
         }
+        Source::Population => reasons.push(
+            "speed is the median other machines of this kind reported; measure here to replace it"
+                .into(),
+        ),
         Source::Measured(n) => {
             reasons.push(format!("speed is corrected by {n} local measurement(s)"))
         }
@@ -383,6 +402,7 @@ mod tests {
             fetch_bps: 50e6,
             vram_reserve: 1 << 30,
             measured: None,
+            priors: None,
             require_exact_speculation: true,
         }
     }
@@ -559,6 +579,7 @@ mod tests {
         }
         let corrected = plan(&PlanRequest {
             measured: Some(&store),
+            priors: None,
             ..req(&m, &h, Profile::MaxSpeed)
         });
         let c = corrected.chosen.as_ref().unwrap();

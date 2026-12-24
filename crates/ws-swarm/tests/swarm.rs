@@ -570,8 +570,10 @@ async fn repair_restores_redundancy_after_node_loss() {
     let before = owner.audit_chunk(&chunks[0]).await.unwrap();
     assert_eq!(before.live.len(), 9);
 
-    // three holders vanish
-    for n in &nodes[4..7] {
+    // two holders vanish: no node holds more than three of the nine, so three always remain
+    let mut holders: Vec<_> = nodes[1..].iter().collect();
+    holders.sort_by_key(|n| std::cmp::Reverse(n.frags.indexes(&chunks[0]).unwrap().len()));
+    for n in &holders[..2] {
         n.shutdown().await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -605,6 +607,66 @@ async fn repair_restores_redundancy_after_node_loss() {
             after.live.len() >= worst_before.min(8) && after.margin() >= 3,
             "chunk {c} after repair: {after:?} (worst before {worst_before})"
         );
+    }
+}
+
+#[tokio::test]
+async fn nodes_repair_lost_fragments_by_themselves() {
+    use ws_swarm::swarm::Upkeep;
+    let params = Params::new(3, 9).unwrap();
+    let (nodes, _homes, model, _) = cluster_with_diffused_model(7, params, 200_000).await;
+    let chunks: Vec<ObjectId> = model.manifest.unique_chunk_ids().into_iter().collect();
+    // see above for why not three
+    for n in &nodes[5..7] {
+        n.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let u = Upkeep {
+        // five beyond the three needed
+        margin_percent: 170,
+        audit: 2,
+        challenges: 1,
+        ..Default::default()
+    };
+    // a node that is not the publisher does the work, two objects at a time
+    let worker = &nodes[1];
+    assert_eq!(worker.commitments.chunks().len(), chunks.len());
+    let mut lost = false;
+    for c in &chunks {
+        lost |= worker.audit_chunk(c).await.unwrap().live.len() < 8;
+    }
+    let mut cursor = 0;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (mut rounds, mut placed) = (0, 0);
+    loop {
+        let r = worker.upkeep_once(&u, &mut cursor).await;
+        assert!(
+            r.audited > 0 && r.audited <= 2 && r.challenged <= 1,
+            "{r:?}"
+        );
+        rounds += 1;
+        placed += r.fragments_placed;
+        // a fetch that ran into a dead holder is taken up again in a later round
+        if rounds * 2 >= chunks.len() {
+            let mut ok = true;
+            for c in &chunks {
+                ok &= worker.audit_chunk(c).await.unwrap().margin() >= 3;
+            }
+            if ok {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            let mut state = Vec::new();
+            for c in &chunks {
+                let a = worker.audit_chunk(c).await.unwrap();
+                state.push(format!("{} {:?} of k {}", c, a.live, a.margin()));
+            }
+            panic!("not repaired after {rounds} rounds, {placed} placed, last {r:?}: {state:#?}");
+        }
+    }
+    if lost {
+        assert!(placed > 0, "something was lost, so something was placed");
     }
 }
 
@@ -920,6 +982,35 @@ async fn population_priors_flow_through_the_swarm_without_leaking_individuals() 
             .unwrap()
             .is_none()
     );
+    // which experts a model uses travels the same way
+    let model = ObjectId::of(b"a mixture");
+    let hot = |e: usize| {
+        vec![
+            vec![],
+            ws_telemetry::shares(
+                &(0..8)
+                    .map(|i| if i == e { 9.0 } else { 1.0 })
+                    .collect::<Vec<_>>(),
+            ),
+        ]
+    };
+    for n in &nodes[..3] {
+        assert!(n.submit_usage(&model, hot(2)).await.unwrap() >= 1);
+    }
+    assert!(
+        nodes[8].fetch_usage(&model).await.unwrap().is_none(),
+        "three are too few"
+    );
+    assert!(nodes[3].submit_usage(&model, hot(2)).await.unwrap() >= 1);
+    assert!(nodes[4].submit_usage(&model, hot(5)).await.unwrap() >= 1);
+    assert!(nodes[5].submit_usage(&model, hot(2)).await.unwrap() >= 1);
+    let (n, usage) = nodes[8]
+        .fetch_usage(&model)
+        .await
+        .unwrap()
+        .expect("enough now");
+    assert!((4..=6).contains(&n), "{n}");
+    assert!(usage[1][2] > 5 * usage[1][5], "{usage:?}");
     // a metric nobody reported has none either
     assert!(
         nodes[8]

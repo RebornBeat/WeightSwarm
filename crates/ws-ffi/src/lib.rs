@@ -14,6 +14,9 @@ use ws_provider::{
 };
 use ws_store::ObjectStore;
 
+mod session;
+pub use session::*;
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WsStatus {
@@ -103,6 +106,19 @@ fn opts(lane: c_int, deadline_ms: u64) -> Option<ReadOptions> {
         o = o.with_deadline(Duration::from_millis(deadline_ms));
     }
     Some(o)
+}
+
+fn runtime() -> Result<Arc<Runtime>, Error> {
+    Ok(Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ws-ffi")
+            .build()?,
+    ))
+}
+
+fn json_out(v: &serde_json::Value) -> *mut c_char {
+    CString::new(v.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 pub struct WsStore {
@@ -196,14 +212,10 @@ pub unsafe extern "C" fn ws_provider_open(
         if ram_budget > 0 {
             cfg.ram_budget = ram_budget;
         }
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("ws-ffi")
-            .build()
-        {
-            Ok(rt) => Arc::new(rt),
+        let rt = match runtime() {
+            Ok(rt) => rt,
             Err(e) => {
-                fail(e.into());
+                fail(e);
                 return std::ptr::null_mut();
             }
         };
@@ -367,6 +379,33 @@ pub unsafe extern "C" fn ws_range_read(
                 }
             }
             Err(e) => fail(e),
+        }
+    })
+}
+
+/// Size in bytes of a file of the manifest (the file a ranged read addresses).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ws_file_size_get(
+    p: *const WsProvider,
+    file: *const c_char,
+    out: *mut u64,
+) -> WsStatus {
+    guarded(WsStatus::Internal, || {
+        let (Some(p), Some(file)) = (unsafe { p.as_ref() }, unsafe { cstr(file) }) else {
+            return invalid("null provider or bad file");
+        };
+        if out.is_null() {
+            return invalid("null out");
+        }
+        match p.provider.manifest().files.iter().find(|f| f.path == file) {
+            Some(f) => {
+                unsafe { *out = f.size };
+                WsStatus::Ok
+            }
+            None => {
+                set_error(format!("no file named {file:?} in the manifest"));
+                WsStatus::NotFound
+            }
         }
     })
 }

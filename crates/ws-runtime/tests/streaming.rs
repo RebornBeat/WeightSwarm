@@ -104,6 +104,7 @@ async fn a_streamed_model_gives_the_same_answers_as_a_resident_one_in_a_fraction
         &p,
         &cfg(),
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -116,6 +117,7 @@ async fn a_streamed_model_gives_the_same_answers_as_a_resident_one_in_a_fraction
         &p,
         &cfg(),
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -163,6 +165,7 @@ async fn a_streamed_model_gives_the_same_answers_as_a_resident_one_in_a_fraction
 async fn prefetching_ahead_hides_fetch_latency() {
     let (p, _h) = provider(Duration::from_millis(15));
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,
@@ -212,6 +215,7 @@ impl Sink for Collect {
 async fn batching_amortises_streaming_one_pass_of_layers_serves_every_sequence() {
     let (p, _h) = provider(Duration::ZERO);
     let opts = LoadOptions {
+        prepack: false,
         quantize: None,
         threads: 1,
         adapter: None,
@@ -255,6 +259,7 @@ async fn batching_amortises_streaming_one_pass_of_layers_serves_every_sequence()
                     sampler: SamplerConfig::greedy(),
                     sink: Box::new(Collect(o.clone())),
                     constraint: None,
+                    meta: Default::default(),
                 });
             }
             be.run_to_completion();
@@ -310,6 +315,7 @@ async fn missing_tensors_are_reported_before_streaming_starts() {
         &p,
         &bigger,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,

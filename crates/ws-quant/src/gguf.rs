@@ -10,6 +10,54 @@ pub enum Meta {
     U64(u64),
     F32(f32),
     Bool(bool),
+    /// A value as another file stores it: the type number and the bytes after it.
+    Raw(u32, Vec<u8>),
+}
+
+/// The metadata of a GGUF file, unread, so that another file can carry the same. `None` when `bytes` ends too early.
+pub fn metadata(bytes: &[u8]) -> Option<Vec<(String, Meta)>> {
+    fn num(b: &mut &[u8], n: usize) -> Option<u64> {
+        let (v, rest) = b.split_at_checked(n)?;
+        *b = rest;
+        let mut x = [0u8; 8];
+        x[..n].copy_from_slice(v);
+        Some(u64::from_le_bytes(x))
+    }
+    fn skip(b: &mut &[u8], ty: u64) -> Option<()> {
+        let n = match ty {
+            0 | 1 | 7 => 1,
+            2 | 3 => 2,
+            4..=6 => 4,
+            8 => usize::try_from(num(b, 8)?).ok()?,
+            10..=12 => 8,
+            9 => {
+                let (ty, n) = (num(b, 4)?, num(b, 8)?);
+                // no arrays of arrays in this format's use
+                (ty != 9).then_some(())?;
+                return (0..n).try_for_each(|_| skip(b, ty));
+            }
+            _ => return None,
+        };
+        *b = b.split_at_checked(n)?.1;
+        Some(())
+    }
+    let mut b = bytes.strip_prefix(b"GGUF")?;
+    let (_version, _tensors, kvs) = (num(&mut b, 4)?, num(&mut b, 8)?, num(&mut b, 8)?);
+    let mut out = Vec::new();
+    for _ in 0..kvs {
+        let n = usize::try_from(num(&mut b, 8)?).ok()?;
+        let (key, rest) = b.split_at_checked(n)?;
+        b = rest;
+        let ty = num(&mut b, 4)?;
+        let start = b;
+        skip(&mut b, ty)?;
+        let value = start[..start.len() - b.len()].to_vec();
+        out.push((
+            String::from_utf8_lossy(key).into_owned(),
+            Meta::Raw(ty as u32, value),
+        ));
+    }
+    Some(out)
 }
 
 pub struct OutTensor {
@@ -79,6 +127,10 @@ pub fn write<W: Write>(
             Meta::F32(x) => {
                 head.extend_from_slice(&6u32.to_le_bytes());
                 head.extend_from_slice(&x.to_le_bytes());
+            }
+            Meta::Raw(ty, v) => {
+                head.extend_from_slice(&ty.to_le_bytes());
+                head.extend_from_slice(v);
             }
             Meta::Bool(x) => {
                 head.extend_from_slice(&7u32.to_le_bytes());

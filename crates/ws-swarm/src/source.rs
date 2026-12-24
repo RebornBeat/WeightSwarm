@@ -164,6 +164,8 @@ pub struct SwarmSource {
     cfg: FetchConfig,
     cache: Mutex<HashMap<ObjectId, (Instant, Vec<ProviderRecord>)>>,
     summaries: Arc<SummaryBook>,
+    /// This node's own fragments: they count towards the `k` a chunk needs.
+    fragments: Option<crate::fragstore::FragmentStore>,
     name: &'static str,
 }
 
@@ -191,6 +193,7 @@ impl SwarmSource {
             cfg,
             cache: Mutex::new(HashMap::new()),
             summaries: Arc::default(),
+            fragments: None,
             name: "swarm",
         }
     }
@@ -211,6 +214,7 @@ impl SwarmSource {
             cfg,
             cache: Mutex::new(HashMap::new()),
             summaries: Arc::default(),
+            fragments: None,
             name: "lan",
         }
     }
@@ -268,6 +272,11 @@ impl SwarmSource {
     /// Reports into `stats` instead of this source's own.
     pub fn with_stats(mut self, stats: Arc<FetchStats>) -> Self {
         self.stats = stats;
+        self
+    }
+
+    pub fn with_fragments(mut self, own: crate::fragstore::FragmentStore) -> Self {
+        self.fragments = Some(own);
         self
     }
 
@@ -364,7 +373,8 @@ impl SwarmSource {
     async fn fetch_whole(&self, holders: Vec<Contact>, id: ObjectId, len: u32) -> Option<Bytes> {
         let ids: Vec<NodeId> = holders.iter().map(|c| c.id).collect();
         let by_id: HashMap<NodeId, Contact> = holders.iter().map(|c| (c.id, *c)).collect();
-        let ranked = self.order_by_summary(self.node.peers().rank(&ids), &id);
+        let ranked =
+            self.order_by_summary(self.node.peers().rank_near(&ids, self.node.local_ip()), &id);
         let mut queue = ranked.into_iter().map(|n| by_id[&n]);
         let mut inflight = FuturesUnordered::new();
         let mut launched = 0usize;
@@ -427,7 +437,22 @@ impl SwarmSource {
                 }
             }
         }
-        if holders.len() < k {
+        let mut got: Vec<ws_erasure::Fragment> = Vec::new();
+        if let Some(own) = self.fragments.clone() {
+            got = tokio::task::spawn_blocking(move || {
+                let all = own.indexes(&chunk).unwrap_or_default();
+                all.into_iter()
+                    .filter_map(|i| own.get(&chunk, i).ok().flatten())
+                    .filter(|f| f.verify(&commitment))
+                    .take(k)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+        }
+        let mut have: HashSet<u16> = got.iter().map(|f| f.index).collect();
+        holders.retain(|i, _| !have.contains(i));
+        if holders.len() + got.len() < k {
             return None;
         }
         // Candidate (index, holder) pairs in preference order: scarcest
@@ -441,7 +466,7 @@ impl SwarmSource {
         let mut alternates: Vec<(u16, Contact)> = Vec::new();
         for i in &order {
             let ids: Vec<NodeId> = holders[i].iter().map(|c| c.id).collect();
-            let ranked = self.node.peers().rank(&ids);
+            let ranked = self.node.peers().rank_near(&ids, self.node.local_ip());
             let best = ranked
                 .iter()
                 .copied()
@@ -459,10 +484,8 @@ impl SwarmSource {
 
         let window = k + self.cfg.fragment_extra;
         let mut inflight = FuturesUnordered::new();
-        let mut got: Vec<ws_erasure::Fragment> = Vec::new();
-        let mut have: HashSet<u16> = HashSet::new();
         let mut asked: HashSet<u16> = HashSet::new();
-        loop {
+        while got.len() < k {
             // keep `window` requests outstanding, one per distinct index
             while inflight.len() + got.len() < window.max(k) {
                 let Some(pos) = queue
@@ -563,7 +586,7 @@ impl ObjectSource for SwarmSource {
 impl SwarmSource {
     async fn fetch_timed(&self, id: &ObjectId, len: u32) -> Result<Option<Bytes>> {
         let records = self.providers(id).await;
-        if records.is_empty() {
+        if records.is_empty() && self.fragments.is_none() {
             return Ok(None);
         }
         let whole: Vec<Contact> = records

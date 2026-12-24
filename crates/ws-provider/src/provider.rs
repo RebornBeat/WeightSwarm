@@ -33,6 +33,9 @@ pub struct ProviderConfig {
     pub max_concurrent_fetches: usize,
     /// L2 RAM cache budget in bytes.
     pub ram_budget: u64,
+    /// A second budget where chunks evicted from RAM are kept compressed (0: none). Worth it when the store is slower to
+    /// read than the CPU is to unpack: a network, a hard disk.
+    pub compressed_ram: u64,
     /// Lane weights: inference, prefetch, background, seeding.
     pub lane_weights: [u32; 4],
     /// Chunks requested concurrently by a single read.
@@ -42,11 +45,19 @@ pub struct ProviderConfig {
     pub mmap: bool,
 }
 
+static COMPRESSED_RAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `compressed_ram` that [`ProviderConfig::default`] gives from now on.
+pub fn set_default_compressed_ram(bytes: u64) {
+    COMPRESSED_RAM.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         ProviderConfig {
             max_concurrent_fetches: 32,
             ram_budget: 512 * 1024 * 1024,
+            compressed_ram: COMPRESSED_RAM.load(std::sync::atomic::Ordering::Relaxed),
             lane_weights: DEFAULT_WEIGHTS,
             read_parallelism: 8,
             // on unless WEIGHTSWARM_NO_MMAP is set (to anything), as WEIGHTSWARM_NO_SIMD turns SIMD off
@@ -354,7 +365,7 @@ impl WeightProvider {
                 index,
                 sources,
                 l3,
-                ram: RamCache::new(cfg.ram_budget),
+                ram: RamCache::with_compressed(cfg.ram_budget, cfg.compressed_ram),
                 sched: Scheduler::new(cfg.max_concurrent_fetches, cfg.lane_weights),
                 inflight: Mutex::new(HashMap::new()),
                 counters: Counters::default(),

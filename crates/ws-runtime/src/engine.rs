@@ -40,6 +40,56 @@ pub struct Engine {
     cache: KvCache,
     tokens: Vec<u32>,
     pub stats: Stats,
+    /// Adjust the draft length of the speculative methods to how many drafts are accepted (on by default); the length
+    /// given to them is then the maximum. Never changes greedy output, and depends on no clock, so sampled output stays
+    /// reproducible for a seed.
+    pub adaptive: bool,
+    /// What drafting one token costs, as a share of a full decode step (0 for n-gram lookup).
+    pub draft_cost: f64,
+}
+
+/// Chooses each round's draft length from the acceptance seen so far ([`ws_spec::adaptive`]).
+pub(crate) struct Pace {
+    ctl: Option<ws_spec::adaptive::AdaptiveGamma>,
+    rounds_without: u32,
+}
+
+impl Pace {
+    /// Checking one more position in the same pass costs about a third of a decode step on the CPU kernels.
+    const TARGET: ws_spec::portfolio::Target = ws_spec::portfolio::Target {
+        step_s: 1.0,
+        verify_slope: 0.33,
+    };
+    /// A method that stopped paying is tried again after this many plain steps, in case the text changed.
+    const RETRY: u32 = 16;
+
+    pub(crate) fn new(on: bool, max: usize, draft_cost: f64) -> Pace {
+        Pace {
+            ctl: (on && max > 0)
+                .then(|| ws_spec::adaptive::AdaptiveGamma::new(max, 0.6, draft_cost.max(0.0))),
+            rounds_without: 0,
+        }
+    }
+
+    pub(crate) fn next(&mut self, max: usize) -> usize {
+        let Some(c) = &self.ctl else { return max };
+        let g = c.choose(&Self::TARGET);
+        if g > 0 {
+            return g.min(max);
+        }
+        self.rounds_without += 1;
+        if self.rounds_without >= Self::RETRY {
+            self.rounds_without = 0;
+            return max.min(1);
+        }
+        0
+    }
+
+    pub(crate) fn observe(&mut self, proposed: usize, accepted: usize) {
+        if let Some(c) = self.ctl.as_mut().filter(|_| proposed > 0) {
+            c.observe(proposed, accepted);
+        }
+    }
 }
 
 impl Engine {
@@ -50,7 +100,13 @@ impl Engine {
             cache,
             tokens: Vec::new(),
             stats: Stats::default(),
+            adaptive: true,
+            draft_cost: 0.0,
         }
+    }
+
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
     }
 
     pub fn cache(&self) -> &KvCache {
@@ -166,11 +222,13 @@ impl Engine {
         let vocab = self.model.cfg.vocab;
         let greedy = sampler.cfg.temperature <= 0.0;
         let mut out = Vec::new();
+        let mut pace = Pace::new(self.adaptive, gamma, self.draft_cost);
         'rounds: while out.len() < params.max_new && self.room() > 0 {
             // leave space for the drafts, the pending token and the final correction
             let g = gamma
                 .min(self.room().saturating_sub(1))
                 .min(params.max_new - out.len());
+            let g = pace.next(g);
             let proposals = if g > 0 {
                 drafter.propose(&self.tokens, g, vocab, &mut sampler.rng)
             } else {
@@ -199,11 +257,12 @@ impl Engine {
             };
             self.stats.drafted += proposals.len();
             self.stats.accepted += outcome.accepted;
+            pace.observe(proposals.len(), outcome.accepted);
             for t in outcome.tokens {
                 self.tokens.push(t);
                 out.push(t);
                 self.stats.generated += 1;
-                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                if params.stop.contains(&t) || !on_token(t) || out.len() >= params.max_new {
                     self.cache
                         .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
@@ -247,11 +306,13 @@ impl Engine {
         let mut out = Vec::new();
         // hidden state whose heads propose the tokens after the next one; none until a pass has run
         let mut carry: Option<Vec<f32>> = None;
+        let mut pace = Pace::new(self.adaptive, gamma, self.draft_cost);
         'rounds: while out.len() < params.max_new && self.room() > 0 {
             let g = gamma
                 .min(heads.len())
                 .min(self.room().saturating_sub(1))
                 .min(params.max_new - out.len());
+            let g = pace.next(g);
             let proposals: Vec<ws_spec::verify::Proposal> = match (&carry, g > 0) {
                 (Some(h), true) => heads
                     .propose(&self.model, h, g)
@@ -281,12 +342,13 @@ impl Engine {
             };
             self.stats.drafted += proposals.len();
             self.stats.accepted += outcome.accepted;
+            pace.observe(proposals.len(), outcome.accepted);
             carry = hidden.into_iter().nth(outcome.accepted);
             for t in outcome.tokens {
                 self.tokens.push(t);
                 out.push(t);
                 self.stats.generated += 1;
-                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                if params.stop.contains(&t) || !on_token(t) || out.len() >= params.max_new {
                     self.cache
                         .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
@@ -390,7 +452,7 @@ impl Engine {
                 self.tokens.push(t);
                 out.push(t);
                 self.stats.generated += 1;
-                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                if params.stop.contains(&t) || !on_token(t) || out.len() >= params.max_new {
                     self.cache
                         .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
@@ -447,10 +509,13 @@ impl Engine {
         let vocab = self.model.cfg.vocab;
         let greedy = sampler.cfg.temperature <= 0.0;
         let mut out = Vec::new();
+        let mut pace = Pace::new(self.adaptive, gamma, self.draft_cost);
         'rounds: while out.len() < params.max_new && self.room() > 0 {
             let g = gamma
                 .min(self.room().saturating_sub(1))
                 .min(params.max_new - out.len());
+            // the head reads the tokens as it drafts, so it always drafts at least one
+            let g = pace.next(g).max(1).min(g);
             let proposals: Vec<ws_spec::verify::Proposal> = if g > 0 && !carry.is_empty() {
                 head.draft(&self.model, &mut st, &carry, g)?
                     .into_iter()
@@ -483,6 +548,7 @@ impl Engine {
             };
             self.stats.drafted += proposals.len();
             self.stats.accepted += outcome.accepted;
+            pace.observe(proposals.len(), outcome.accepted);
             // the pairs the head has not seen: emitted token at position p pairs with the hidden state of position p-1
             let first_pos = self.tokens.len();
             for (j, t) in outcome.tokens.iter().enumerate() {
@@ -495,7 +561,7 @@ impl Engine {
                 self.tokens.push(t);
                 out.push(t);
                 self.stats.generated += 1;
-                if params.stop.contains(&t) || out.len() >= params.max_new || !on_token(t) {
+                if params.stop.contains(&t) || !on_token(t) || out.len() >= params.max_new {
                     self.cache
                         .truncate((self.tokens.len() - 1).min(base + 1 + proposals.len()));
                     break 'rounds;
@@ -603,6 +669,65 @@ impl Engine {
     }
 }
 
+/// Drafting with a model: another, smaller one, or the target itself cut off after `depth` layers.
+#[derive(Clone)]
+pub struct DraftModel {
+    pub model: Arc<Model>,
+    /// Layers to run before the output head; `None` runs them all.
+    pub depth: Option<usize>,
+    pub gamma: usize,
+}
+
+impl DraftModel {
+    /// Checks that `self` can draft for `target`.
+    pub fn check(&self, target: &Model) -> Result<()> {
+        if self.model.cfg.vocab != target.cfg.vocab {
+            return Err(Error::Config(format!(
+                "the draft model has {} tokens in its vocabulary, the target {}; they must share a tokenizer",
+                self.model.cfg.vocab, target.cfg.vocab
+            )));
+        }
+        if let Some(d) = self.depth
+            && (d == 0 || d >= self.model.cfg.layers)
+        {
+            return Err(Error::Config(format!(
+                "early exit after {d} layers: choose between 1 and {}",
+                self.model.cfg.layers.saturating_sub(1)
+            )));
+        }
+        if let (Some(d), Some(l)) = (self.depth, self.model.cfg.arch.looped)
+            && d > l.first
+        {
+            return Err(Error::Config(format!(
+                "this model repeats layers {} to {}; early exit has to come before them",
+                l.first + 1,
+                l.first + l.layers
+            )));
+        }
+        Ok(())
+    }
+
+    /// Cost of a drafted token relative to a step of `target`, by weight bytes read.
+    pub fn cost(&self, target: &Model) -> f64 {
+        let share = self
+            .depth
+            .map_or(1.0, |d| d as f64 / self.model.cfg.layers.max(1) as f64);
+        share * self.model.bytes() as f64 / target.bytes().max(1) as f64
+    }
+
+    pub fn drafter(
+        &self,
+        sampler: &crate::sampler::SamplerConfig,
+    ) -> ws_spec::draft::ModelDrafter<ModelLm> {
+        match self.depth {
+            Some(d) => {
+                ModelLm::early_exit(self.model.clone(), d, sampler.clone()).drafter("early exit")
+            }
+            None => ModelLm::new(self.model.clone(), sampler.clone()).drafter("draft model"),
+        }
+    }
+}
+
 /// Wraps a (small) model as a [`LanguageModel`] so it can draft for a larger
 /// one. It keeps its own cache and reuses the prefix between calls.
 pub struct ModelLm {
@@ -636,6 +761,14 @@ impl ModelLm {
         m.depth = depth.max(1);
         m
     }
+
+    /// A drafter around this model.
+    pub fn drafter(self, label: &str) -> ws_spec::draft::ModelDrafter<ModelLm> {
+        ws_spec::draft::ModelDrafter {
+            model: self,
+            label: label.to_string(),
+        }
+    }
 }
 
 impl LanguageModel for ModelLm {
@@ -664,5 +797,86 @@ impl LanguageModel for ModelLm {
 
     fn vocab(&self) -> usize {
         self.model.cfg.vocab
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use crate::loader::Scheme;
+    use crate::sampler::SamplerConfig;
+    use crate::testing::{random_tensors, tiny_config};
+    use ws_spec::verify::Proposal;
+
+    /// Proposes the same token every time.
+    struct Always(u32);
+    impl Drafter for Always {
+        fn name(&self) -> &str {
+            "always"
+        }
+        fn propose(
+            &mut self,
+            _: &[u32],
+            gamma: usize,
+            vocab: usize,
+            _: &mut ws_telemetry::stats::Rng,
+        ) -> Vec<Proposal> {
+            vec![Proposal::deterministic(self.0, vocab); gamma]
+        }
+    }
+
+    fn drafted(adaptive: bool, sampler: SamplerConfig) -> (Vec<u32>, usize, usize) {
+        let m = Arc::new(random_tensors(&tiny_config(), 3, Scheme::Hf).model(None, 1));
+        let mut e = Engine::new(m, KvFormat::F32);
+        e.adaptive = adaptive;
+        let params = GenParams {
+            max_new: 80,
+            stop: vec![],
+        };
+        let out = e
+            .generate_speculative(
+                &[1, 2, 3],
+                &params,
+                &mut Sampler::new(sampler),
+                &mut Always(95),
+                4,
+            )
+            .unwrap();
+        (out, e.stats.drafted, e.stats.accepted)
+    }
+
+    #[test]
+    fn a_drafter_that_is_never_right_is_soon_left_alone_without_changing_the_output() {
+        let (fixed, many, _) = drafted(false, SamplerConfig::greedy());
+        let (adaptive, few, accepted) = drafted(true, SamplerConfig::greedy());
+        assert_eq!(fixed, adaptive);
+        assert!(accepted < 10, "the drafts were meant to be bad: {accepted}");
+        assert!(
+            few * 4 < many,
+            "{few} drafted with adaptation, {many} without"
+        );
+        assert!(few > 4, "it is still tried now and then");
+    }
+
+    #[test]
+    fn a_perfect_drafter_keeps_its_full_length() {
+        let mut p = Pace::new(true, 6, 0.0);
+        for _ in 0..30 {
+            let g = p.next(6);
+            p.observe(g, g);
+        }
+        assert_eq!(p.next(6), 6);
+        assert_eq!(p.next(2), 2, "never more than there is room for");
+        assert_eq!(Pace::new(false, 5, 0.0).next(5), 5);
+    }
+
+    #[test]
+    fn sampled_output_is_reproducible_with_adaptation() {
+        let s = SamplerConfig {
+            temperature: 0.9,
+            seed: 7,
+            ..SamplerConfig::greedy()
+        };
+        assert_eq!(drafted(true, s.clone()), drafted(true, s));
     }
 }

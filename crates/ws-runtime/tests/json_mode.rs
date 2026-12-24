@@ -54,6 +54,7 @@ fn constrained_generation_always_yields_valid_json_prefixes_and_finished_documen
                 },
                 sink: Box::new(out.clone()),
                 constraint: Some(Box::new(JsonConstraint::new(texts.clone(), true))),
+                meta: Default::default(),
             });
             be.run_to_completion();
             let events = out.0.lock().unwrap().clone();
@@ -117,6 +118,7 @@ fn unconstrained_requests_are_unaffected_by_constrained_neighbours() {
         sampler: SamplerConfig::greedy(),
         sink: Box::new(free.clone()),
         constraint: None,
+        meta: Default::default(),
     });
     be.submit(Request {
         prompt: prompt.clone(),
@@ -127,6 +129,7 @@ fn unconstrained_requests_are_unaffected_by_constrained_neighbours() {
         sampler: SamplerConfig::greedy(),
         sink: Box::new(json.clone()),
         constraint: Some(Box::new(JsonConstraint::new(texts, true))),
+        meta: Default::default(),
     });
     be.run_to_completion();
     let alone = {
@@ -141,6 +144,7 @@ fn unconstrained_requests_are_unaffected_by_constrained_neighbours() {
             sampler: SamplerConfig::greedy(),
             sink: Box::new(out.clone()),
             constraint: None,
+            meta: Default::default(),
         });
         be.run_to_completion();
         out

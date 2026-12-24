@@ -210,6 +210,34 @@ impl Swarm {
         rep
     }
 
+    /// Whether a node answers, asked at most every ten seconds.
+    async fn answers(&self, id: ws_net::NodeId) -> bool {
+        if id == self.node.id() {
+            return true;
+        }
+        let seen = |m: &std::collections::HashMap<ws_net::NodeId, (std::time::Instant, bool)>| {
+            m.get(&id)
+                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(10))
+                .map(|(_, up)| *up)
+        };
+        if let Some(up) = seen(&self.reachable.lock().unwrap_or_else(|p| p.into_inner())) {
+            return up;
+        }
+        let up = match self.contact_of(&id) {
+            Some(c) => matches!(
+                self.node.request(&c, &Request::Ping { nonce: 2 }).await,
+                Ok(Response::Pong { .. })
+            ),
+            None => false,
+        };
+        let mut m = self.reachable.lock().unwrap_or_else(|p| p.into_inner());
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(id, (std::time::Instant::now(), up));
+        up
+    }
+
     pub(crate) async fn neighbourhood(&self, chunk: &ObjectId) -> Vec<Candidate> {
         let mut c: Vec<Candidate> = self
             .dht
@@ -221,6 +249,10 @@ impl Swarm {
                 weight: 1.0,
             })
             .collect();
+        // others may still list a node that has gone; what is assigned to it would be lost
+        let up = futures::future::join_all(c.iter().map(|x| self.answers(x.id))).await;
+        let mut up = up.into_iter();
+        c.retain(|_| up.next() == Some(true));
         if !c.iter().any(|x| x.id == self.node.id()) {
             c.push(Candidate {
                 id: self.node.id(),

@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod census;
+pub mod controller;
 pub mod domain;
 pub mod hidden;
 pub mod naming;

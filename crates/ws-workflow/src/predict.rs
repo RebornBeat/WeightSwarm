@@ -26,6 +26,16 @@ impl TransitionModel {
         *row.entry(to.to_string()).or_default() += 1.0;
     }
 
+    /// Adds a transition nobody has made yet, worth `weight` observations.
+    pub fn declare(&mut self, from: &str, to: &str, weight: f64) {
+        *self
+            .counts
+            .entry(from.to_string())
+            .or_default()
+            .entry(to.to_string())
+            .or_default() += weight;
+    }
+
     /// Likelihood of each successor of `from`, most likely first. The total
     /// observation weight is returned so callers can tell confidence from a
     /// guess made on two data points.

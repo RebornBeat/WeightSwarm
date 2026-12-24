@@ -211,6 +211,7 @@ fn reference_logits(set: &TensorSet, tokens: &[u32]) -> Vec<Vec<f32>> {
                                 0.5 * gv * (1.0 + libm::erff(gv / std::f32::consts::SQRT_2))
                             }
                             Activation::Relu => gv.max(0.0),
+                            Activation::ReluSquared => gv.max(0.0).powi(2),
                         }) * u
                     })
                     .collect();
@@ -766,6 +767,7 @@ async fn a_model_streamed_through_the_provider_runs_identically_to_the_in_memory
         &provider,
         &inferred,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 2,
             adapter: None,
@@ -789,6 +791,7 @@ async fn a_model_streamed_through_the_provider_runs_identically_to_the_in_memory
         &provider,
         &inferred,
         &LoadOptions {
+            prepack: false,
             quantize: Some(Format::Q8_0),
             threads: 1,
             adapter: None,
@@ -830,6 +833,7 @@ async fn gguf_style_tensors_are_recognised_and_missing_ones_reported() {
         &provider,
         &inferred,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -1289,6 +1293,7 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
         &provider,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -1330,6 +1335,7 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
             &mp,
             &cfg,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -1504,6 +1510,7 @@ async fn k_quant_gguf_tensors_load_and_compute_like_their_dequantized_weights() 
             ..found
         },
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 2,
             adapter: None,
@@ -1548,6 +1555,7 @@ async fn sixteen_bit_checkpoints_stay_sixteen_bit_in_memory_and_compute_the_same
             &provider,
             &inferred,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -1577,6 +1585,7 @@ async fn sixteen_bit_checkpoints_stay_sixteen_bit_in_memory_and_compute_the_same
             &provider,
             &inferred,
             &LoadOptions {
+                prepack: false,
                 quantize: Some(Format::Q8_0),
                 threads: 1,
                 adapter: None,
@@ -1963,6 +1972,7 @@ async fn fused_qkv_and_gate_up_tensors_load_like_separate_ones() {
         &provider,
         &cfg,
         &LoadOptions {
+            prepack: false,
             quantize: None,
             threads: 1,
             adapter: None,
@@ -1990,6 +2000,7 @@ async fn fused_qkv_and_gate_up_tensors_load_like_separate_ones() {
             &provider,
             &small,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None
@@ -2105,6 +2116,7 @@ async fn grouped_fused_qkv_with_fused_bias_loads_like_separate_tensors() {
             &provider,
             &cfg,
             &LoadOptions {
+                prepack: false,
                 quantize: None,
                 threads: 1,
                 adapter: None,
@@ -2134,6 +2146,7 @@ async fn grouped_fused_qkv_with_fused_bias_loads_like_separate_tensors() {
                 &provider,
                 &plain,
                 &LoadOptions {
+                    prepack: false,
                     quantize: None,
                     threads: 1,
                     adapter: None,
@@ -2210,6 +2223,7 @@ fn moe_config(kind: &str) -> Config {
     use ws_runtime::config::{Arch, Moe, MoeLayout};
     let layers = 4;
     let mk = |layout, norm_topk, shared_ff: Option<usize>, shared_gated, dense: &[usize]| Moe {
+        alias: Vec::new(),
         experts: 6,
         top_k: 2,
         norm_topk,
@@ -2218,6 +2232,8 @@ fn moe_config(kind: &str) -> Config {
         shared_gated,
         layout,
         layers: (0..layers).map(|i| !dense.contains(&i)).collect(),
+        gate: Default::default(),
+        scale: 1.0,
     };
     let (arch, ffn) = match kind {
         "qwen3" => (
@@ -2409,6 +2425,9 @@ fn quantised_kv_caches_roll_back_exactly() {
         KvFormat::Fp8E4M3,
         KvFormat::Fp8E5M2,
         KvFormat::Tiled,
+        KvFormat::Q5_0,
+        KvFormat::F16,
+        KvFormat::PerLayer(&[KvFormat::Q4_0, KvFormat::F32, KvFormat::Q8_0]),
     ] {
         let mut straight = KvCache::new(&cfg, fmt);
         let want = model.forward(&toks, &mut straight, Want::Last).unwrap();
@@ -2445,6 +2464,9 @@ fn forked_kv_caches_share_blocks_and_never_see_each_others_writes() {
         KvFormat::Fp8E4M3,
         KvFormat::Fp8E5M2,
         KvFormat::Tiled,
+        KvFormat::Q5_0,
+        KvFormat::F16,
+        KvFormat::PerLayer(&[KvFormat::Q4_0, KvFormat::F32, KvFormat::Q8_0]),
     ] {
         let shared = prompt(150, cfg.vocab, 5); // 2 full 64-position blocks and a partial third
         let (tail_a, tail_b) = (prompt(9, cfg.vocab, 6), prompt(11, cfg.vocab, 7));
@@ -2569,6 +2591,9 @@ fn a_token_tree_pass_gives_every_branch_the_logits_it_would_get_alone_and_compac
             KvFormat::Fp8E4M3,
             KvFormat::Fp8E5M2,
             KvFormat::Tiled,
+            KvFormat::Q5_0,
+            KvFormat::F16,
+            KvFormat::PerLayer(&[KvFormat::Q4_0, KvFormat::F32, KvFormat::Q8_0]),
         ] {
             // 70 cached positions: the tree's own entries straddle a 64-position block boundary
             let ctx = prompt(70, cfg.vocab, 12);
@@ -2692,6 +2717,9 @@ fn lookahead_decoding_emits_exactly_the_plain_tokens_greedy_and_sampled() {
         KvFormat::Fp8E4M3,
         KvFormat::Fp8E5M2,
         KvFormat::Tiled,
+        KvFormat::Q5_0,
+        KvFormat::F16,
+        KvFormat::PerLayer(&[KvFormat::Q4_0, KvFormat::F32, KvFormat::Q8_0]),
     ] {
         for sc in &samplers {
             for (seed, la_cfg) in [
@@ -2868,4 +2896,48 @@ fn lookahead_decoding_honours_stop_tokens_limits_and_a_full_context() {
         )
         .unwrap();
     assert_eq!(g, w);
+}
+
+#[test]
+fn a_measured_kv_plan_fits_its_budget_and_beats_the_uniform_format_of_the_same_size() {
+    let cfg = Config {
+        layers: 4,
+        max_seq: 256,
+        head_dim: 32,
+        ..tiny_config()
+    };
+    let model = random_tensors(&cfg, 31, Scheme::Hf).model(None, 1);
+    let sample = prompt(100, cfg.vocab, 3);
+    let bytes = |f: KvFormat| {
+        let mut c = KvCache::new(&cfg, f);
+        model
+            .forward(&prompt(200, cfg.vocab, 8), &mut c, Want::None)
+            .unwrap();
+        c.bytes() as u64
+    };
+    let full = |f: KvFormat| bytes(f) * cfg.max_seq as u64 / 200;
+    let (q4, q8) = (full(KvFormat::Q4_0), full(KvFormat::Q8_0));
+    let budget = (q4 + q8) / 2;
+    let plan = ws_runtime::kv::plan(&model, &sample, budget).unwrap();
+    assert!(full(plan) <= budget, "{plan:?}");
+    assert!(full(plan) > q4, "spare memory is used: {plan:?}");
+    let error = |f: KvFormat| {
+        let toks = prompt(120, cfg.vocab, 4);
+        let run = |f| {
+            model
+                .forward(&toks, &mut KvCache::new(&cfg, f), Want::Last)
+                .unwrap()
+                .remove(0)
+        };
+        let (a, b) = (run(KvFormat::F32), run(f));
+        a.iter()
+            .zip(&b)
+            .map(|(x, y)| ((x - y) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let (planned, uniform) = (error(plan), error(KvFormat::Q4_0));
+    eprintln!("logit error: plan {planned:.4}, all Q4_0 {uniform:.4}; {plan:?}");
+    assert!(planned < uniform);
+    assert!(ws_runtime::kv::plan(&model, &sample, q4 / 2).is_err());
 }
