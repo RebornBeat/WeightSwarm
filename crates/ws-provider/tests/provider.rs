@@ -496,6 +496,7 @@ async fn end_to_end_import_link_and_copy_modes() {
                     path: f.rel.clone(),
                     size: f.size,
                     mtime_ns: f.mtime_ns,
+                    at: None,
                 })
                 .collect(),
         })

@@ -1121,3 +1121,133 @@ async fn a_chat_that_no_longer_fits_is_summarised_once_and_goes_on() {
     .await;
     assert_eq!(r.status, 400);
 }
+
+#[tokio::test]
+async fn programs_that_speak_ollama_get_the_same_answers() {
+    let f = start(ServerConfig::default()).await;
+    let msgs = r#""messages":[{"role":"system","content":"be brief"},{"role":"user","content":"the fox"}]"#;
+    let ours = format!(r#"{{{msgs},"max_tokens":10,"temperature":0}}"#);
+    let ours = json(&request(f.addr, &post("/v1/chat/completions", &ours, "")).await);
+    let want = ours["choices"][0]["message"]["content"].as_str().unwrap();
+    let options = r#""options":{"num_predict":10,"temperature":0}"#;
+    let ask = |rest: &str| format!(r#"{{"model":"m:latest",{options},{rest}}}"#);
+
+    let plain = json(
+        &request(
+            f.addr,
+            &post("/api/chat", &ask(&format!(r#"{msgs},"stream":false"#)), ""),
+        )
+        .await,
+    );
+    assert_eq!(plain["message"]["content"], want);
+    assert_eq!(
+        (&plain["done"], &plain["message"]["role"]),
+        (&true.into(), &"assistant".into())
+    );
+    assert_eq!(plain["eval_count"], ours["usage"]["completion_tokens"]);
+    assert_eq!(plain["prompt_eval_count"], ours["usage"]["prompt_tokens"]);
+
+    // a stream unless told otherwise: one JSON object a line, the last one with the counts
+    let r = request(f.addr, &post("/api/chat", &ask(msgs), "")).await;
+    assert!(r.headers.contains("application/x-ndjson"), "{}", r.headers);
+    let lines: Vec<serde_json::Value> = r
+        .body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let text: String = lines
+        .iter()
+        .filter_map(|l| l["message"]["content"].as_str())
+        .collect();
+    assert_eq!(text, want);
+    assert_eq!(lines.iter().filter(|l| l["done"] == true).count(), 1);
+    assert_eq!(lines.last().unwrap()["eval_count"], plain["eval_count"]);
+
+    let g = ask(r#""system":"be brief","prompt":"the fox","stream":false"#);
+    assert_eq!(
+        json(&request(f.addr, &post("/api/generate", &g, "")).await)["response"],
+        want
+    );
+    let raw = ask(r#""raw":true,"prompt":"the fox","stream":false"#);
+    assert_eq!(
+        json(&request(f.addr, &post("/api/generate", &raw, "")).await)["response"],
+        expected_text(&f, "the fox", 10).as_str()
+    );
+    // a wish to load the model, with nothing to say
+    let load = json(&request(f.addr, &post("/api/generate", r#"{"model":"m"}"#, "")).await);
+    assert_eq!(
+        (&load["done"], &load["done_reason"]),
+        (&true.into(), &"load".into())
+    );
+
+    assert_eq!(request(f.addr, &get("/")).await.body, "Ollama is running");
+    assert!(json(&request(f.addr, &get("/api/version")).await)["version"].is_string());
+    let tags = json(&request(f.addr, &get("/api/tags")).await);
+    assert!(
+        tags["models"][0]["name"]
+            .as_str()
+            .unwrap()
+            .ends_with(":latest")
+    );
+    let show = json(&request(f.addr, &post("/api/show", r#"{"model":"m"}"#, "")).await);
+    assert_eq!(show["capabilities"][0], "completion");
+    // what cannot be done is said, not left out
+    for path in ["/api/chat", "/v1/chat/completions"] {
+        let body = format!(r#"{{{msgs},"tools":[{{"type":"function"}}]}}"#);
+        let r = request(f.addr, &post(path, &body, "")).await;
+        assert!(
+            r.status == 400 && r.body.contains("does not support tools"),
+            "{}",
+            r.body
+        );
+    }
+    let newer = format!(r#"{{{msgs},"max_completion_tokens":10,"temperature":0,"tools":[]}}"#);
+    let newer = json(&request(f.addr, &post("/v1/chat/completions", &newer, "")).await);
+    assert_eq!(newer["choices"][0]["message"]["content"], want);
+    // errors are a text, as its clients expect
+    for (path, body, status) in [
+        ("/api/chat", "{}", 400),
+        ("/api/chat", "{", 400),
+        ("/api/pull", "{}", 404),
+    ] {
+        let r = request(f.addr, &post(path, body, "")).await;
+        assert_eq!(r.status, status, "{}", r.body);
+        assert!(json(&r)["error"].is_string(), "{}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn a_web_page_cannot_use_a_keyless_server_under_its_own_name() {
+    let f = start(ServerConfig::default()).await;
+    for (host, status) in [
+        ("evil.example.com", 403),
+        ("evil.example.com:80", 403),
+        ("127.0.0.1:8000", 200),
+        ("localhost", 200),
+        ("[::1]:8000", 200),
+        ("host.docker.internal:8000", 200),
+    ] {
+        let raw = format!("GET /v1/models HTTP/1.1\r\nhost: {host}\r\n\r\n");
+        assert_eq!(request(f.addr, &raw).await.status, status, "{host}");
+    }
+    for (origin, status) in [
+        ("https://evil.example.com", 403),
+        ("null", 403),
+        ("http://localhost:3000", 200),
+        ("chrome-extension://abcdef", 200),
+    ] {
+        let raw = format!("GET /v1/models HTTP/1.1\r\nhost: localhost\r\norigin: {origin}\r\n\r\n");
+        assert_eq!(request(f.addr, &raw).await.status, status, "{origin}");
+    }
+    let f = start(ServerConfig {
+        api_key: Some("k".into()),
+        ..Default::default()
+    })
+    .await;
+    let raw = "GET /v1/models HTTP/1.1\r\nhost: ai.example.com\r\nauthorization: Bearer k\r\n\r\n";
+    assert_eq!(
+        request(f.addr, raw).await.status,
+        200,
+        "behind a key any name will do"
+    );
+}

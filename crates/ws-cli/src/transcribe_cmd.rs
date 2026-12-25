@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use ws_core::{Error, Result};
 use ws_provider::WeightProvider;
 use ws_runtime::speech::{Listen, Sound, is_speech, load_speech};
+use ws_runtime::speech_server::{caption, clock};
 
 #[derive(clap::Args, Debug)]
 pub struct TranscribeArgs {
     pub reference: String,
-    /// WAV files of any rate. Convert others first: ffmpeg -i in.mp3 out.wav
+    /// WAV, MP3, FLAC, Ogg Vorbis or M4A files. Convert others first: ffmpeg -i in.webm out.wav
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
     /// Language spoken, such as `en` or `es`. Default: detected.
@@ -30,18 +31,6 @@ pub struct TranscribeArgs {
 
 fn e(m: impl std::fmt::Display) -> Error {
     Error::Store(m.to_string())
-}
-
-/// `00:01:02,345`
-fn clock(seconds: f64, point: char) -> String {
-    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
-    format!(
-        "{:02}:{:02}:{:02}{point}{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
 }
 
 pub async fn run(p: &WeightProvider, a: TranscribeArgs) -> Result<()> {
@@ -70,7 +59,7 @@ pub async fn run(p: &WeightProvider, a: TranscribeArgs) -> Result<()> {
     };
     for f in &a.files {
         let named = |m: ws_runtime::Error| e(format!("{}: {m}", f.display()));
-        let sound = Sound::from_wav(&std::fs::read(f)?).map_err(named)?;
+        let sound = Sound::from_bytes(&std::fs::read(f)?).map_err(named)?;
         let began = std::time::Instant::now();
         let mut n = 0;
         let t = model
@@ -81,11 +70,7 @@ pub async fn run(p: &WeightProvider, a: TranscribeArgs) -> Result<()> {
                     "segments" => {
                         println!("[{} → {}] {text}", clock(s.start, '.'), clock(s.end, '.'))
                     }
-                    "srt" => println!(
-                        "{n}\n{} --> {}\n{text}\n",
-                        clock(s.start, ','),
-                        clock(s.end, ',')
-                    ),
+                    "srt" => print!("{}", caption(n, s, ',')),
                     _ => {}
                 }
             })
@@ -105,13 +90,4 @@ pub async fn run(p: &WeightProvider, a: TranscribeArgs) -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn times_are_written_as_subtitles_need_them() {
-        assert_eq!(super::clock(3723.4564, ','), "01:02:03,456");
-        assert_eq!(super::clock(-1.0, '.'), "00:00:00.000");
-    }
 }

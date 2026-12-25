@@ -1,7 +1,6 @@
 //! Manifest envelopes and Ed25519 signatures.
 //!
-//! Signatures cover `domain || root_id`, so they bind to the exact manifest
-//! content. An envelope may carry several signatures (curation committee).
+//! Signatures cover `domain || root_id || card digest`, so they bind to the exact content and to what is said about it. An envelope may carry several signatures (curation committee).
 
 use std::collections::BTreeSet;
 
@@ -13,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::id::ObjectId;
 use crate::manifest::Manifest;
 
-const SIG_DOMAIN: &[u8] = b"weightswarm.signature.v1\0";
+const SIG_DOMAIN: &[u8] = b"weightswarm.signature.v2\0";
 
 /// Public key as 32 raw bytes, hex-encoded in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -148,10 +147,17 @@ impl Envelope {
         self.manifest.root_id()
     }
 
+    /// What signatures sign.
+    fn signed(&self) -> Result<ObjectId> {
+        let card = self.manifest.card_digest()?;
+        Ok(ObjectId::of(
+            &[self.root_id()?.as_bytes().as_slice(), card.as_bytes()].concat(),
+        ))
+    }
+
     /// Adds (or replaces) this key's signature.
     pub fn sign(&mut self, key: &Keypair) -> Result<()> {
-        let root = self.root_id()?;
-        let entry = sign_digest(key, SIG_DOMAIN, &root);
+        let entry = sign_digest(key, SIG_DOMAIN, &self.signed()?);
         self.signatures.retain(|s| s.key != entry.key);
         self.signatures.push(entry);
         Ok(())
@@ -162,7 +168,7 @@ impl Envelope {
     pub fn valid_signers(&self) -> Result<BTreeSet<PublicKey>> {
         Ok(valid_signers_of(
             SIG_DOMAIN,
-            &self.root_id()?,
+            &self.signed()?,
             &self.signatures,
         ))
     }

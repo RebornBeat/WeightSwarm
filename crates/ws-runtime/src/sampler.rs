@@ -86,25 +86,13 @@ impl Sampler {
         l.iter_mut().for_each(|x| *x /= c.temperature);
         let mut p = l;
         crate::ops::softmax(&mut p);
-        let mut idx: Vec<usize> = (0..p.len()).collect();
-        idx.sort_by(|a, b| p[*b].total_cmp(&p[*a]).then(a.cmp(b)));
-        let mut keep = idx.len();
-        if c.top_k > 0 {
-            keep = keep.min(c.top_k);
-        }
-        if c.top_p < 1.0 {
-            let mut cum = 0.0;
-            for (i, t) in idx.iter().enumerate() {
-                cum += p[*t];
-                if cum >= c.top_p {
-                    keep = keep.min(i + 1);
-                    break;
-                }
-            }
+        let idx = likeliest(&p, c.top_k, c.top_p);
+        if idx.len() == p.len() {
+            return p;
         }
         let mut out = vec![0.0; p.len()];
-        let mass: f32 = idx[..keep].iter().map(|t| p[*t]).sum();
-        for t in &idx[..keep] {
+        let mass: f32 = idx.iter().map(|t| p[*t]).sum();
+        for t in &idx {
             out[*t] = p[*t] / mass;
         }
         out
@@ -152,6 +140,46 @@ impl Sampler {
     }
 }
 
+/// The tokens that `top_k` and `top_p` leave, most likely first; all of them, in any order, when neither cuts. Only as much of the
+/// vocabulary is put in order as is needed to know where the cut falls: with 150 000 tokens, ordering them all takes longer than a
+/// small model takes for the whole pass.
+fn likeliest(p: &[f32], top_k: usize, top_p: f32) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    let most = if top_k > 0 {
+        top_k.min(p.len())
+    } else {
+        p.len()
+    };
+    if most == p.len() && top_p >= 1.0 {
+        return idx;
+    }
+    let order = |a: &usize, b: &usize| p[*b].total_cmp(&p[*a]).then(a.cmp(b));
+    let mut sorted = 0;
+    let mut mass = 0.0;
+    let mut step = if top_p < 1.0 { 256 } else { most };
+    while sorted < most {
+        let n = step.min(most - sorted);
+        let rest = &mut idx[sorted..];
+        if n < rest.len() {
+            rest.select_nth_unstable_by(n - 1, order);
+        }
+        rest[..n].sort_unstable_by(order);
+        if top_p < 1.0 {
+            for (i, t) in rest[..n].iter().enumerate() {
+                mass += p[*t];
+                if mass >= top_p {
+                    idx.truncate(sorted + i + 1);
+                    return idx;
+                }
+            }
+        }
+        sorted += n;
+        step *= 8;
+    }
+    idx.truncate(most);
+    idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +189,71 @@ mod tests {
         let mut s = Sampler::new(SamplerConfig::greedy());
         assert_eq!(s.sample(&[0.1, 3.0, 2.0], &[]), 1);
         assert_eq!(s.sample(&[2.0, 2.0, 1.0], &[]), 0);
+    }
+
+    #[test]
+    fn ordering_only_what_is_needed_changes_nothing() {
+        let mut rng = Rng::new(3);
+        for n in [1usize, 7, 300, 5000] {
+            // many equal values, so that ties matter
+            let mut p: Vec<f32> = (0..n)
+                .map(|_| (rng.unit() * 50.0).floor() as f32 / 10.0)
+                .collect();
+            crate::ops::softmax(&mut p);
+            let mut all: Vec<usize> = (0..n).collect();
+            all.sort_by(|a, b| p[*b].total_cmp(&p[*a]).then(a.cmp(b)));
+            for (k, top) in [
+                (0, 0.9),
+                (0, 0.999),
+                (40, 1.0),
+                (40, 0.5),
+                (4000, 0.95),
+                (n, 0.3),
+                (0, 0.0),
+            ] {
+                let mut keep = if k > 0 { k.min(n) } else { n };
+                let mut mass = 0.0;
+                if top < 1.0 {
+                    for (i, t) in all.iter().enumerate() {
+                        mass += p[*t];
+                        if mass >= top {
+                            keep = keep.min(i + 1);
+                            break;
+                        }
+                    }
+                }
+                let got = likeliest(&p, k, top);
+                if keep == n {
+                    assert_eq!(got.len(), n); // nothing is cut, so nothing needs an order
+                } else {
+                    assert_eq!(got, all[..keep], "{n} {k} {top}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "prints timings; run with --release --ignored --nocapture"]
+    fn time_of_one_choice() {
+        let mut rng = Rng::new(3);
+        let logits: Vec<f32> = (0..151_936).map(|_| (rng.unit() * 20.0) as f32).collect();
+        for (top_k, top_p) in [(0, 0.95), (40, 0.95), (40, 1.0), (0, 1.0)] {
+            let mut s = Sampler::new(SamplerConfig {
+                temperature: 0.8,
+                top_k,
+                top_p,
+                repetition_penalty: 1.0,
+                seed: 1,
+            });
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                std::hint::black_box(s.sample(&logits, &[]));
+            }
+            println!(
+                "top-k {top_k}, top-p {top_p}: {:.2} ms",
+                t.elapsed().as_secs_f64() * 20.0
+            );
+        }
     }
 
     #[test]

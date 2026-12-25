@@ -9,6 +9,7 @@ pub mod id;
 pub mod manifest;
 pub mod memtier;
 pub mod metrics;
+pub mod origin;
 pub mod signing;
 
 pub use error::{Error, Result};

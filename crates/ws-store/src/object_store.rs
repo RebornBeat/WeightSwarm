@@ -66,11 +66,20 @@ pub struct LinkFile {
     pub path: String,
     pub size: u64,
     pub mtime_ns: Option<u128>,
+    /// Where the file is, when not at `path` below the record's base. Other programs keep files under names of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<PathBuf>,
+}
+
+impl LinkRecord {
+    pub fn path_of(&self, f: &LinkFile) -> PathBuf {
+        f.at.clone().unwrap_or_else(|| self.base.join(&f.path))
+    }
 }
 
 /// The on-disk layout this build reads and writes. Raise it when the layout changes and add the
 /// step that converts the previous layout to [`migrate`].
-pub const STORE_FORMAT: u32 = 1;
+pub const STORE_FORMAT: u32 = 2;
 
 const FORMAT_FILE: &str = "FORMAT";
 
@@ -78,7 +87,14 @@ fn check_format(root: &Path) -> Result<()> {
     let path = root.join(FORMAT_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), // a new store, or one from before the marker (format 1)
+        // a new store, or one from before the marker, whose layout is that of format 1
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if root.join("manifests").is_dir() {
+                migrate(root, 0)
+            } else {
+                Ok(())
+            };
+        }
         Err(e) => return Err(e.into()),
     };
     let found: u32 = text.trim().parse().map_err(|_| {
@@ -96,14 +112,14 @@ fn check_format(root: &Path) -> Result<()> {
     migrate(root, found)
 }
 
-/// Brings a store of an older format up to [`STORE_FORMAT`], one version at a time. Format 1 is the
-/// first and only one so far, so there is nothing to convert yet; the loop is where each future step
-/// goes (and must be crash-safe: the marker is rewritten only after a step completes).
+/// Brings a store of an older format up to [`STORE_FORMAT`], one version at a time. Each step must be crash-safe: the marker is
+/// rewritten only after a step completes, so an interrupted step runs again.
 fn migrate(root: &Path, from: u32) -> Result<()> {
     let mut at = from;
     while at < STORE_FORMAT {
         match at {
             0 => {} // before the marker existed the layout was already format 1's
+            1 => ids_over_content(root)?,
             n => return Err(Error::Store(format!("no migration from store format {n}"))),
         }
         at += 1;
@@ -115,6 +131,105 @@ fn migrate(root: &Path, from: u32) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Format 1 → 2: ids no longer cover names, origins and times. Every manifest gets its new id, and what refers to it follows. The old
+/// manifests stay in `manifests-v1`, and `renamed.json` lets the old ids still be used as references. Signatures covered the
+/// old ids and cannot be carried over; the signer has to sign again.
+fn ids_over_content(root: &Path) -> Result<()> {
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let dir = root.join("manifests");
+    let mut old: Vec<(ObjectId, ws_core::Manifest)> = Vec::new();
+    for from in [&dir, &root.join("manifests-v1")] {
+        let Ok(rd) = std::fs::read_dir(from) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(v) = std::fs::read(e.path())
+                .map_err(Error::from)
+                .and_then(|b| Ok(serde_json::from_slice::<Envelope>(&b)?))
+            else {
+                continue;
+            };
+            if v.manifest.schema == 1 {
+                old.push((v.manifest.legacy_root_id()?, v.manifest));
+            }
+        }
+    }
+    let mut renamed: std::collections::BTreeMap<ObjectId, ObjectId> = Default::default();
+    for (was, m) in &mut old {
+        m.schema = 2;
+        renamed.insert(*was, m.root_id()?);
+    }
+    // the oldest name wins where several manifests turn out to be the same package; the others stay as further names
+    old.sort_by_key(|(_, m)| m.provenance.created_unix);
+    let mut names: std::collections::BTreeMap<ObjectId, Vec<Alias>> = Default::default();
+    for (_, m) in &mut old {
+        if let Some(b) = &mut m.base
+            && let Some(new) = renamed.get(&b.manifest)
+        {
+            b.manifest = *new;
+        }
+        let new = m.root_id()?;
+        let known = names.entry(new).or_default();
+        let alias = Alias {
+            name: m.name.clone(),
+            revision: m.revision.clone(),
+        };
+        if known.is_empty() {
+            let json = Envelope::unsigned(m.clone()).to_json()?;
+            fsutil::write_atomic(&tmp, &dir.join(format!("{new}.json")), &json, true)?;
+        }
+        if !known.contains(&alias) {
+            known.push(alias);
+        }
+    }
+    std::fs::create_dir_all(root.join("names"))?;
+    for (id, n) in &names {
+        if n.len() > 1 {
+            let p = root.join("names").join(format!("{id}.json"));
+            fsutil::write_atomic(&tmp, &p, &serde_json::to_vec_pretty(&n[1..])?, true)?;
+        }
+    }
+    for (was, new) in &renamed {
+        let (a, b) = (root.join("pins").join(was.to_hex()), new.to_hex());
+        if a.is_file() {
+            std::fs::rename(a, root.join("pins").join(b))?;
+        }
+        for d in ["links", "web"] {
+            let a = root.join(d).join(format!("{was}.json"));
+            let Ok(text) = std::fs::read_to_string(&a) else {
+                continue;
+            };
+            let text = text.replace(&was.to_hex(), &new.to_hex());
+            let b = root.join(d).join(format!("{new}.json"));
+            fsutil::write_atomic(&tmp, &b, text.as_bytes(), true)?;
+            std::fs::remove_file(a)?;
+        }
+    }
+    fsutil::write_atomic(
+        &tmp,
+        &root.join("renamed.json"),
+        &serde_json::to_vec_pretty(&renamed)?,
+        true,
+    )?;
+    // last, because these are what an interrupted run starts again from
+    std::fs::create_dir_all(root.join("manifests-v1"))?;
+    for was in renamed.keys() {
+        let a = dir.join(format!("{was}.json"));
+        if a.is_file() {
+            std::fs::rename(&a, root.join("manifests-v1").join(format!("{was}.json")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Another name a package is known by on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alias {
+    pub name: String,
+    pub revision: String,
 }
 
 fn write_format(root: &Path) -> Result<()> {
@@ -170,7 +285,7 @@ impl ObjectStore {
         &self.root
     }
 
-    fn tmp(&self) -> PathBuf {
+    pub(crate) fn tmp(&self) -> PathBuf {
         self.root.join("tmp")
     }
 
@@ -289,16 +404,41 @@ impl ObjectStore {
         self.root.join("manifests").join(format!("{root}.json"))
     }
 
-    /// Saves an envelope, merging signatures with any existing copy.
+    /// Saves an envelope. When the package is stored already, there stays one of it: signatures over the same description are
+    /// merged; a signed description is preferred to an unsigned one, and otherwise the new one to the old, keeping what the
+    /// new one leaves open. The name that gives way remains usable.
     pub fn save_envelope(&self, env: &Envelope) -> Result<ObjectId> {
         env.manifest.validate()?;
         let root = env.root_id()?;
         let mut merged = env.clone();
         if let Ok(existing) = self.load_envelope(&root) {
-            for s in existing.signatures {
-                if !merged.signatures.iter().any(|m| m.key == s.key) {
-                    merged.signatures.push(s);
+            if existing.manifest.card_digest()? == env.manifest.card_digest()? {
+                for s in existing.signatures {
+                    if !merged.signatures.iter().any(|m| m.key == s.key) {
+                        merged.signatures.push(s);
+                    }
                 }
+            } else {
+                let (was, now) = (existing.valid_signers()?.len(), env.valid_signers()?.len());
+                let other = if was > now {
+                    std::mem::replace(&mut merged, existing)
+                } else {
+                    existing
+                };
+                if was + now == 0 {
+                    let m = &mut merged.manifest;
+                    m.license = m.license.take().or(other.manifest.license.clone());
+                    m.base = m.base.take().or(other.manifest.base.clone());
+                    let p = &mut m.provenance;
+                    p.source = p.source.take().or(other.manifest.provenance.source.clone());
+                }
+                self.add_name(
+                    &root,
+                    Alias {
+                        name: other.manifest.name,
+                        revision: other.manifest.revision,
+                    },
+                )?;
             }
         }
         fsutil::write_atomic(
@@ -310,6 +450,86 @@ impl ObjectStore {
         // storing it again is a decision to have it
         self.clear_tombstone(&root)?;
         Ok(root)
+    }
+
+    fn names_path(&self, root: &ObjectId) -> PathBuf {
+        self.root.join("names").join(format!("{root}.json"))
+    }
+
+    /// Other names of a stored package, on this machine only.
+    pub fn names(&self, root: &ObjectId) -> Vec<Alias> {
+        std::fs::read(self.names_path(root))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn add_name(&self, root: &ObjectId, alias: Alias) -> Result<()> {
+        let mut names = self.names(root);
+        names.retain(|n| *n != alias);
+        names.push(alias);
+        let path = self.names_path(root);
+        std::fs::create_dir_all(path.parent().expect("has a parent"))?;
+        fsutil::write_atomic(
+            &self.tmp(),
+            &path,
+            &serde_json::to_vec_pretty(&names)?,
+            true,
+        )
+        .map_err(Into::into)
+    }
+
+    /// Removes one of several names of a package. `false` when it has only this one, so that the package itself is meant.
+    pub fn drop_name(&self, root: &ObjectId, reference: &str) -> Result<bool> {
+        let mut names = self.names(root);
+        let env = self.load_envelope(root)?;
+        let is = |name: &str, rev: &str| reference == name || reference == format!("{name}@{rev}");
+        let m = &env.manifest;
+        if names.is_empty()
+            || !(is(&m.name, &m.revision) || names.iter().any(|a| is(&a.name, &a.revision)))
+        {
+            return Ok(false);
+        }
+        if is(&m.name, &m.revision) {
+            if !env.valid_signers()?.is_empty() {
+                return Ok(false); // the signature covers this name
+            }
+            let next = names.pop().expect("not empty");
+            let mut env = env.clone();
+            env.manifest.name = next.name;
+            env.manifest.revision = next.revision;
+            fsutil::write_atomic(
+                &self.tmp(),
+                &self.manifest_path(root),
+                &env.to_json()?,
+                true,
+            )?;
+        } else {
+            names.retain(|a| !is(&a.name, &a.revision));
+        }
+        if names.is_empty() {
+            let _ = std::fs::remove_file(self.names_path(root));
+        } else {
+            fsutil::write_atomic(
+                &self.tmp(),
+                &self.names_path(root),
+                &serde_json::to_vec_pretty(&names)?,
+                true,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// The present id of a package that was stored under an id of format 1.
+    fn renamed(&self, prefix: &str) -> Option<ObjectId> {
+        let b = std::fs::read(self.root.join("renamed.json")).ok()?;
+        let all: std::collections::BTreeMap<ObjectId, ObjectId> =
+            serde_json::from_slice(&b).ok()?;
+        let mut hits = all
+            .iter()
+            .filter(|(was, _)| was.to_hex().starts_with(prefix));
+        let one = hits.next()?.1;
+        hits.all(|(_, n)| n == one).then_some(*one)
     }
 
     pub fn load_envelope(&self, root: &ObjectId) -> Result<Envelope> {
@@ -412,6 +632,9 @@ impl ObjectStore {
             self.manifest_path(root),
             self.root.join("links").join(format!("{root}.json")),
             self.root.join("pins").join(root.to_hex()),
+            self.names_path(root),
+            self.root.join("web").join(format!("{root}.json")),
+            self.root.join("private").join(root.to_hex()),
         ] {
             match std::fs::remove_file(p) {
                 Ok(()) => {}
@@ -419,6 +642,7 @@ impl ObjectStore {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.remove_statements(root);
         Ok(())
     }
 
@@ -440,6 +664,11 @@ impl ObjectStore {
                 n if n > 1 => return Err(Error::Ambiguous(reference.into())),
                 _ => {}
             }
+            if let Some(id) = self.renamed(&lower)
+                && all.iter().any(|(a, _)| *a == id)
+            {
+                return Ok(id);
+            }
         }
         let (name, rev) = match reference.split_once('@') {
             Some((n, r)) => (n, Some(r)),
@@ -451,6 +680,13 @@ impl ObjectStore {
                 e.manifest.name == name && rev.is_none_or(|r| e.manifest.revision == r)
             })
             .collect();
+        if hits.is_empty() {
+            let known_as = |a: &Alias| a.name == name && rev.is_none_or(|r| a.revision == r);
+            hits = all
+                .iter()
+                .filter(|(id, _)| self.names(id).iter().any(known_as))
+                .collect();
+        }
         hits.sort_by_key(|(_, e)| e.manifest.provenance.created_unix);
         match hits.as_slice() {
             [] => Err(Error::NotFound(format!(
@@ -508,6 +744,29 @@ impl ObjectStore {
         Ok(())
     }
 
+    pub fn remove_link(&self, root: &ObjectId) -> Result<()> {
+        match std::fs::remove_file(self.root.join("links").join(format!("{root}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keeps a package to this machine: it is neither announced nor described nor given to others.
+    pub fn set_private(&self, root: &ObjectId, yes: bool) -> Result<()> {
+        let p = self.root.join("private").join(root.to_hex());
+        if yes {
+            std::fs::create_dir_all(self.root.join("private"))?;
+            std::fs::write(p, b"")?;
+        } else if p.exists() {
+            std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_private(&self, root: &ObjectId) -> bool {
+        self.root.join("private").join(root.to_hex()).exists()
+    }
+
     pub fn load_links(&self) -> Result<Vec<LinkRecord>> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(self.root.join("links"))? {
@@ -547,9 +806,13 @@ impl ObjectStore {
 
         let mut report = GcReport::default();
         let mut live = Vec::new();
+        // file systems keep times more coarsely than the clock does
+        let importing = self.importing_since().map(|t| t - Duration::from_secs(2));
         for (id, size, atime) in self.list_objects()? {
             if referenced.contains(&id) {
                 live.push((id, size, atime));
+            } else if importing.is_some_and(|since| atime >= since) {
+                continue;
             } else {
                 report.orphans_removed += 1;
                 self.remove(&id)?;
@@ -574,8 +837,69 @@ impl ObjectStore {
         Ok(report)
     }
 
+    /// Removes those of `ids` that belong to no stored package.
+    pub fn remove_unneeded(&self, mut ids: HashSet<ObjectId>) -> Result<u64> {
+        for (_, env) in self.list_manifests()? {
+            for id in env.manifest.unique_chunk_ids() {
+                ids.remove(&id);
+            }
+        }
+        let mut n = 0;
+        for id in ids {
+            n += std::fs::metadata(self.object_path(&id)).map_or(0, |m| m.len());
+            self.remove(&id)?;
+        }
+        Ok(n)
+    }
+
+    /// Says that chunks are being stored whose package is not known yet. Until the mark is dropped, or its process ends, [`Self::gc`]
+    /// leaves alone what belongs to no package but was stored since.
+    pub fn importing(&self) -> Result<ImportMark> {
+        let dir = self.root.join("importing");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(fsutil::unique_name("import"));
+        let file = std::fs::File::create(&path)?;
+        fs4::fs_std::FileExt::lock_exclusive(&file)?;
+        Ok(ImportMark { path, _lock: file })
+    }
+
+    /// When the oldest import that still runs began.
+    fn importing_since(&self) -> Option<SystemTime> {
+        let mut oldest = None;
+        for e in std::fs::read_dir(self.root.join("importing"))
+            .ok()?
+            .flatten()
+        {
+            let Ok(f) = std::fs::File::open(e.path()) else {
+                continue;
+            };
+            if matches!(fs4::fs_std::FileExt::try_lock_shared(&f), Ok(true)) {
+                let _ = std::fs::remove_file(e.path()); // nobody holds it any more
+                continue;
+            }
+            let at = f
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            oldest = Some(oldest.map_or(at, |o: SystemTime| o.min(at)));
+        }
+        oldest
+    }
+
     pub fn missing_from(&self, ids: impl IntoIterator<Item = ObjectId>) -> BTreeSet<ObjectId> {
         ids.into_iter().filter(|id| !self.contains(id)).collect()
+    }
+}
+
+/// See [`ObjectStore::importing`].
+pub struct ImportMark {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Drop for ImportMark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -585,7 +909,16 @@ pub struct StoreSink<'a>(pub &'a ObjectStore);
 impl ChunkSink for StoreSink<'_> {
     fn put(&mut self, id: &ObjectId, data: &[u8]) -> Result<()> {
         // The importer has just hashed `data`, so skip the second hash.
-        self.0.put_trusted(id, data).map(|_| ())
+        if !self.0.put_trusted(id, data)? {
+            // it may be left over from something removed, and is needed again from now on (see `importing`)
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.0.object_path(id))
+            {
+                let _ = f.set_modified(SystemTime::now());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -806,6 +1139,135 @@ mod tests {
             s.stats().unwrap().bytes,
             keep_bytes,
             "only the pinned model remains"
+        );
+    }
+
+    fn toy(name: &str, created: u64) -> ws_core::Manifest {
+        let mut sink = ws_core::builder::NullSink;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.bin"), random_bytes(5000, 9)).unwrap();
+        let opts = ws_core::builder::ImportOptions {
+            name: name.into(),
+            revision: "r1".into(),
+            license: None,
+            source: None,
+            created_unix: created,
+            base: None,
+        };
+        ws_core::builder::import_path(d.path(), &opts, &mut sink)
+            .unwrap()
+            .manifest
+    }
+
+    #[test]
+    fn a_running_import_is_not_cleaned_up_by_another_process() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let old = random_bytes(100, 1);
+        s.put(&ObjectId::of(&old), &old).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(s.object_path(&ObjectId::of(&old)))
+            .unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let mark = s.importing().unwrap();
+        let new = random_bytes(100, 2);
+        s.put(&ObjectId::of(&new), &new).unwrap();
+        assert_eq!(s.gc(None).unwrap().orphans_removed, 1);
+        assert!(s.contains(&ObjectId::of(&new)));
+        // a mark left by a process that was killed protects nothing
+        std::fs::write(d.path().join("importing/dead"), b"").unwrap();
+        drop(mark);
+        assert_eq!(s.gc(None).unwrap().orphans_removed, 1);
+        assert_eq!(
+            std::fs::read_dir(d.path().join("importing"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn one_package_keeps_one_entry_under_all_its_names() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let a = s
+            .save_envelope(&Envelope::unsigned(toy("mine", 1)))
+            .unwrap();
+        let b = s
+            .save_envelope(&Envelope::unsigned(toy("theirs", 2)))
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(s.list_manifests().unwrap().len(), 1);
+        for name in ["mine", "theirs", "mine@r1"] {
+            assert_eq!(s.resolve(name).unwrap(), a, "{name}");
+        }
+        // a signed description is not displaced by an unsigned one, and its licence cannot be changed on the way
+        let key = ws_core::Keypair::generate();
+        let mut signed = Envelope::unsigned(toy("official", 3));
+        signed.manifest.license = Some("mit".into());
+        signed.sign(&key).unwrap();
+        s.save_envelope(&signed).unwrap();
+        s.save_envelope(&Envelope::unsigned(toy("again", 4)))
+            .unwrap();
+        let kept = s.load_envelope(&a).unwrap();
+        assert_eq!(kept.manifest.name, "official");
+        assert!(kept.verify_trusted(&[key.public()], 1).is_ok());
+        let mut forged = signed.clone();
+        forged.manifest.license = Some("anything".into());
+        assert!(forged.verify_trusted(&[key.public()], 1).is_err());
+        // names go one by one, the package with the last
+        assert!(s.drop_name(&a, "mine").unwrap() && s.resolve("mine").is_err());
+        assert!(!s.drop_name(&a, "official").unwrap());
+    }
+
+    #[test]
+    fn a_store_of_format_1_is_converted_and_its_old_ids_still_work() {
+        let d = tempfile::tempdir().unwrap();
+        for sub in ["manifests", "links", "web", "pins", "objects", "tmp"] {
+            std::fs::create_dir_all(d.path().join(sub)).unwrap();
+        }
+        // the same files imported twice: two ids in format 1
+        let mut old = Vec::new();
+        for (name, at) in [("first", 1), ("second", 2)] {
+            let mut m = toy(name, at);
+            m.schema = 1;
+            let id = m.legacy_root_id().unwrap();
+            let json = Envelope::unsigned(m).to_json().unwrap();
+            std::fs::write(d.path().join(format!("manifests/{id}.json")), json).unwrap();
+            old.push(id);
+        }
+        assert_ne!(old[0], old[1]);
+        let link = LinkRecord {
+            manifest: old[1],
+            base: "/x".into(),
+            files: vec![],
+        };
+        let text = serde_json::to_vec(&link).unwrap();
+        std::fs::write(d.path().join(format!("links/{}.json", old[1])), text).unwrap();
+        std::fs::write(d.path().join("pins").join(old[0].to_hex()), b"").unwrap();
+        for round in 0..3 {
+            if round == 1 {
+                // as if the last run had stopped just before the marker was written
+                std::fs::write(d.path().join("FORMAT"), "1").unwrap();
+            }
+            let s = ObjectStore::open(d.path()).unwrap();
+            let all = s.list_manifests().unwrap();
+            assert_eq!(all.len(), 1, "round {round}");
+            let id = all[0].0;
+            assert_eq!(all[0].1.manifest.name, "first");
+            assert!(s.is_pinned(&id));
+            assert_eq!(s.load_links().unwrap()[0].manifest, id);
+            for r in ["first", "second", &old[0].to_hex(), &old[1].to_hex()[..12]] {
+                assert_eq!(s.resolve(r).unwrap(), id, "{r}");
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(d.path().join("manifests-v1"))
+                .unwrap()
+                .count(),
+            2
         );
     }
 

@@ -1322,6 +1322,7 @@ async fn a_gguf_file_describes_itself_and_runs_end_to_end() {
                     path: f.rel.clone(),
                     size: f.size,
                     mtime_ns: f.mtime_ns,
+                    at: None,
                 })
                 .collect(),
         };

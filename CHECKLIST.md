@@ -10,7 +10,7 @@ Legend: **[x]** done and tested · **[~]** partly done (the gap is stated) ·
 hosts, a decision from the owner).
 
 Last updated: 2026-12-23 (every item of §0.8 closed or listed as open).
-Workspace: 21 crates, 106,796 lines of Rust, 823 tests, all passing (`cargo test --workspace --profile suite --no-fail-fast` with `WEIGHTSWARM_REQUIRE_GPU=1` on a software
+Workspace: 21 crates, 108,151 lines of Rust, 826 tests, all passing (`cargo test --workspace --profile suite --no-fail-fast` with `WEIGHTSWARM_REQUIRE_GPU=1` on a software
 Vulkan device), `cargo clippy --workspace --all-targets -- -D warnings` clean.
 
 ---
@@ -223,17 +223,51 @@ v1.1. Work only to the right-hand column.
   **Ref:** Roadmap P13; Roadmap P15; Review §73.2.
 - [x] **G45. A test that failed 24 times out of 40** (server counters after a streamed answer) was a real race: an answer could end before its tokens were counted. 0 of 60 after the fix.
   **Ref:** Review §79.1.
+- [x] **G46. QUIC over several paths, and hole punching that is really used** (`scripts/net_lab.py`, real routers and cables in network namespaces). Two links limited to 10 MB/s each: 24 MB/s
+  against 10.7 over one; with one cable cut during the transfer nothing failed (54 of 80 requests failed with a single path). Two homes behind ordinary routers connect in 0.7 s with one helper. Before this the
+  hole-punching messages existed and **no program sent them**. A "symmetric" router on one side still prevents a connection; there is no relaying of data.
+  **Ref:** Review §7.5; README §4.2; Levers 38, 40.
+- [~] **G47. Swarm among hostile and leaving peers** (`swarm_lab`, real nodes on one machine). 400 nodes, 140 hostile, original holders gone half way: 80 of 80 downloads complete, no wrong byte accepted; 300 nodes with
+  60 hostile: 80 of 80. Found and fixed: lookups waited for dead and invented peers, silent peers held downloads, and 32 hostile announcements closed a key's list to honest holders (42 of 80 before).
+  Again on 2026-12-25 with the present code: 300 nodes, 60 hostile, 60 of 60. The small test in the suite (`tests/scale.rs`) failed now and then because it removed both original holders after four seconds, on a busy
+  machine before anybody had a copy; it now waits for two. It passed every run since. The 400-node run was not repeated.
+  **Open:** everything ran on loopback, not across the internet.
+  **Ref:** README §8.3; Roadmap P2.2; Review §7.1.
+- [x] **G48. Sources: the network keeps the full copy, places outside are the reserve** ([docs/SOURCES.md](docs/SOURCES.md)). One id per set of files whoever imports it; Hugging Face, ModelScope and Pirate Face with their
+  own hashes compared; signed statements merged in the network; a pull reads the network, and a place outside only for what no node has (`ws-swarm::sync`, `tests/rescue.rs`).
+  This corrects two things counted as done before: upstream hashes were not compared on import, and ids included name, source and time.
+  **Ref:** README §3.1; README §4.4; README §5.5; Lever 65.
+- [x] **G49. Sync and rescue within a disk budget**: every node compares, repairs and completes what it stores, and holds what has too few copies; shares of models too large for one disk.
+  **Ref:** README §15.5; README §4.4; Lever 48.
+- [~] **G50. Pirate Face, seed and rescue**: listing, torrents, the site's plan of what is needed, giving back from the store. Exchange with libtorrent works both ways on this machine; the real site works through its web address.
+  **Open:** real BitTorrent peers were out of reach of this machine.
+  **Ref:** Owner.
+
+- [x] **G51. Holding and torrents on by default, with a switch** (`settings`, `--no-bt`, `--rescue 0`); the node says when it starts that others see its address.
+  **Ref:** Owner.
+- [x] **G52. Files that stay with their owner**: registered without a copy, looked at every few minutes, withdrawn when gone, offered again when back, a version of their own when changed (private until registered again);
+  compared with others' versions and labelled (`ws-swarm::heartbeat`, `tests/heartbeat.rs`, `ws-cli/tests/sources.rs`).
+  **Ref:** README §5.5; Levers 46, 47; Owner.
+- [~] **G53. Under other programs** ([docs/INTEGRATIONS.md](docs/INTEGRATIONS.md), `scripts/integrations_lab.py`): gateway as Hugging Face and as an Ollama registry, `use --in`, Ollama's API and OpenAI's transcription API on `serve`.
+  Tried with the real programs: Ollama, llama.cpp's own downloader, llama-cpp-python, transformers, sentence-transformers, faster-whisper, diffusers, and the OpenAI, Ollama, LangChain and LlamaIndex clients.
+  **Open:** vLLM, SGLang, LM Studio, Jan, Open WebUI and the rest of the list have not been run; tool calls are not supported.
+  **Ref:** README §9; Inference §6.1; Roadmap P1.4; Owner.
+- [x] **G54. FP8 and NVFP4 checkpoints kept as stored** (lever 78): block, row and tensor scales, compressed-tensors and ModelOpt spellings. Four published Qwen3-0.6B checkpoints agree with transformers to 0.00001 of a logit;
+  FP8 takes half the memory it took before.
+  **Ref:** Lever 78; Review §29.4.
+- [~] **G55. Launch files**: README, integrations, security, contributing, builds for Windows (linked here) and macOS (type-checked here) repaired, installers (the shell one tried, the PowerShell one not), container image and formula (not built), issue forms, launch plan and announcement texts ([docs/LAUNCH.md](docs/LAUNCH.md)).
+  **Open:** everything in the plan that needs the owner's account or servers, seed nodes first.
+  **Ref:** README §11; Owner.
 
 ### Still open after this review
 
-- [ ] **QUIC with several paths per connection** (lever 40): the QUIC library in use has no support for it. A connection pool exists.
-  **Ref:** Review §7.5; Lever 40.
 - [ ] **Zamba hybrids; pictures for Gemma 3 (its picture tokens see each other in both directions, which prompt slicing here does not allow), Qwen-VL and Glimmer; speech
-  models other than Whisper; Whisper behind the HTTP server.**
+  models other than Whisper; tool calls in the server.**
   **Ref:** Roadmap P13; Roadmap P15.
-- [ ] **Training EAGLE, MTP or DFlash drafters; loading EAGLE-2/3 and DFlash2** (levers 2, 3, 92); bit-plane refinements (81, the quantized residual of lever 80 does the same job);
-  FP4 and FP8 weights (78); sampling inside the logits kernel (101).
-  **Ref:** Levers 2, 3, 78, 81, 92, 101.
+- [ ] **Training EAGLE, MTP or DFlash drafters; loading EAGLE-2/3 and DFlash2** (levers 2, 3, 92); MTP drafting in the server (91).
+  Decided against: bit planes (81), as the quantized residual of lever 80 holds the same values in the same space. Sampling inside the logits kernel (101) pays only on a GPU, where it saves sending all logits back; on the
+  CPU the cost was sorting the vocabulary, which is gone (8 ms to 0.9 ms with 151,936 tokens).
+  **Ref:** Levers 2, 3, 81, 91, 92, 101.
 - [ ] **GPU work beyond matrix products and plain layers**: latent attention, experts, BitNet and hybrid layers resident on the device; decoding entropy-coded data there (59).
   **Ref:** Levers 59, 118.
 - [!] **Every GPU number, vLLM and SGLang runs, Windows and macOS builds, swarms across the internet, CI runs**: need other people's machines or accounts.
@@ -448,7 +482,7 @@ default context (min(model, 8192)) therefore selects the long factors for 128k P
 | 17 Privacy-preserving intelligence | [x] opt-in exchange of speeds and expert use | `ws-telemetry::aggregate`, `ws-swarm` SubmitReports/GetPrior | k-anonymity + MAD tests, liar test |
 | 18 Continuous optimization | [~] capsule registry, cascades, recalibration; CI files exist but never ran | capsule registry, cascades, recalibration; no real CI/benchmark farm | §6 |
 
-Lever registry (`weightswarm levers`): **85 implemented · 33 partial · 0 planned · 2 out of scope** of 120 (2026-12-23). "Implemented"
+Lever registry (`weightswarm levers`): **93 implemented · 25 partial · 0 planned · 2 out of scope** of 120 (2026-12-23). "Implemented"
 means a command, server path or engine uses it and tests cover it; `scripts/check_trace.py --unwired` finds no module without a caller. It
 does not mean a speed-up was measured. Each partial row says what is missing: `docs/LEVER_STATUS.md`.
 

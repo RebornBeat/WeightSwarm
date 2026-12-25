@@ -1,0 +1,5 @@
+# Nodes a new installation asks first, one a line: <node-id>@<host:port>
+#
+# A name is better than an address, as it can move. Every node prints its line when it starts ("listening ..."); how to run one that
+# deserves a place here is in docs/OPERATOR_GUIDE.md ("A seed node"). Lines that do not answer are passed over. The owner of the project
+# fills this in before a release; as long as it is empty, --seed has to be given.

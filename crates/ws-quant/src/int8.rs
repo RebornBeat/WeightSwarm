@@ -808,6 +808,7 @@ fn matmul_acts_impl(
     out: &mut [f32],
     simd: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
     let batch = acts.len();
     let rb = fmt.row_bytes(cols);
     let row_of = |r: usize| &data[(first_row + r) * rb..(first_row + r + 1) * rb];
@@ -1090,6 +1091,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_512_bit_two_row_kernel_gives_the_avx2_kernels_bits() {
         if !super::has_avx512_vnni() {

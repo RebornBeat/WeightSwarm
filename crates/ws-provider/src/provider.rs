@@ -385,6 +385,11 @@ impl WeightProvider {
         Self::new(env.manifest, sources, Some(store.clone()), cfg)
     }
 
+    /// One chunk of the package, from wherever it can be had.
+    pub async fn chunk(&self, c: &ws_core::ChunkRef, lane: Lane) -> Result<Bytes> {
+        self.fetch_chunk(c.id, c.len, lane, false).await
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.inner.manifest
     }
@@ -463,47 +468,58 @@ impl WeightProvider {
         if let Some(b) = inner.ram.get(&id) {
             return Ok(b);
         }
-        for src in &inner.sources {
-            let data = match src.fetch(&id, len).await {
-                Ok(Some(d)) => d,
-                Ok(None) => continue,
-                Err(e) => {
-                    inner.counters.source_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(source = src.name(), object = %id, error = %e, "source failed; trying next");
+        // Peers come and go: what nobody delivers now may be had in a moment. What is not on this machine's disk will not be.
+        let remote = inner.sources.iter().any(|s| s.tier() != Tier::LocalDisk);
+        let waits: &[u64] = if remote { &[0, 500, 2000] } else { &[0] };
+        for wait in waits {
+            if *wait > 0 {
+                tokio::time::sleep(Duration::from_millis(*wait)).await;
+            }
+            // what a source has in memory already comes before any other
+            let at_hand = inner.sources.iter().filter(|s| s.at_hand(&id));
+            let others = inner.sources.iter().filter(|s| !s.at_hand(&id));
+            for src in at_hand.chain(others).collect::<Vec<_>>() {
+                let data = match src.fetch(&id, len).await {
+                    Ok(Some(d)) => d,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        inner.counters.source_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(source = src.name(), object = %id, error = %e, "source failed; trying next");
+                        continue;
+                    }
+                };
+                if !verify_bytes(&data, &id, len).await {
+                    inner.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(source = src.name(), object = %id, "source returned corrupt data; skipping");
+                    src.report_corrupt(&id).await;
                     continue;
                 }
-            };
-            if !verify_bytes(&data, &id, len).await {
-                inner.counters.corrupt.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(source = src.name(), object = %id, "source returned corrupt data; skipping");
-                src.report_corrupt(&id).await;
-                continue;
+                inner
+                    .counters
+                    .fetched_chunks
+                    .fetch_add(1, Ordering::Relaxed);
+                inner
+                    .counters
+                    .fetched_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                {
+                    let mut ps = inner.per_source.lock().unwrap_or_else(|p| p.into_inner());
+                    let e = ps.entry(src.name().to_string()).or_default();
+                    e.chunks += 1;
+                    e.bytes += data.len() as u64;
+                }
+                if src.admit_to_l3()
+                    && let Some(l3) = inner.l3.clone()
+                {
+                    let d = data.clone();
+                    let inner2 = inner.clone();
+                    tokio::task::spawn_blocking(move || write_through(&inner2, &l3, &id, &d));
+                }
+                if admit_ram {
+                    inner.ram.insert(id, data.clone());
+                }
+                return Ok(data);
             }
-            inner
-                .counters
-                .fetched_chunks
-                .fetch_add(1, Ordering::Relaxed);
-            inner
-                .counters
-                .fetched_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            {
-                let mut ps = inner.per_source.lock().unwrap_or_else(|p| p.into_inner());
-                let e = ps.entry(src.name().to_string()).or_default();
-                e.chunks += 1;
-                e.bytes += data.len() as u64;
-            }
-            if src.admit_to_l3()
-                && let Some(l3) = inner.l3.clone()
-            {
-                let d = data.clone();
-                let inner2 = inner.clone();
-                tokio::task::spawn_blocking(move || write_through(&inner2, &l3, &id, &d));
-            }
-            if admit_ram {
-                inner.ram.insert(id, data.clone());
-            }
-            return Ok(data);
         }
         Err(Error::Unavailable(id))
     }
@@ -798,6 +814,123 @@ impl WeightProvider {
         }
         rep.unavailable.sort();
         rep.corrupt_replaced = self.inner.counters.corrupt.load(Ordering::Relaxed) - corrupt_before;
+        Ok(rep)
+    }
+
+    /// Fetches everything that is not here yet, in stretches of neighbouring chunks. Nodes that fill at the same time share the
+    /// work: `me` takes the stretches that fall to it first, and those of the `others` afterwards, when most of them can be had from
+    /// these. So a model's origin is asked for each part about once between them. `arrived` is told of every few chunks, to tell
+    /// others. `only` limits it to these chunks.
+    pub async fn fill<F, Fut>(
+        &self,
+        me: &[u8],
+        others: &[Vec<u8>],
+        only: Option<&std::collections::BTreeSet<ObjectId>>,
+        mut arrived: F,
+    ) -> Result<VerifyReport>
+    where
+        F: FnMut(Vec<ObjectId>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        const TELL: usize = 16;
+        const ROUNDS: u32 = 4;
+        let here = |id: &ObjectId| {
+            let disk = |s: &&Arc<dyn ObjectSource>| s.tier() == Tier::LocalDisk;
+            self.inner
+                .sources
+                .iter()
+                .filter(disk)
+                .any(|s| s.contains(id))
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut stretches: std::collections::BTreeMap<(usize, u64), Vec<ws_core::ChunkRef>> =
+            Default::default();
+        for (i, f) in self.inner.manifest.files.iter().enumerate() {
+            let mut at = 0u64;
+            for c in &f.chunks {
+                if seen.insert(c.id) && !here(&c.id) && only.is_none_or(|o| o.contains(&c.id)) {
+                    stretches
+                        .entry((i, at / ws_store::web::STRETCH))
+                        .or_default()
+                        .push(*c);
+                }
+                at += u64::from(c.len);
+            }
+        }
+        let mut order: Vec<_> = stretches.into_iter().collect();
+        let weight = |who: &[u8], (f, s): &(usize, u64)| {
+            let mut h = blake3::Hasher::new();
+            h.update(who)
+                .update(&(*f as u64).to_le_bytes())
+                .update(&s.to_le_bytes());
+            *h.finalize().as_bytes()
+        };
+        order.sort_by_cached_key(|(at, _)| {
+            let mine = weight(me, at);
+            match others.iter().map(|o| weight(o, at)).min() {
+                // another's: begin with what it will come to last, and meet it in the middle
+                Some(o) if o < mine => (true, o.map(|b| !b)),
+                _ => (false, mine),
+            }
+        });
+        let one = |c: ws_core::ChunkRef| async move {
+            let ok = self
+                .fetch_chunk(c.id, c.len, Lane::Background, false)
+                .await
+                .is_ok();
+            // written behind the reader's back: it counts, and others are told, once it is on disk
+            if ok && let Some(l3) = &self.inner.l3 {
+                for _ in 0..250 {
+                    if l3.contains(&c.id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            (c, ok)
+        };
+        let par = self.inner.cfg.read_parallelism.max(1) * 2;
+        let mut rep = VerifyReport::default();
+        let mut todo: Vec<ws_core::ChunkRef> = order.into_iter().flat_map(|s| s.1).collect();
+        rep.chunks_checked = todo.len();
+        for round in 0..ROUNDS {
+            if round > 0 {
+                // a peer that was overloaded or restarting may do now, and so may one that has the chunk only by now
+                tokio::time::sleep(Duration::from_secs(1 << round)).await;
+            }
+            let mut failed = Vec::new();
+            let mut batch = Vec::new();
+            let mut results = stream::iter(std::mem::take(&mut todo))
+                .map(one)
+                .buffer_unordered(par);
+            // telling others goes on beside the fetching, which must not stand still meanwhile
+            let mut telling = stream::FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    r = results.next() => match r {
+                        Some((c, true)) => {
+                            rep.bytes_checked += u64::from(c.len);
+                            batch.push(c.id);
+                            if batch.len() >= TELL {
+                                telling.push(arrived(std::mem::take(&mut batch)));
+                            }
+                        }
+                        Some((c, false)) => failed.push(c),
+                        None => break,
+                    },
+                    Some(()) = telling.next(), if !telling.is_empty() => {}
+                }
+            }
+            if !batch.is_empty() {
+                telling.push(arrived(batch));
+            }
+            while telling.next().await.is_some() {}
+            todo = failed;
+            if todo.is_empty() {
+                break;
+            }
+        }
+        rep.unavailable = todo.iter().map(|c| c.id).collect();
         Ok(rep)
     }
 

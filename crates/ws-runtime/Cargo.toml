@@ -34,6 +34,7 @@ ws-quant.workspace = true
 ws-spec.workspace = true
 ws-telemetry.workspace = true
 ws-workflow.workspace = true
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "isomp4", "aac", "mkv"] }
 
 [features]
 testing = ["ws-core/testing"]

@@ -66,6 +66,8 @@ pub struct ServiceConfig {
     pub fragment_budget: u64,
     /// Total bytes of replicated whole chunks this node accepts from peers.
     pub replica_budget: u64,
+    /// Packages, places and files about which statements are kept for others.
+    pub shelf_keys: usize,
     /// Per-peer request rate limit applied to every handler.
     pub rate: crate::ratelimit::RateConfig,
 }
@@ -75,6 +77,7 @@ impl Default for ServiceConfig {
         ServiceConfig {
             fragment_budget: 50 << 30,
             replica_budget: 20 << 30,
+            shelf_keys: 50_000,
             telemetry_min_reporters: 5,
             telemetry_rate_per_min: 120,
             rate: Default::default(),
@@ -127,7 +130,8 @@ impl DemandTracker {
 pub struct Service {
     pub dht: Arc<Dht>,
     pub store: ObjectStore,
-    pub local: Vec<Arc<dyn ObjectSource>>,
+    local: std::sync::RwLock<Vec<Arc<dyn ObjectSource>>>,
+    pub shelf: crate::shelf::Shelf,
     pub frags: FragmentStore,
     pub plans: PlanStore,
     pub commitments: Arc<CommitmentBook>,
@@ -165,15 +169,17 @@ impl Service {
         ledger: Arc<Ledger>,
         shaper: Arc<Shaper>,
         cfg: ServiceConfig,
-    ) -> Self {
+    ) -> Result<Self> {
         let cfg_min = cfg.telemetry_min_reporters;
-        Service {
+        let shelf = crate::shelf::Shelf::open(store.root(), dht.local().id, cfg.shelf_keys)?;
+        Ok(Service {
+            shelf,
             limiter: crate::ratelimit::RateLimiter::new(cfg.rate),
             requests_handled: Default::default(),
             requests_limited: Default::default(),
             dht,
             store,
-            local,
+            local: std::sync::RwLock::new(local),
             frags,
             plans,
             commitments,
@@ -191,6 +197,34 @@ impl Service {
             usage: Mutex::new(ws_telemetry::UsageBook::new(cfg_min)),
             telemetry_rate: Default::default(),
             telemetry_salt: rand_salt(),
+        })
+    }
+
+    /// The sources chunks are served from.
+    pub fn local(&self) -> Vec<Arc<dyn ObjectSource>> {
+        self.local.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Looks again at what is stored: models imported since the start, by this process or another, are then served as well.
+    pub fn reload_local(&self) -> Result<()> {
+        let now = ws_store::local_sources(&self.store)?;
+        *self.local.write().unwrap_or_else(|p| p.into_inner()) = now;
+        Ok(())
+    }
+
+    fn put_statements(&self, peer: Peer, key: ObjectId, body: &[u8]) -> Response {
+        if body.len() > crate::shelf::MAX_DELIVERY {
+            return Response::Error("too much at once".into());
+        }
+        if self.ledger.class_of(&peer.id, now_unix()) == Class::Denied {
+            return Response::Denied("sender has been denied service".into());
+        }
+        let Ok(list) = serde_json::from_slice(body) else {
+            return Response::Error("not statements".into());
+        };
+        match self.shelf.put(key, list) {
+            Ok(_) => Response::Ok,
+            Err(e) => Response::Denied(e.to_string()),
         }
     }
 
@@ -207,7 +241,7 @@ impl Service {
 
     /// Reads a whole verified chunk from the local sources.
     pub async fn read_local_chunk(&self, id: &ObjectId, len_hint: u32) -> Option<bytes::Bytes> {
-        for s in &self.local {
+        for s in self.local() {
             if !s.contains(id) {
                 continue;
             }
@@ -576,12 +610,14 @@ impl Handler for Service {
                 if ids.len() > 4096 {
                     return Response::Error("too many ids".into());
                 }
+                let local = self.local();
                 Response::Have(
                     ids.iter()
-                        .map(|id| self.local.iter().any(|s| s.contains(id)))
+                        .map(|id| local.iter().any(|s| s.contains(id)))
                         .collect(),
                 )
             }
+            Request::GetManifest { root } if self.store.is_private(&root) => Response::NotFound,
             Request::GetManifest { root } => {
                 match self.store.load_envelope(&root).and_then(|e| e.to_json()) {
                     Ok(b) => Response::Manifest(b),
@@ -604,6 +640,19 @@ impl Handler for Service {
                 },
                 Err(e) => Response::Error(e.to_string()),
             },
+            // what this node believes itself is part of the answer: whoever has a package knows about it
+            Request::GetStatements { key } => Response::Statements(self.shelf.answer(
+                &key,
+                if self.store.is_private(&key) {
+                    Default::default()
+                } else {
+                    self.store.statements(&key)
+                },
+            )),
+            Request::GetCatalogue { after } => {
+                Response::Catalogue(self.shelf.packages(after, crate::shelf::CATALOGUE))
+            }
+            Request::PutStatements { key, body } => self.put_statements(peer, key, &body),
             Request::GetSummary => self.summary().await,
             Request::SubmitReports { reports } => self.submit_reports(peer, reports),
             Request::GetPrior { key, metric } => self.prior(key, metric),
@@ -672,6 +721,10 @@ fn rand_salt() -> [u8; 16] {
 fn request_cost(req: &Request) -> f64 {
     match req {
         Request::Ping { .. } | Request::WhoAmI => 1.0,
+        // looked up in memory, and needed for every chunk of a model by everybody who has it
+        Request::FindNode { .. } | Request::FindProviders { .. } | Request::AddProvider { .. } => {
+            1.0
+        }
         // bulk transfers are also shaped by the upload shaper; this stops request floods
         // (kept cheap so a fast LAN peer can pull a model; the shaper and budgets bound the bytes)
         Request::GetChunk { .. } | Request::GetFragment { .. } => 1.0,
@@ -687,6 +740,9 @@ fn request_cost(req: &Request) -> f64 {
         | Request::GetPrior { .. }
         | Request::SubmitUsage { .. }
         | Request::GetUsage { .. }
+        | Request::GetStatements { .. }
+        | Request::GetCatalogue { .. }
+        | Request::PutStatements { .. }
         | Request::Punch { .. } => 5.0,
         Request::Have { ids } => 1.0 + ids.len() as f64 / 256.0,
         // DHT traffic and anything else

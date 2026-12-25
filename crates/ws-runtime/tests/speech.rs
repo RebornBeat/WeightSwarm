@@ -200,6 +200,148 @@ async fn a_checkpoint_from_the_store_transcribes_the_same_on_any_number_of_threa
     assert_eq!(seen[0], seen[1]);
 }
 
+/// A 16-bit WAV file of one second.
+fn wav() -> Vec<u8> {
+    let data: Vec<u8> = (0..RATE)
+        .flat_map(|i| (((i as f32 * 0.05).sin() * 9000.0) as i16).to_le_bytes())
+        .collect();
+    let mut w = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    w.extend(16u32.to_le_bytes());
+    w.extend([1, 0, 1, 0]);
+    w.extend((RATE as u32).to_le_bytes());
+    w.extend((RATE as u32 * 2).to_le_bytes());
+    w.extend([2, 0, 16, 0]);
+    w.extend(b"data");
+    w.extend((data.len() as u32).to_le_bytes());
+    w.extend(data);
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recordings_are_transcribed_over_http_as_the_openai_service_does() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ws_runtime::speech_server::{SpeechServer, SpeechServerConfig, serve};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("m");
+    std::fs::create_dir_all(&dir).unwrap();
+    checkpoint(&dir);
+    let store = ws_store::ObjectStore::open(home.path().join("store")).unwrap();
+    let opts = ImportOptions {
+        name: "w".into(),
+        revision: "1".into(),
+        license: None,
+        source: None,
+        created_unix: 1,
+        base: None,
+    };
+    let m = import_path(&dir, &opts, &mut ws_store::StoreSink(&store))
+        .unwrap()
+        .manifest;
+    let sources = ws_store::local_sources(&store).unwrap();
+    let p = WeightProvider::new(m, sources, Some(store), ProviderConfig::default()).unwrap();
+    let model = Arc::new(load_speech(&p, &LoadOptions::default()).await.unwrap());
+    let want = model
+        .transcribe(
+            &Sound::from_bytes(&wav()).unwrap(),
+            &Listen {
+                language: Some("es".into()),
+                translate: false,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    let cfg = SpeechServerConfig {
+        model_name: "w".into(),
+        api_key: Some("k".into()),
+        ..Default::default()
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(serve(
+        l,
+        SpeechServer::new(model, cfg),
+        std::future::pending(),
+    ));
+    let ask = |path: &str, key: &str, fields: &[(&str, &[u8])]| {
+        let mut body = Vec::new();
+        for (name, v) in fields {
+            body.extend(
+                format!("--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").bytes(),
+            );
+            body.extend(*v);
+            body.extend(b"\r\n");
+        }
+        body.extend(b"--B--\r\n");
+        let mut raw = format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {key}\r\ncontent-type: multipart/form-data; boundary=B\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend(body);
+        async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(&raw).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            let (head, body) = out.split_once("\r\n\r\n").unwrap();
+            (
+                head.split(' ').nth(1).unwrap().parse::<u16>().unwrap(),
+                body.to_string(),
+            )
+        }
+    };
+    let at = "/v1/audio/transcriptions";
+    let sound = wav();
+    let es: (&str, &[u8]) = ("language", b"es");
+    let (st, b) = ask(at, "k", &[("file", &sound), ("model", b"whisper-1"), es]).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&b).unwrap()["text"],
+        want.text.as_str()
+    );
+    let (_, b) = ask(
+        at,
+        "k",
+        &[("file", &sound), es, ("response_format", b"verbose_json")],
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        (&v["language"], &v["duration"]),
+        (&"es".into(), &1.0.into())
+    );
+    assert_eq!(v["segments"].as_array().unwrap().len(), want.segments.len());
+    let (_, b) = ask(
+        at,
+        "k",
+        &[("file", &sound), es, ("response_format", b"vtt")],
+    )
+    .await;
+    assert!(b.starts_with("WEBVTT\n\n"), "{b}");
+    assert_eq!(
+        ask("/v1/audio/translations", "k", &[("file", &sound)])
+            .await
+            .0,
+        200
+    );
+    for (fields, status, key) in [
+        (vec![("model", &b"w"[..])], 400, "k"),
+        (vec![("file", &b"not a sound at all"[..])], 400, "k"),
+        (
+            vec![("file", &sound[..]), ("response_format", b"docx")],
+            400,
+            "k",
+        ),
+        (vec![("file", &sound[..]), ("language", b"xx")], 400, "k"),
+        (vec![("file", &sound[..])], 401, "wrong"),
+    ] {
+        let (st, b) = ask(at, key, &fields).await;
+        assert_eq!(st, status, "{b}");
+        assert!(b.contains("\"error\""), "{b}");
+    }
+    assert_eq!(ask("/v1/chat/completions", "k", &[]).await.0, 404);
+}
+
 #[test]
 fn unusable_configs_are_errors() {
     let ok = config(500);

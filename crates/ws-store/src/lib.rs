@@ -5,7 +5,9 @@ pub mod activity;
 pub mod fsutil;
 pub mod link;
 pub mod object_store;
+pub mod places;
 pub mod ram;
+pub mod reader;
 pub mod source;
 #[cfg(target_os = "linux")]
 pub mod uring;
@@ -14,6 +16,7 @@ pub mod web;
 pub use link::LinkIndex;
 pub use object_store::{GcReport, LinkFile, LinkRecord, ObjectStore, StoreSink, StoreStats};
 pub use ram::{RamCache, RamStats};
+pub use reader::PackageReader;
 pub use source::{LinkSource, MappedChunk, ObjectSource, StoreSource, Tier};
 
 use std::sync::Arc;

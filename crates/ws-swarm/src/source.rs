@@ -166,6 +166,8 @@ pub struct SwarmSource {
     summaries: Arc<SummaryBook>,
     /// This node's own fragments: they count towards the `k` a chunk needs.
     fragments: Option<crate::fragstore::FragmentStore>,
+    /// The package that is being read: who has it can be asked for a chunk nobody is known to have.
+    package: Option<ObjectId>,
     name: &'static str,
 }
 
@@ -194,6 +196,7 @@ impl SwarmSource {
             cache: Mutex::new(HashMap::new()),
             summaries: Arc::default(),
             fragments: None,
+            package: None,
             name: "swarm",
         }
     }
@@ -215,6 +218,7 @@ impl SwarmSource {
             cache: Mutex::new(HashMap::new()),
             summaries: Arc::default(),
             fragments: None,
+            package: None,
             name: "lan",
         }
     }
@@ -277,6 +281,11 @@ impl SwarmSource {
 
     pub fn with_fragments(mut self, own: crate::fragstore::FragmentStore) -> Self {
         self.fragments = Some(own);
+        self
+    }
+
+    pub fn with_package(mut self, root: ObjectId) -> Self {
+        self.package = Some(root);
         self
     }
 
@@ -347,6 +356,17 @@ impl SwarmSource {
             .request(&c, &Request::GetChunk { id })
             .await
             .ok()?;
+        let resp = match resp {
+            // asked too much, but free again in a moment
+            Response::Busy { retry_ms } if retry_ms <= 1000 => {
+                tokio::time::sleep(Duration::from_millis(u64::from(retry_ms).max(10))).await;
+                self.node
+                    .request(&c, &Request::GetChunk { id })
+                    .await
+                    .ok()?
+            }
+            r => r,
+        };
         match resp {
             Response::Chunk(data) => {
                 if data.len() != len as usize && len != 0 || ObjectId::of(&data) != id {
@@ -380,6 +400,7 @@ impl SwarmSource {
         let mut launched = 0usize;
         let first = queue.next()?;
         let mut delay = self.hedge_delay(&first.id, len);
+        let mut latest = first.id;
         inflight.push(self.ask_whole(first, id, len));
         launched += 1;
         loop {
@@ -394,6 +415,7 @@ impl SwarmSource {
                     Some(None) => {
                         // a failure launches the next candidate immediately
                         if let Some(next) = queue.next() {
+                            latest = next.id;
                             delay = self.hedge_delay(&next.id, len);
                             inflight.push(self.ask_whole(next, id, len));
                             launched += 1;
@@ -404,9 +426,14 @@ impl SwarmSource {
                     }
                     None => return None,
                 },
-                _ = &mut timer, if launched < self.cfg.max_hedge || inflight.len() < self.cfg.max_hedge => {
+                _ = &mut timer, if inflight.len() < 4 * self.cfg.max_hedge => {
+                    // whoever was asked last should have delivered by now
+                    self.node.peers().record_stall(&latest);
                     if let Some(next) = queue.next() {
+                        latest = next.id;
                         delay = self.hedge_delay(&next.id, len);
+                        // beyond the usual number of extra requests the link is slow rather than the peers: go easy
+                        delay *= 1 << launched.saturating_sub(self.cfg.max_hedge).min(4);
                         inflight.push(self.ask_whole(next, id, len));
                         launched += 1;
                         FetchStats::add(&self.stats.hedged_requests, 1);
@@ -571,7 +598,17 @@ impl ObjectSource for SwarmSource {
 
     async fn fetch(&self, id: &ObjectId, len: u32) -> Result<Option<Bytes>> {
         let started = Instant::now();
-        let got = self.fetch_timed(id, len).await?;
+        let mut tried = HashSet::new();
+        let mut got = None;
+        for _ in 0..3 {
+            let before = tried.len();
+            got = self.fetch_timed(id, len, &mut tried).await?;
+            // If all the holders we were told of failed, others may exist: a new lookup draws other names. Nobody new, or
+            // a local network, where everybody is known: that was it.
+            if got.is_some() || tried.len() == before || matches!(self.scope, Scope::Lan { .. }) {
+                break;
+            }
+        }
         match &got {
             Some(_) => {
                 FetchStats::add(&self.stats.fetches, 1);
@@ -584,19 +621,50 @@ impl ObjectSource for SwarmSource {
 }
 
 impl SwarmSource {
-    async fn fetch_timed(&self, id: &ObjectId, len: u32) -> Result<Option<Bytes>> {
+    async fn fetch_timed(
+        &self,
+        id: &ObjectId,
+        len: u32,
+        tried: &mut HashSet<NodeId>,
+    ) -> Result<Option<Bytes>> {
+        // Whoever has the package, or is fetching it, most likely has this part of it. Asking them saves a lookup for every chunk;
+        // the lookup finds the others, and those who have the chunk as part of another package.
+        if tried.is_empty()
+            && let (Some(p), Scope::Wan { .. }) = (self.package, &self.scope)
+        {
+            let mut near = self.providers(&p).await;
+            near.extend(self.providers(&filling_key(&p)).await);
+            near.retain(|r| r.kind == ProviderKind::Whole);
+            near.sort_by_key(|r| r.node);
+            near.dedup_by_key(|r| r.node);
+            if !near.is_empty() {
+                // each chunk begins with another one of them, so that they share the work
+                let start = id.as_bytes()[0] as usize % near.len();
+                near.rotate_left(start);
+                near.truncate(PACKAGE_HOLDERS_ASKED);
+                tried.extend(near.iter().map(|r| r.node));
+                let near = near.iter().map(|r| Contact {
+                    id: r.node,
+                    addr: r.addr,
+                });
+                if let Some(b) = self.fetch_whole(near.collect(), *id, len).await {
+                    return Ok(Some(b));
+                }
+            }
+        }
         let records = self.providers(id).await;
         if records.is_empty() && self.fragments.is_none() {
             return Ok(None);
         }
         let whole: Vec<Contact> = records
             .iter()
-            .filter(|r| r.kind == ProviderKind::Whole)
+            .filter(|r| r.kind == ProviderKind::Whole && !tried.contains(&r.node))
             .map(|r| Contact {
                 id: r.node,
                 addr: r.addr,
             })
             .collect();
+        tried.extend(records.iter().map(|r| r.node));
         if !whole.is_empty()
             && let Some(b) = self.fetch_whole(whole, *id, len).await
         {
@@ -608,5 +676,44 @@ impl SwarmSource {
         // nobody delivered; drop the cached view so the next try re-queries
         self.invalidate(id);
         Ok(None)
+    }
+}
+
+/// How many holders of a package are asked for a chunk before it is looked up.
+const PACKAGE_HOLDERS_ASKED: usize = 4;
+
+/// The key under which nodes announce that they are fetching `root`.
+pub(crate) fn filling_key(root: &ObjectId) -> ObjectId {
+    ObjectId::of(&[b"weightswarm filling ".as_slice(), root.as_bytes()].concat())
+}
+
+/// Asks one peer after another, starting the next when the one before has not answered for `patience`, and returns the first answer
+/// that `ask` accepts. At most eight are asked at a time.
+pub(crate) async fn first_of<T, F, Fut>(
+    peers: impl IntoIterator<Item = Contact>,
+    patience: Duration,
+    ask: F,
+) -> Option<T>
+where
+    F: Fn(Contact) -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let mut left = peers.into_iter();
+    let mut asked = FuturesUnordered::new();
+    asked.push(ask(left.next()?));
+    loop {
+        let got = tokio::time::timeout(patience, asked.next()).await;
+        match got {
+            Ok(Some(Some(v))) => return Some(v),
+            Ok(None) => return None,
+            // this one had nothing, or is taking long
+            Ok(Some(None)) | Err(_) => {
+                if asked.len() < 8
+                    && let Some(c) = left.next()
+                {
+                    asked.push(ask(c));
+                }
+            }
+        }
     }
 }

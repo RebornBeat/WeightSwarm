@@ -86,6 +86,9 @@ pub struct Swarm {
     routing_path: std::path::PathBuf,
 }
 
+/// How many nodes keep the statements about one key.
+const KEEPERS: usize = 8;
+
 /// What a node does for the network on its own, besides answering requests.
 #[derive(Clone, Copy, Debug)]
 pub struct Upkeep {
@@ -254,7 +257,7 @@ impl Swarm {
             ledger.clone(),
             shaper.clone(),
             cfg.service,
-        );
+        )?;
         service.provider_ttl = cfg.provider_ttl;
         let service = Arc::new(service);
         let node = Node::start(identity.clone(), cfg.node, service.clone())
@@ -348,6 +351,10 @@ impl Swarm {
 
     /// The fetch sources this swarm offers a provider: LAN first, then WAN.
     pub fn sources(&self) -> Vec<Arc<dyn ObjectSource>> {
+        self.sources_of(None)
+    }
+
+    pub(crate) fn sources_of(&self, package: Option<ObjectId>) -> Vec<Arc<dyn ObjectSource>> {
         let mut v: Vec<Arc<dyn ObjectSource>> = Vec::new();
         if let Some(lan) = &self.lan {
             v.push(Arc::new(
@@ -363,18 +370,20 @@ impl Swarm {
                 .with_stats(self.fetch_stats.clone()),
             ));
         }
-        v.push(Arc::new(
-            SwarmSource::wan(
-                self.node.clone(),
-                self.dht.clone(),
-                self.commitments.clone(),
-                self.ledger.clone(),
-                self.fetch_cfg.clone(),
-            )
-            .with_summaries(self.summaries.clone())
-            .with_fragments(self.frags.clone())
-            .with_stats(self.fetch_stats.clone()),
-        ));
+        let mut wan = SwarmSource::wan(
+            self.node.clone(),
+            self.dht.clone(),
+            self.commitments.clone(),
+            self.ledger.clone(),
+            self.fetch_cfg.clone(),
+        )
+        .with_summaries(self.summaries.clone())
+        .with_fragments(self.frags.clone())
+        .with_stats(self.fetch_stats.clone());
+        if let Some(p) = package {
+            wan = wan.with_package(p);
+        }
+        v.push(Arc::new(wan));
         v
     }
 
@@ -400,8 +409,25 @@ impl Swarm {
             .await
     }
 
+    /// Takes back announcements before they lapse by themselves.
+    pub async fn withdraw(&self, keys: &[ObjectId]) -> usize {
+        futures::stream::iter(keys.iter().copied())
+            .map(|k| async move {
+                self.dht
+                    .announce(&self.node, &k, ProviderKind::Whole, 0)
+                    .await
+                    .min(1)
+            })
+            .buffer_unordered(16)
+            .fold(0, |a, b| async move { a + b })
+            .await
+    }
+
     /// Announces a stored manifest and every chunk of it we can serve.
     pub async fn announce_model(&self, root: &ObjectId) -> Result<usize> {
+        if self.store.is_private(root) {
+            return Ok(0);
+        }
         let env = self.store.load_envelope(root)?;
         let sources = ws_store::local_sources(&self.store)?;
         let held: Vec<ObjectId> = env
@@ -410,6 +436,10 @@ impl Swarm {
             .into_iter()
             .filter(|id| sources.iter().any(|s| s.contains(id)))
             .collect();
+        // somebody without any of the data is of no use to those who look for it
+        if held.is_empty() {
+            return Ok(0);
+        }
         let mut n = self.announce(&[*root], ProviderKind::Whole).await;
         n += self.announce(&held, ProviderKind::Whole).await;
         Ok(n)
@@ -421,6 +451,19 @@ impl Swarm {
         for (root, _) in self.store.list_manifests()? {
             n += self.announce_model(&root).await?;
         }
+        // copies of single chunks taken in for others (see `replicate_hot`): not announced, they would be of no use to anybody
+        let mut loose: Vec<ObjectId> = self
+            .store
+            .list_objects()?
+            .into_iter()
+            .map(|o| o.0)
+            .collect();
+        let mut known = std::collections::HashSet::new();
+        for (_, env) in self.store.list_manifests()? {
+            known.extend(env.manifest.unique_chunk_ids());
+        }
+        loose.retain(|id| !known.contains(id));
+        n += self.announce(&loose, ProviderKind::Whole).await;
         for chunk in self.frags.chunks()? {
             let idx = self.frags.indexes(&chunk)?;
             if !idx.is_empty() {
@@ -445,6 +488,8 @@ impl Swarm {
             let every = reannounce_interval(this.provider_ttl);
             loop {
                 tokio::time::sleep(every).await;
+                let _ = this.service.reload_local();
+                let _ = this.service.shelf.expire();
                 let _ = this.announce_all().await;
                 this.dht.purge_expired();
                 let _ = this.ledger.flush();
@@ -466,36 +511,41 @@ impl Swarm {
         if let Ok(env) = self.store.load_envelope(root) {
             return Ok(env);
         }
-        let recs = self
-            .dht
-            .find_providers(&self.node, root, &LookupOptions { paths: 2 })
-            .await;
-        for r in recs.into_iter().filter(|r| r.node != self.node.id()) {
-            let c = Contact {
-                id: r.node,
-                addr: r.addr,
-            };
-            let Ok(Response::Manifest(bytes)) = self
-                .node
-                .request(&c, &Request::GetManifest { root: *root })
-                .await
-            else {
-                continue;
-            };
-            let Ok(env) = Envelope::from_json(&bytes) else {
-                continue;
-            };
-            if env.root_id().ok().as_ref() != Some(root) {
-                self.ledger.record_corrupt(c.id, now_unix());
-                continue;
+        // one lookup can be led astray or meet only holders that just left; another, over more paths, meets others
+        for (round, paths) in [2, 3, 4].into_iter().enumerate() {
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(round as u64)).await;
             }
-            if let Some((keys, threshold)) = signers
-                && env.verify_trusted(keys, threshold).is_err()
-            {
-                continue;
+            let recs = self
+                .dht
+                .find_providers(&self.node, root, &LookupOptions { paths })
+                .await;
+            let ids: Vec<ws_net::NodeId> = recs.iter().map(|r| r.node).collect();
+            let at: std::collections::HashMap<_, _> =
+                recs.iter().map(|r| (r.node, r.addr)).collect();
+            let holders = self.node.peers().rank_near(&ids, self.node.local_ip());
+            let holders = holders.into_iter().filter(|id| *id != self.node.id());
+            let holders = holders.map(|id| Contact { id, addr: at[&id] });
+            let patience = std::time::Duration::from_millis(300);
+            let found = crate::source::first_of(holders, patience, |c| async move {
+                let ask = Request::GetManifest { root: *root };
+                let Ok(Response::Manifest(bytes)) = self.node.request(&c, &ask).await else {
+                    return None;
+                };
+                let env = Envelope::from_json(&bytes).ok()?;
+                if env.root_id().ok().as_ref() != Some(root) {
+                    self.ledger.record_corrupt(c.id, now_unix());
+                    return None;
+                }
+                if let Some((keys, threshold)) = signers {
+                    env.verify_trusted(keys, threshold).ok()?;
+                }
+                Some(env)
+            });
+            if let Some(env) = found.await {
+                self.store.save_envelope(&env)?;
+                return Ok(env);
             }
-            self.store.save_envelope(&env)?;
-            return Ok(env);
         }
         Err(Error::Unavailable(*root))
     }
@@ -916,6 +966,136 @@ impl Swarm {
             }
         }
         Ok(best)
+    }
+
+    // ───────────────────────────── statements ─────────────────────────────
+
+    /// The nodes nearest to `key`, this one among them if it is.
+    async fn keepers(&self, key: &ObjectId) -> Vec<Contact> {
+        let near = self
+            .dht
+            .lookup_nodes(&self.node, *key.as_bytes(), &LookupOptions { paths: 2 })
+            .await;
+        near.into_iter().take(KEEPERS).collect()
+    }
+
+    /// Sends what this machine knows about `root` to the nodes that keep such knowledge. Returns how many deliveries were taken.
+    pub async fn publish_statements(&self, root: &ObjectId) -> Result<usize> {
+        let mut by_key: std::collections::BTreeMap<ObjectId, Vec<ws_core::origin::Signed>> =
+            Default::default();
+        for s in self.store.statements(root).all() {
+            if s.statement.is_public() {
+                for k in s.statement.keys() {
+                    by_key.entry(k).or_default().push(s.clone());
+                }
+            }
+        }
+        let deliver = |(key, list): (ObjectId, Vec<ws_core::origin::Signed>)| async move {
+            let _ = self.service.shelf.put(key, list.clone());
+            let mut taken = 0;
+            let mut bodies: Vec<Vec<u8>> = Vec::new();
+            for s in &list {
+                // one by one where all together would be too much
+                bodies.push(serde_json::to_vec(std::slice::from_ref(s)).unwrap_or_default());
+            }
+            let together = serde_json::to_vec(&list).unwrap_or_default();
+            if together.len() <= crate::shelf::MAX_DELIVERY {
+                bodies = vec![together];
+            }
+            for c in self.keepers(&key).await {
+                for body in &bodies {
+                    let q = Request::PutStatements {
+                        key,
+                        body: body.clone(),
+                    };
+                    let ok = c.id != self.node.id()
+                        && matches!(self.node.request(&c, &q).await, Ok(Response::Ok));
+                    taken += usize::from(ok);
+                }
+            }
+            taken
+        };
+        let n = futures::stream::iter(by_key)
+            .map(deliver)
+            .buffer_unordered(8);
+        Ok(n.fold(0, |a, b| async move { a + b }).await)
+    }
+
+    /// What the network says about a package, a place or a file (see [`ws_core::origin`] for the keys). Everything is checked for
+    /// valid signatures and for belonging to the key; who may be believed is for the caller to say.
+    pub async fn find_statements(&self, key: &ObjectId) -> ws_core::origin::Statements {
+        let mut all = self.service.shelf.get(key);
+        let mut ask = self.keepers(key).await;
+        // whoever has the package itself knows about it too
+        let have = self
+            .dht
+            .find_providers(&self.node, key, &LookupOptions { paths: 2 })
+            .await;
+        for r in have.into_iter().take(KEEPERS) {
+            if !ask.iter().any(|c| c.id == r.node) {
+                ask.push(Contact {
+                    id: r.node,
+                    addr: r.addr,
+                });
+            }
+        }
+        let answers = futures::stream::iter(ask.into_iter().filter(|c| c.id != self.node.id()))
+            .map(|c| async move {
+                self.node
+                    .request(&c, &Request::GetStatements { key: *key })
+                    .await
+            })
+            .buffer_unordered(8);
+        let mut answers = std::pin::pin!(answers);
+        while let Some(a) = answers.next().await {
+            let Ok(Response::Statements(b)) = a else {
+                continue;
+            };
+            let list: Vec<ws_core::origin::Signed> = serde_json::from_slice(&b).unwrap_or_default();
+            for s in list.into_iter().take(ws_core::origin::MAX_STATEMENTS) {
+                if s.statement.is_public() && s.statement.keys().contains(key) {
+                    let _ = all.add(s);
+                }
+            }
+        }
+        all
+    }
+
+    /// Exchanges statements about everything stored here, once soon and then every `every`: others learn where it comes from, and this
+    /// node learns of other places to fall back on. What its licence does not let anyone pass on is not talked about.
+    pub fn start_statements(self: &Arc<Self>, every: std::time::Duration) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                for (root, _) in this.store.list_manifests().unwrap_or_default() {
+                    let _ = this.learn_about(&root).await;
+                    if this.may_be_shared(&root) {
+                        let _ = this.publish_statements(&root).await;
+                    }
+                }
+                tokio::time::sleep(every).await;
+            }
+        })
+    }
+
+    /// Asks the network about a package and keeps the answer beside it. Returns how many statements were new.
+    pub async fn learn_about(&self, root: &ObjectId) -> Result<usize> {
+        let found = self.find_statements(root).await;
+        self.store.add_statements(root, found.all().iter().cloned())
+    }
+
+    /// Says that this node is fetching `root`, and returns who else is, so that they can divide it (`WeightProvider::fill`).
+    pub async fn join_filling(&self, root: &ObjectId) -> Vec<Vec<u8>> {
+        let key = crate::source::filling_key(root);
+        self.dht
+            .announce(&self.node, &key, ProviderKind::Whole, 600)
+            .await;
+        let all = self
+            .dht
+            .find_providers(&self.node, &key, &LookupOptions { paths: 2 })
+            .await;
+        let others = all.into_iter().filter(|r| r.node != self.node.id());
+        others.map(|r| r.node.0.to_vec()).collect()
     }
 
     pub fn set_inference_active(&self, active: bool) {

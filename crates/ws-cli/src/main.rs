@@ -6,17 +6,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod apps;
 mod compete_cmd;
 mod delta_cmd;
 mod embed_cmd;
 mod expertpack;
 mod foundry_cmd;
+mod gateway;
 mod lora_cmd;
 mod matrix_cmd;
 mod merge_cmd;
 mod plan_cmd;
+mod pull_cmd;
+mod register_cmd;
+mod rescue_cmd;
 mod run_cmd;
 mod sim_cmd;
+mod source_cmd;
 mod swarm_cmd;
 mod transcribe_cmd;
 mod web_cmd;
@@ -129,6 +135,23 @@ struct Cli {
         env = "WEIGHTSWARM_CONNECTIONS_PER_PEER"
     )]
     connections_per_peer: usize,
+    /// Network paths one connection may use at once (QUIC multipath): Wi-Fi and cable, or a home network and the internet.
+    /// 1 turns it off.
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 4,
+        env = "WEIGHTSWARM_MAX_PATHS"
+    )]
+    max_paths: u32,
+    /// Another address this node can be reached at, such as a forwarded port or a second line. May be given more than once.
+    #[arg(
+        long,
+        global = true,
+        env = "WEIGHTSWARM_ALSO_AT",
+        value_delimiter = ','
+    )]
+    also_at: Vec<std::net::SocketAddr>,
     /// Serve at the `--quantize` precision (say q4_0, which loads fast and fits in little memory), then replace each
     /// layer with a copy in this format (say q8_0) in the background while requests are being answered.
     /// Tokens generated before a layer is replaced used the old weights; the embedding stays as loaded.
@@ -309,20 +332,56 @@ enum Cmd {
         #[arg(long)]
         copy: bool,
     },
-    /// Register files of a Hugging Face repository as a web seed (see import-url).
+    /// Short for `source import hf:REPO`. A token for models that need one is read from HF_TOKEN.
     ImportHf {
         repo: String,
-        /// Files to include: exact names or `*.suffix` patterns (default: all).
+        /// Files to include: names, in which `*` stands for anything (default: the model without conversions, logs and duplicates).
         #[arg(long = "include")]
         include: Vec<String>,
-        #[arg(long, default_value = "main")]
-        revision: String,
+        #[arg(long)]
+        all: bool,
+        /// Branch, tag or commit (default: main as it is now).
+        #[arg(long)]
+        revision: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, default_value = "HF_TOKEN")]
-        token_env: String,
+        /// Do not keep the data here: it is read from Hugging Face again whenever it is needed. For disks too small for the model.
         #[arg(long)]
+        no_keep: bool,
+        /// Accepted for older scripts: keeping the data is the default.
+        #[arg(long, hide = true)]
         copy: bool,
+    },
+    /// Offer models you already have. The files stay where they are and are not copied: the network is told what they are, a running node
+    /// looks at them every few minutes, and offers them only while they are there and unchanged.
+    Register(register_cmd::RegisterArgs),
+    /// Compare a stored model with what others in the network have: the same version, other versions, and how they differ.
+    Versions {
+        reference: String,
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a stored model to another program: Ollama, LM Studio, or a folder any engine reads. One copy on disk serves both.
+    Use(register_cmd::UseArgs),
+    /// What `node` does on this machine unless told otherwise: disk space for others, and torrents.
+    Settings {
+        /// Disk space for models others may lose, e.g. 100GB; 0 for none.
+        #[arg(long, value_parser = parse_size)]
+        hold: Option<u64>,
+        /// Take part in Pirate Face's torrents.
+        #[arg(long, value_parser = ["on", "off"])]
+        torrents: Option<String>,
+        /// Nodes to ask first instead of those the program comes with, <node-id>@<host:port>; repeatable. `none` for nobody,
+        /// `default` to forget them.
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+    },
+    /// Places models come from: Hugging Face, ModelScope, Pirate Face, torrents. Import from them, record and check them, seed back.
+    Source {
+        #[command(subcommand)]
+        cmd: source_cmd::SourceCmd,
     },
     /// Generate text from a stored Llama-family model on the CPU.
     Run {
@@ -480,7 +539,7 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
     },
-    /// Write down what is said in WAV recordings, with a stored Whisper model.
+    /// Write down what is said in recordings, with a stored Whisper model.
     Transcribe(transcribe_cmd::TranscribeArgs),
     /// Compare a model's logits on fixed token ids with another implementation's.
     Check {
@@ -550,7 +609,7 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         prefetch: usize,
     },
-    /// Serve a stored Llama-family model over an OpenAI-compatible HTTP API.
+    /// Serve a stored Llama-family model over HTTP, with OpenAI's and Ollama's API.
     Serve {
         reference: String,
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -745,6 +804,58 @@ enum Cmd {
         /// `plan`. Off unless given. Never sends prompts, outputs, paths or names of anything but published models.
         #[arg(long)]
         share_measurements: bool,
+        /// Disk space given to models the network has too few copies of (see `rescue`); 0: hold nothing for others. Default: what
+        /// `settings` says, or 20GB.
+        #[arg(long, value_parser = parse_size)]
+        rescue: Option<u64>,
+        /// With --rescue: disk space that stays free whatever happens.
+        #[arg(long, value_parser = parse_size, default_value = "20GB")]
+        rescue_keep_free: u64,
+        /// With --rescue: copies wanted of every model.
+        #[arg(long, default_value_t = 3)]
+        rescue_copies: usize,
+        /// Take no part in Pirate Face's torrents. Otherwise models that are in one are given to its peers, and what the network does
+        /// not need of --rescue is used for files that site asks for; peers and trackers see this machine's address.
+        #[arg(long)]
+        no_bt: bool,
+        /// Accepted for older scripts: this is the default.
+        #[arg(long, hide = true)]
+        rescue_pirateface: bool,
+        /// Accepted for older scripts: this is the default.
+        #[arg(long, hide = true)]
+        bt: bool,
+        /// Serve other programs at this address, e.g. 127.0.0.1:7448: as Hugging Face (`HF_ENDPOINT=http://127.0.0.1:7448`) for
+        /// transformers, vLLM, SGLang, llama.cpp and others, and as a registry for `ollama pull 127.0.0.1:7448/org/name:Q4_K_M --insecure`.
+        #[arg(long)]
+        gateway: Option<std::net::SocketAddr>,
+        /// Minutes between looks at registered files.
+        #[arg(long, default_value_t = 5)]
+        heartbeat_minutes: u64,
+        #[command(flatten)]
+        torrent: source_cmd::TorrentArgs,
+        /// Minutes between rounds of checking and completing what is stored here, of --rescue and of --bt.
+        #[arg(long, default_value_t = 60)]
+        rescue_minutes: u64,
+    },
+    /// Check what is stored here against its ids, throw away what is damaged, and complete every kept model: from the network, and from the
+    /// place a model comes from only what no node has. `node` does this by itself.
+    Sync {
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+    },
+    /// Show how the network's models stand, and hold those at risk of disappearing within a disk budget. What is held is given to others
+    /// while `node` runs; `node --rescue` repeats this by itself.
+    Rescue {
+        #[command(flatten)]
+        args: rescue_cmd::RescueArgs,
+        /// Peers of the swarm. Without any, only --pirateface has something to do.
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        /// Only show what would be done.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        torrent: source_cmd::TorrentArgs,
     },
     /// Invitations: who may join with standing.
     Invite {
@@ -756,11 +867,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: swarm_cmd::CurateCmd,
     },
-    /// Fetch a model by manifest root from the swarm into the local store.
+    /// Fetch a model from the swarm into the local store: by its id, or by the place it comes from. From a place that has it, everything
+    /// is checked against the hashes published there, the place helps out where the swarm lacks something, and if nobody in the swarm
+    /// has it yet, this node brings it in.
     Pull {
-        /// Manifest root id (hex).
+        /// The package's id (hex), or a place: hf:org/name, ms:org/name, pf:org/name, each with @revision if wanted.
         root: String,
-        #[arg(long = "seed", required = true)]
+        #[command(flatten)]
+        select: source_cmd::Selection,
+        /// Peers of the network. Not needed once this store has been on it: known peers are remembered.
+        #[arg(long = "seed")]
         seeds: Vec<String>,
         /// Also fetch and accept the erasure plan so fragments can be used.
         #[arg(long)]
@@ -780,7 +896,7 @@ enum Cmd {
     /// Erasure-code a stored model and distribute fragments to peers.
     Publish {
         reference: String,
-        #[arg(long = "seed", required = true)]
+        #[arg(long = "seed")]
         seeds: Vec<String>,
         /// Use the redundancy of this curation tier instead of -k/-n: A (150 of 300), B (150 of 225), C (100 of 120).
         /// Needs a swarm with enough nodes to spread that many fragments.
@@ -933,15 +1049,12 @@ enum PackCmd {
 
 /// Resolves on SIGINT or SIGTERM.
 async fn wait_for_shutdown() {
-    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    match term {
-        Some(mut t) => {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {} _ = t.recv() => {} }
-        }
-        None => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+    #[cfg(unix)]
+    if let Ok(mut t) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {} _ = t.recv() => {} }
+        return;
     }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn parse_tier(s: &str) -> std::result::Result<ws_erasure::Tier, String> {
@@ -1056,6 +1169,37 @@ fn parse_contact(s: &str) -> Result<ws_net::Contact> {
     })
 }
 
+/// The nodes a new installation asks first.
+const BUILT_IN_SEEDS: &str = include_str!("../seeds.txt");
+
+/// Whom to ask first: those named on the command line, else in `WEIGHTSWARM_SEEDS` (with commas between), else in the settings, else
+/// those the program comes with. `none` stands for nobody.
+fn first_peers(home: &Path, given: &[String]) -> Result<Vec<ws_net::Contact>> {
+    let env = std::env::var("WEIGHTSWARM_SEEDS").unwrap_or_default();
+    let env: Vec<String> = env
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let kept = register_cmd::NodeSettings::load(home)?.seeds;
+    if let Some(named) = [given, &env, &kept].into_iter().find(|l| !l.is_empty()) {
+        return named
+            .iter()
+            .filter(|s| *s != "none")
+            .map(|s| parse_contact(s))
+            .collect();
+    }
+    let lines = BUILT_IN_SEEDS
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    // one whose name does not resolve today is no reason to stop
+    Ok(lines
+        .filter_map(|l| parse_contact(l).map_err(|e| tracing::warn!("{e}")).ok())
+        .collect())
+}
+
 fn load_identity(home: &Path) -> Result<ws_net::Identity> {
     let path = home.join("node.key");
     match std::fs::read_to_string(&path) {
@@ -1083,6 +1227,22 @@ fn trust_policy(keys: &[String], threshold: usize) -> Result<ws_swarm::TrustPoli
     })
 }
 
+/// A short visit to the network, for one command.
+async fn join_network(home: &Path, seeds: &[String]) -> Result<std::sync::Arc<ws_swarm::Swarm>> {
+    let seeds = first_peers(home, seeds)?;
+    let any = "0.0.0.0:0".parse().expect("valid");
+    let swarm = start_swarm(home, any, trust_policy(&[], 0)?, false, None, None, false).await?;
+    if swarm.join(&seeds).await == 0 {
+        swarm.shutdown().await;
+        return Err(Error::Store(
+            "no peer of the network answers: give one with --seed".into(),
+        ));
+    }
+    Ok(swarm)
+}
+
+static NODE_PATHS: std::sync::OnceLock<(u32, Vec<std::net::SocketAddr>)> =
+    std::sync::OnceLock::new();
 static CONNECTIONS_PER_PEER: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1);
 
@@ -1106,6 +1266,10 @@ async fn start_swarm(
         ),
         None => None,
     };
+    if let Some((paths, also)) = NODE_PATHS.get() {
+        cfg.node.max_paths = *paths;
+        cfg.node.also_at = also.clone();
+    }
     cfg.node.connections_per_peer = CONNECTIONS_PER_PEER.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(u) = upload {
         cfg.upload_bps = u;
@@ -1498,6 +1662,7 @@ async fn quantize_model(
                 path: f.rel.clone(),
                 size: f.size,
                 mtime_ns: f.mtime_ns,
+                at: None,
             })
             .collect(),
     })?;
@@ -1719,6 +1884,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let before = store.stats()?;
             let started = Instant::now();
+            let _mark = copy.then(|| store.importing()).transpose()?;
             let result = if copy {
                 import_path(&path, &opts, &mut StoreSink(&store))?
             } else {
@@ -1749,6 +1915,7 @@ async fn run(cli: Cli) -> Result<()> {
                             path: f.rel.clone(),
                             size: f.size,
                             mtime_ns: f.mtime_ns,
+                            at: None,
                         })
                         .collect(),
                 })?;
@@ -1759,6 +1926,12 @@ async fn run(cli: Cli) -> Result<()> {
             let after = store.stats()?;
             println!("root        {root}");
             println!("model       {}@{}", m.name, m.revision);
+            for a in store.names(&root) {
+                println!("also named  {}@{}", a.name, a.revision);
+            }
+            if let Some(w) = m.weights_id()? {
+                println!("weights     {w}");
+            }
             println!("files       {} ({})", m.files.len(), human(m.total_size()));
             println!("tensors     {}", m.tensors.len());
             println!(
@@ -1824,32 +1997,30 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::ImportHf {
             repo,
             include,
+            all,
             revision,
             name,
-            token_env,
+            no_keep,
             copy,
         } => {
-            let files = web_cmd::hf_files(&repo, &revision, &include, Some(&token_env))?;
-            println!("files       {} from {repo}@{revision}", files.len());
-            let name = name.unwrap_or_else(|| repo.rsplit('/').next().unwrap_or(&repo).to_string());
-            let started = Instant::now();
-            let r = web_cmd::import(
+            let place = match revision {
+                Some(r) => format!("hf:{repo}@{r}"),
+                None => format!("hf:{repo}"),
+            };
+            let select = source_cmd::Selection {
+                include,
+                all,
+                accept_terms: None,
+            };
+            source_cmd::network_first(
+                &home,
                 &store,
-                web_cmd::WebImport {
-                    files,
-                    name,
-                    revision: revision.clone(),
-                    license: None,
-                    token_env: Some(token_env),
-                    copy,
-                    created_unix: now_unix(),
-                },
-            )?;
-            println!("root        {}", r.root);
-            println!("size        {}", human(r.manifest.total_size()));
-            println!("tensors     {}", r.manifest.tensors.len());
-            println!("time        {:.2}s", started.elapsed().as_secs_f64());
+                source_cmd::ImportArgs::plain(place, select, name, copy || !no_keep),
+            )
+            .await?;
         }
+
+        Cmd::Source { cmd } => source_cmd::run(&home, &store, cmd).await?,
 
         Cmd::List { json, removed } => {
             if removed {
@@ -1916,6 +2087,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("root        {root}");
             println!("model       {}@{}", m.name, m.revision);
             println!("license     {}", m.license.as_deref().unwrap_or("-"));
+            source_cmd::show_where(&store, &root)?;
             println!(
                 "family      {}",
                 m.architecture.family.as_deref().unwrap_or("-")
@@ -2181,6 +2353,12 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Rm { reference } => {
             let root = store.resolve(&reference)?;
+            if store.drop_name(&root, &reference)? {
+                println!(
+                    "removed the name {reference}; the same files are still stored as {root} under another name"
+                );
+                return Ok(());
+            }
             store.remove_manifest(&root)?;
             println!(
                 "removed manifest {root}; run `weightswarm gc` to reclaim unreferenced objects"
@@ -2640,6 +2818,7 @@ async fn run(cli: Cli) -> Result<()> {
                                 path: f.rel.clone(),
                                 size: f.size,
                                 mtime_ns: f.mtime_ns,
+                                at: None,
                             })
                             .collect(),
                     })?;
@@ -2999,11 +3178,18 @@ async fn run(cli: Cli) -> Result<()> {
             upkeep_minutes,
             repair_margin,
             share_measurements,
+            rescue,
+            rescue_keep_free,
+            rescue_copies,
+            no_bt,
+            rescue_pirateface: _,
+            bt: _,
+            gateway: door,
+            heartbeat_minutes,
+            mut torrent,
+            rescue_minutes,
         } => {
-            let seeds: Vec<_> = seeds
-                .iter()
-                .map(|s| parse_contact(s))
-                .collect::<Result<_>>()?;
+            let seeds = first_peers(&home, &seeds)?;
             let swarm = start_swarm(
                 &home,
                 listen,
@@ -3036,6 +3222,63 @@ async fn run(cli: Cli) -> Result<()> {
                     std::time::Duration::from_secs(6 * 3600),
                 )
             });
+            let key = source_cmd::my_key(&home, &store)?;
+            let _statements = swarm.start_statements(std::time::Duration::from_secs(12 * 3600));
+            let _heartbeat = swarm.start_heartbeat(
+                key,
+                std::time::Duration::from_secs(heartbeat_minutes.max(1) * 60),
+            );
+            let own = register_cmd::NodeSettings::load(&home)?;
+            let bt = own.torrents() && !no_bt;
+            let hold = rescue.or(own.hold).unwrap_or(register_cmd::DEFAULT_HOLD);
+            if hold > 0 {
+                println!(
+                    "holding     up to {} of models others may lose (settings --hold 0 turns it off)",
+                    human(hold)
+                );
+            }
+            if bt {
+                if torrent.bt_listen.is_none() && !torrent.bt_closed {
+                    // the usual port, or any if another program has it
+                    let usual: std::net::SocketAddr = "0.0.0.0:6881".parse().expect("valid");
+                    let free = std::net::TcpListener::bind(usual).is_ok();
+                    let any = "0.0.0.0:0".parse().expect("valid");
+                    torrent.bt_listen = Some(if free { usual } else { any });
+                }
+                println!(
+                    "torrents    on: Pirate Face's peers and trackers see this machine's address (settings --torrents off turns it off)"
+                );
+            }
+            let rescue = (hold > 0).then_some(rescue_cmd::RescueArgs {
+                budget: hold,
+                keep_free: rescue_keep_free,
+                copies: rescue_copies,
+                pirateface: bt,
+            });
+            let every = std::time::Duration::from_secs(rescue_minutes.max(1) * 60);
+            let _sync = swarm.start_sync(every);
+            let _rescue = Some({
+                rescue_cmd::keep_going(
+                    home.clone(),
+                    swarm.clone(),
+                    rescue,
+                    bt.then_some(torrent),
+                    every,
+                )
+            });
+            if let Some(addr) = door {
+                let l = tokio::net::TcpListener::bind(addr).await?;
+                let at = l.local_addr()?;
+                ws_store::places::set_own_door(at.port());
+                println!("gateway     http://{at}  (HF_ENDPOINT=http://{at})");
+                if !at.ip().is_loopback() {
+                    println!(
+                        "note        everybody who can reach {at} can make this machine fetch models"
+                    );
+                }
+                let key = source_cmd::my_key(&home, &store)?;
+                tokio::spawn(gateway::Gateway::new(home.clone(), swarm.clone(), key, at).serve(l));
+            }
             let _metrics = match metrics_addr {
                 Some(a) => {
                     let (bound, task) = swarm.serve_metrics(a).await.map_err(Error::Io)?;
@@ -3049,12 +3292,115 @@ async fn run(cli: Cli) -> Result<()> {
             swarm.shutdown().await;
         }
 
+        Cmd::Register(a) => {
+            tokio::task::block_in_place(|| register_cmd::run_register(&home, &store, a))?
+        }
+
+        Cmd::Use(a) => tokio::task::block_in_place(|| register_cmd::run_use(&store, a))?,
+
+        Cmd::Settings {
+            hold,
+            torrents,
+            seeds,
+        } => {
+            let mut s = register_cmd::NodeSettings::load(&home)?;
+            for x in seeds.iter().filter(|x| *x != "none" && *x != "default") {
+                parse_contact(x)?;
+            }
+            if hold.is_some() || torrents.is_some() || !seeds.is_empty() {
+                s.hold = hold.or(s.hold);
+                s.torrents = torrents.map(|t| t == "on").or(s.torrents);
+                if !seeds.is_empty() {
+                    s.seeds = seeds;
+                    s.seeds.retain(|x| x != "default");
+                }
+                s.save(&home)?;
+            }
+            s.show();
+        }
+
+        Cmd::Versions {
+            reference,
+            seeds,
+            json,
+        } => {
+            let root = store.resolve(&reference)?;
+            let swarm = join_network(&home, &seeds).await?;
+            let _ = swarm.learn_about(&root).await;
+            swarm.learn_names(&root)?;
+            let all = swarm.versions(&root).await;
+            swarm.shutdown().await;
+            let all = all?;
+            if json {
+                print_json(&all)?;
+            } else {
+                register_cmd::show_versions(&reference, &all);
+            }
+        }
+
+        Cmd::Sync { seeds } => {
+            let seeds = first_peers(&home, &seeds)?;
+            source_cmd::my_key(&home, &store)?;
+            let any = "0.0.0.0:0".parse().expect("valid");
+            let swarm =
+                start_swarm(&home, any, trust_policy(&[], 0)?, false, None, None, false).await?;
+            swarm.join(&seeds).await;
+            let r = swarm.sync_once(usize::MAX, &mut 0).await?;
+            println!(
+                "checked     {} chunks, {} damaged and thrown away",
+                r.scrubbed, r.damaged
+            );
+            println!(
+                "restored    {} to {} models: {} from the network, {} from the places they come from",
+                human(r.restored),
+                r.packages,
+                human(r.restored.saturating_sub(r.from_reserve)),
+                human(r.from_reserve)
+            );
+            swarm.shutdown().await;
+            if r.missing > 0 {
+                return Err(Error::Store(format!(
+                    "{} chunks could be had nowhere now",
+                    r.missing
+                )));
+            }
+        }
+
+        Cmd::Rescue {
+            args,
+            seeds,
+            dry_run,
+            torrent,
+        } => {
+            let seeds = first_peers(&home, &seeds)?;
+            if seeds.is_empty() && !args.pirateface {
+                return Err(Error::Store(
+                    "nothing to look at: give --seed for the swarm, --pirateface, or both".into(),
+                ));
+            }
+            source_cmd::my_key(&home, &store)?;
+            let swarm = if seeds.is_empty() {
+                None
+            } else {
+                let any = "0.0.0.0:0".parse().expect("valid");
+                let s = start_swarm(&home, any, trust_policy(&[], 0)?, false, None, None, false)
+                    .await?;
+                s.join(&seeds).await;
+                Some(s)
+            };
+            rescue_cmd::once(&home, &store, swarm.as_ref(), &args, &torrent, dry_run).await?;
+            if let Some(s) = swarm {
+                s.shutdown().await;
+            }
+        }
+
         Cmd::Invite { cmd } => swarm_cmd::invite(&home, cmd)?,
 
         Cmd::Curate { cmd } => swarm_cmd::curate(cmd)?,
 
         Cmd::Pull {
             root,
+            select,
             seeds,
             plan,
             trust,
@@ -3062,17 +3408,10 @@ async fn run(cli: Cli) -> Result<()> {
             manifest_only,
             restore,
         } => {
-            let root = ObjectId::from_hex(&root)?;
-            if let Some(t) = store.tombstone(&root).filter(|_| !restore) {
-                return Err(Error::Store(format!(
-                    "{}@{} was removed from this store; add --restore to fetch it again",
-                    t.name, t.revision
-                )));
+            if let Ok(id) = ObjectId::from_hex(&root) {
+                pull_cmd::refuse_removed(&store, &id, restore)?;
             }
-            let seeds: Vec<_> = seeds
-                .iter()
-                .map(|s| parse_contact(s))
-                .collect::<Result<_>>()?;
+            let seeds = first_peers(&home, &seeds)?;
             let swarm = start_swarm(
                 &home,
                 "0.0.0.0:0".parse().expect("valid"),
@@ -3083,48 +3422,33 @@ async fn run(cli: Cli) -> Result<()> {
                 false,
             )
             .await?;
-            swarm.join(&seeds).await;
+            if swarm.join(&seeds).await == 0 {
+                if ObjectId::from_hex(&root).is_ok() {
+                    swarm.shutdown().await;
+                    return Err(Error::Store(
+                        "no peer of the network answers: give one with --seed".into(),
+                    ));
+                }
+                println!(
+                    "note        no peer of the network answers (--seed names one): reading from the place itself"
+                );
+            }
             let keys: Vec<PublicKey> = trust
                 .iter()
                 .map(|k| PublicKey::from_hex(k))
                 .collect::<Result<_>>()?;
-            let signers = (threshold > 0).then_some((keys.as_slice(), threshold));
-            let env = swarm.pull_manifest(&root, signers).await?;
-            println!(
-                "manifest    {}@{} ({})",
-                env.manifest.name,
-                env.manifest.revision,
-                human(env.manifest.total_size())
-            );
-            if plan {
-                let n = swarm.pull_plan(&root).await?;
-                println!("plan        {n} chunk commitments accepted");
-            }
-            if !manifest_only {
-                let provider = WeightProvider::new(
-                    env.manifest.clone(),
-                    swarm.all_sources()?,
-                    Some(swarm.store.clone()),
-                    ProviderConfig::default(),
-                )?;
-                let started = Instant::now();
-                let rep = provider.verify(Lane::Background).await?;
-                let secs = started.elapsed().as_secs_f64().max(1e-9);
-                println!(
-                    "downloaded  {} in {:.1}s ({:.0} MB/s)",
-                    human(rep.bytes_checked),
-                    secs,
-                    rep.bytes_checked as f64 / 1e6 / secs
-                );
-                if !rep.unavailable.is_empty() {
-                    return Err(Error::Unavailable(rep.unavailable[0]));
-                }
-                // let write-through finish, then serve what we now hold
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let n = swarm.announce_model(&root).await?;
-                println!("announced   {n} records (this node now seeds the model)");
-            }
+            let a = pull_cmd::PullArgs {
+                what: root,
+                select,
+                plan,
+                signers: keys,
+                threshold,
+                manifest_only,
+                restore,
+            };
+            let done = pull_cmd::pull(&home, &swarm, a).await;
             swarm.shutdown().await;
+            done?;
         }
 
         Cmd::Publish {
@@ -3151,10 +3475,7 @@ async fn run(cli: Cli) -> Result<()> {
                 )));
             }
             let (k, n) = tier.map_or((k, n), |t| (t.params().k, t.params().n));
-            let seeds: Vec<_> = seeds
-                .iter()
-                .map(|s| parse_contact(s))
-                .collect::<Result<_>>()?;
+            let seeds = first_peers(&home, &seeds)?;
             let swarm = start_swarm(
                 &home,
                 "0.0.0.0:0".parse().expect("valid"),
@@ -3189,6 +3510,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("home      {}", home.display());
             println!("objects   {} ({})", s.objects, human(s.bytes));
             println!("models    {}", store.list_manifests()?.len());
+            register_cmd::show_beats(&store)?;
         }
     }
     Ok(())
@@ -3281,6 +3603,7 @@ async fn main() -> ExitCode {
     run_cmd::set_prepack(cli.prepack);
     ws_provider::set_default_compressed_ram(cli.compressed_ram.unwrap_or(0));
     run_cmd::set_ffn_drop(cli.ffn_drop);
+    let _ = NODE_PATHS.set((cli.max_paths.clamp(1, 16), cli.also_at.clone()));
     CONNECTIONS_PER_PEER.store(
         cli.connections_per_peer.clamp(1, 16),
         std::sync::atomic::Ordering::Relaxed,

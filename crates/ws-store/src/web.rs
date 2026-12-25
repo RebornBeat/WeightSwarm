@@ -38,23 +38,195 @@ fn io_err(url: &str, what: impl std::fmt::Display) -> Error {
     Error::Store(format!("{url}: {what}"))
 }
 
+/// Certificates the system trusts (`SSL_CERT_FILE` is honoured), and the built-in set for systems that have none.
+#[allow(deprecated)] // the ring provider: the other one needs a C toolchain and CMake on every platform
+fn tls() -> Arc<rustls::ClientConfig> {
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Arc::new(config)
+    })
+    .clone()
+}
+
+fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let b = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .tls_config(tls())
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(concat!("weightswarm/", env!("CARGO_PKG_VERSION")));
+    match proxy {
+        Some(p) => b.proxy(p).build(),
+        None => b.build(),
+    }
+}
+
+/// The proxy the environment names for `https`, if any.
+fn proxy_from_env() -> Option<ureq::Proxy> {
+    ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .and_then(|p| ureq::Proxy::new(p).ok())
+}
+
+/// Whether `NO_PROXY` exempts `host`.
+fn no_proxy(host: &str) -> bool {
+    let name = host.split(':').next().unwrap_or(host);
+    let list = std::env::var("no_proxy")
+        .or_else(|_| std::env::var("NO_PROXY"))
+        .unwrap_or_default();
+    list.split(',').map(str::trim).any(|e| {
+        let e = e.trim_start_matches("*.").trim_start_matches('.');
+        e == "*" || (!e.is_empty() && (name == e || name.ends_with(&format!(".{e}"))))
+    })
+}
+
+/// How long a server that asks to wait is waited for, at most, and how often.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+const MAX_WAITS: usize = 4;
+
+fn read_all(url: &str, resp: ureq::Response, max: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    resp.into_reader().take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(io_err(url, "the answer is larger than expected"));
+    }
+    Ok(out)
+}
+
 /// One HTTPS client shared by a seed.
 #[derive(Clone)]
 pub struct WebClient {
     agent: ureq::Agent,
+    proxied: Option<ureq::Agent>,
     /// Name of the environment variable holding the bearer token, if any.
     auth_env: Option<String>,
+    /// Where an address led the last time. Hubs answer every request for a file with a signed address elsewhere that is good for a
+    /// while, and count how often they are asked.
+    led_to: Arc<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
 }
+
+const LED_TO_FRESH: Duration = Duration::from_secs(600);
 
 impl WebClient {
     pub fn new(auth_env: Option<String>) -> WebClient {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(60))
-            .user_agent("weightswarm")
-            .build();
-        WebClient { agent, auth_env }
+        WebClient {
+            agent: agent(None),
+            proxied: proxy_from_env().map(|p| agent(Some(p))),
+            auth_env,
+            led_to: Arc::default(),
+        }
+    }
+
+    fn agent_for(&self, url: &str) -> &ureq::Agent {
+        match &self.proxied {
+            Some(p) if url.starts_with("https://") && !no_proxy(host_of(url)) => p,
+            _ => &self.agent,
+        }
+    }
+
+    /// One answer to a request made anew for every address it is redirected to. The token goes to the first host only. A server
+    /// that says it is overloaded is waited for.
+    fn follow(
+        &self,
+        url: &str,
+        send: &dyn Fn(&ureq::Agent, &str) -> ureq::Request,
+        body: Option<&str>,
+    ) -> Result<ureq::Response> {
+        let origin = host_of(url).to_string();
+        let mut current = url.to_string();
+        let (mut hops, mut waits) = (0, 0);
+        loop {
+            let mut req = send(self.agent_for(&current), &current);
+            // a token never travels unencrypted, except to this machine
+            let private =
+                current.starts_with("https://") || current.starts_with("http://127.0.0.1");
+            if host_of(&current) == origin
+                && private
+                && let Some(t) = self.token()
+            {
+                req = req.set("Authorization", &format!("Bearer {t}"));
+            }
+            let sent = match body {
+                Some(b) => req.set("Content-Type", "application/json").send_string(b),
+                None => req.call(),
+            };
+            let resp = match sent {
+                Ok(r) => r,
+                Err(ureq::Error::Status(code, r))
+                    if matches!(code, 429 | 503) && waits < MAX_WAITS =>
+                {
+                    waits += 1;
+                    let asked = r.header("Retry-After").and_then(|s| s.trim().parse().ok());
+                    let wait = asked.map_or(Duration::from_secs(1 << waits), Duration::from_secs);
+                    if wait > MAX_WAIT {
+                        return Err(io_err(
+                            url,
+                            format!("HTTP {code}, asked to wait {}s", wait.as_secs()),
+                        ));
+                    }
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    if (301..=308).contains(&code) {
+                        r
+                    } else {
+                        return Err(io_err(url, format!("HTTP {code}")));
+                    }
+                }
+                Err(e) => return Err(io_err(url, e)),
+            };
+            if !(301..=308).contains(&resp.status()) {
+                return Ok(resp);
+            }
+            hops += 1;
+            if hops > MAX_REDIRECTS {
+                return Err(io_err(url, "too many redirects"));
+            }
+            let loc = resp
+                .header("Location")
+                .ok_or_else(|| io_err(url, "redirect without a Location"))?;
+            let next = if loc.starts_with("http") {
+                loc.to_string()
+            } else {
+                let scheme = current.split("://").next().unwrap_or("https");
+                format!("{scheme}://{}{loc}", host_of(&current))
+            };
+            if current.starts_with("https://") && !next.starts_with("https://") {
+                return Err(io_err(url, "redirected to an unencrypted address"));
+            }
+            current = next;
+        }
+    }
+
+    /// The whole answer at `url`, of at most `max` bytes, and the address of the next page if the server names one.
+    pub fn get_all(&self, url: &str, max: u64) -> Result<(Vec<u8>, Option<String>)> {
+        let resp = self.follow(url, &|a, u| a.get(u), None)?;
+        let next = resp.header("Link").and_then(|l| {
+            l.split(',')
+                .find(|p| p.contains("rel=\"next\""))
+                .and_then(|p| p.split_once('<')?.1.split_once('>'))
+                .map(|p| p.0.to_string())
+        });
+        Ok((read_all(url, resp, max)?, next))
+    }
+
+    /// Sends JSON and returns the answer, of at most `max` bytes.
+    pub fn post_json(&self, url: &str, body: &str, max: u64) -> Result<Vec<u8>> {
+        let resp = self.follow(url, &|a, u| a.post(u), Some(body))?;
+        read_all(url, resp, max)
     }
 
     fn token(&self) -> Option<String> {
@@ -73,74 +245,52 @@ impl WebClient {
         offset: u64,
         len: Option<u64>,
     ) -> Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
-        let origin = host_of(url).to_string();
-        let mut current = url.to_string();
-        for _ in 0..=MAX_REDIRECTS {
-            let mut req = self.agent.get(&current).set(
-                "Range",
-                &match len {
-                    Some(l) => format!("bytes={offset}-{}", offset + l.max(1) - 1),
-                    None => format!("bytes={offset}-"),
-                },
-            );
-            if host_of(&current) == origin
-                && let Some(t) = self.token()
-            {
-                req = req.set("Authorization", &format!("Bearer {t}"));
-            }
-            let resp = match req.call() {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => {
-                    if (301..=308).contains(&code) {
-                        r
-                    } else {
-                        return Err(io_err(url, format!("HTTP {code}")));
-                    }
-                }
-                Err(e) => return Err(io_err(url, e)),
-            };
-            let status = resp.status();
-            if (301..=308).contains(&status) {
-                let loc = resp
-                    .header("Location")
-                    .ok_or_else(|| io_err(url, "redirect without a Location"))?
-                    .to_string();
-                current = if loc.starts_with("http") {
-                    loc
+        let range = match len {
+            Some(l) => format!("bytes={offset}-{}", offset + l.max(1) - 1),
+            None => format!("bytes={offset}-"),
+        };
+        let known = {
+            let mut led = self.led_to.lock().unwrap_or_else(|p| p.into_inner());
+            led.retain(|_, (_, at)| at.elapsed() < LED_TO_FRESH);
+            led.get(url).map(|l| l.0.clone())
+        };
+        let direct = known.and_then(|to| {
+            let r = self.agent_for(&to).get(&to).set("Range", &range).call();
+            r.ok().filter(|r| r.status() == 206)
+        });
+        let resp = match direct {
+            Some(r) => r,
+            None => {
+                let r = self.follow(url, &|a, u| a.get(u).set("Range", &range), None)?;
+                let mut led = self.led_to.lock().unwrap_or_else(|p| p.into_inner());
+                if host_of(r.get_url()) != host_of(url) {
+                    led.insert(
+                        url.to_string(),
+                        (r.get_url().to_string(), std::time::Instant::now()),
+                    );
                 } else {
-                    format!(
-                        "{}://{}{}",
-                        if current.starts_with("https") {
-                            "https"
-                        } else {
-                            "http"
-                        },
-                        host_of(&current),
-                        loc
-                    )
-                };
-                continue;
+                    led.remove(url);
+                }
+                r
             }
-            if status != 206 && !(status == 200 && offset == 0) {
-                return Err(io_err(
-                    url,
-                    format!(
-                        "HTTP {status} to a range request (the origin must support byte ranges)"
-                    ),
-                ));
-            }
-            let total = resp
-                .header("Content-Range")
-                .and_then(|c| c.rsplit('/').next())
-                .and_then(|t| t.parse().ok())
-                .or_else(|| {
-                    (status == 200)
-                        .then(|| resp.header("Content-Length").and_then(|c| c.parse().ok()))
-                        .flatten()
-                });
-            return Ok((status, total, Box::new(resp.into_reader())));
+        };
+        let status = resp.status();
+        if status != 206 && !(status == 200 && offset == 0) {
+            return Err(io_err(
+                url,
+                format!("HTTP {status} to a range request (the origin must support byte ranges)"),
+            ));
         }
-        Err(io_err(url, "too many redirects"))
+        let total = resp
+            .header("Content-Range")
+            .and_then(|c| c.rsplit('/').next())
+            .and_then(|t| t.parse().ok())
+            .or_else(|| {
+                (status == 200)
+                    .then(|| resp.header("Content-Length").and_then(|c| c.parse().ok()))
+                    .flatten()
+            });
+        Ok((status, total, Box::new(resp.into_reader())))
     }
 
     /// Size of the object at `url`.
@@ -157,6 +307,9 @@ pub struct WebFile {
     pub url: String,
     pub size: u64,
     client: WebClient,
+    /// A download that was read up to some position and can go on from there. The importer reads a file tensor by tensor; without
+    /// this, each would be a request of its own.
+    resting: Arc<std::sync::Mutex<Option<RangedReader>>>,
 }
 
 impl WebFile {
@@ -166,7 +319,20 @@ impl WebFile {
             url: url.to_string(),
             size,
             client,
+            resting: Arc::default(),
         })
+    }
+}
+
+impl WebFile {
+    /// A file whose size is known from a listing.
+    pub fn sized(client: WebClient, url: &str, size: u64) -> WebFile {
+        WebFile {
+            url: url.to_string(),
+            size,
+            client,
+            resting: Arc::default(),
+        }
     }
 }
 
@@ -178,13 +344,43 @@ impl FileSource for WebFile {
         if offset >= self.size {
             return Ok(Box::new(std::io::empty()));
         }
-        Ok(Box::new(RangedReader {
-            client: self.client.clone(),
-            url: self.url.clone(),
-            pos: offset,
-            end: self.size,
-            body: None,
+        let rested = self
+            .resting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let reader = rested
+            .filter(|r| r.pos == offset)
+            .unwrap_or_else(|| RangedReader {
+                client: self.client.clone(),
+                url: self.url.clone(),
+                pos: offset,
+                end: self.size,
+                body: None,
+                broken: 0,
+            });
+        Ok(Box::new(Borrowed {
+            reader: Some(reader),
+            home: self.resting.clone(),
         }))
+    }
+}
+
+/// A reader that goes back to its file when it is dropped.
+struct Borrowed {
+    reader: Option<RangedReader>,
+    home: Arc<std::sync::Mutex<Option<RangedReader>>>,
+}
+
+impl Read for Borrowed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.as_mut().expect("until dropped").read(buf)
+    }
+}
+
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        *self.home.lock().unwrap_or_else(|p| p.into_inner()) = self.reader.take();
     }
 }
 
@@ -196,6 +392,8 @@ struct RangedReader {
     pos: u64,
     end: u64,
     body: Option<(Box<dyn Read + Send>, u64)>,
+    /// Broken connections in a row.
+    broken: u32,
 }
 
 impl Read for RangedReader {
@@ -227,21 +425,28 @@ impl Read for RangedReader {
             }
             let (r, left) = self.body.as_mut().expect("opened above");
             let take = (buf.len() as u64).min(*left) as usize;
-            let n = r.read(&mut buf[..take])?;
-            if n == 0 {
-                // the window ended early (server closed): reopen from where we are
-                self.body = None;
-                if take == 0 {
-                    continue;
+            match r.read(&mut buf[..take]) {
+                Ok(n) if n > 0 || take == 0 => {
+                    *left -= n as u64;
+                    self.pos += n as u64;
+                    self.broken = 0;
+                    return Ok(n);
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "the origin ended a range response early",
-                ));
+                // the connection broke or the server closed it: go on from where we are
+                other => {
+                    self.body = None;
+                    self.broken += 1;
+                    if self.broken > 5 {
+                        return Err(other.err().unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "the origin keeps ending its answers early",
+                            )
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(200 << self.broken));
+                }
             }
-            *left -= n as u64;
-            self.pos += n as u64;
-            return Ok(n);
         }
     }
 }
@@ -278,32 +483,109 @@ pub fn load_seed(store: &ObjectStore, root: &ObjectId) -> Result<Option<WebSeed>
     }
 }
 
+/// Chunks that lie within this many bytes of a file are fetched with one request once more than one of them is wanted.
+pub const STRETCH: u64 = 8 << 20;
+/// Stretches whose chunks are held until they are asked for.
+const STRETCHES_HELD: usize = 8;
+
+/// One file of a web seed: its address, and its chunks in order with their positions.
+struct SeedFile {
+    url: String,
+    chunks: Vec<(u64, u32, ObjectId)>,
+}
+
+#[derive(Default)]
+struct Stretch {
+    asked: u32,
+    /// Places in the file's list of chunks that were fetched.
+    had: std::collections::HashSet<usize>,
+    /// Fetched together with another chunk and not asked for yet.
+    ahead: HashMap<ObjectId, Bytes>,
+}
+
+type StretchKey = (usize, u64);
+
 /// Serves chunks of one manifest from its web seed.
 pub struct WebSource {
     client: WebClient,
-    /// chunk id → (url, offset, len) of one place it occurs.
-    index: HashMap<ObjectId, (String, u64, u32)>,
+    files: Vec<SeedFile>,
+    /// chunk id → file and place in its list of chunks, of one place it occurs.
+    index: HashMap<ObjectId, (usize, usize)>,
+    /// Most recently used last.
+    stretches: std::sync::Mutex<Vec<(StretchKey, Arc<tokio::sync::Mutex<Stretch>>)>>,
     cache: bool,
+    /// Chunks that are not read along with others.
+    held: Arc<std::collections::HashSet<ObjectId>>,
 }
 
 impl WebSource {
     pub fn new(manifest: &Manifest, seed: &WebSeed) -> WebSource {
         let mut index = HashMap::new();
+        let mut files = Vec::new();
         for f in &manifest.files {
             let Some(url) = seed.files.get(&f.path) else {
                 continue;
             };
             let mut off = 0u64;
-            for c in &f.chunks {
-                index.entry(c.id).or_insert((url.clone(), off, c.len));
-                off += c.len as u64;
+            let mut chunks = Vec::with_capacity(f.chunks.len());
+            for (i, c) in f.chunks.iter().enumerate() {
+                index.entry(c.id).or_insert((files.len(), i));
+                chunks.push((off, c.len, c.id));
+                off += u64::from(c.len);
             }
+            files.push(SeedFile {
+                url: url.clone(),
+                chunks,
+            });
         }
         WebSource {
             client: WebClient::new(seed.auth_env.clone()),
+            files,
             index,
+            stretches: Default::default(),
             cache: seed.cache,
+            held: Default::default(),
         }
+    }
+
+    fn stretch(&self, key: StretchKey) -> Arc<tokio::sync::Mutex<Stretch>> {
+        let mut all = self.stretches.lock().unwrap_or_else(|p| p.into_inner());
+        let found = all
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| all.remove(i).1);
+        let s = found.unwrap_or_default();
+        all.push((key, s.clone()));
+        if all.len() > STRETCHES_HELD {
+            all.remove(0);
+        }
+        s
+    }
+
+    async fn range(&self, url: &str, off: u64, len: u64) -> Result<Bytes> {
+        let (client, url) = (self.client.clone(), url.to_string());
+        tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            let mut last = None;
+            for attempt in 0..3 {
+                match client.get(&url, off, Some(len)) {
+                    Ok((_, _, r)) => {
+                        let mut buf = Vec::with_capacity(len as usize);
+                        match r.take(len).read_to_end(&mut buf) {
+                            Ok(_) if buf.len() as u64 == len => return Ok(buf.into()),
+                            Ok(_) => last = Some(io_err(&url, "short range response")),
+                            Err(e) => last = Some(io_err(&url, e)),
+                        }
+                    }
+                    // asking again does not bring back what is not there
+                    Err(e) if e.to_string().contains("HTTP 4") => return Err(e),
+                    Err(e) => last = Some(e),
+                }
+                std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+            }
+            Err(last.expect("at least one attempt"))
+        })
+        .await
+        .map_err(|e| Error::Store(format!("blocking task failed: {e}")))?
     }
 }
 
@@ -318,48 +600,98 @@ impl ObjectSource for WebSource {
     fn contains(&self, id: &ObjectId) -> bool {
         self.index.contains_key(id)
     }
+    fn at_hand(&self, id: &ObjectId) -> bool {
+        let Some(&(file, at)) = self.index.get(id) else {
+            return false;
+        };
+        let key = (file, self.files[file].chunks[at].0 / STRETCH);
+        let all = self.stretches.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = all.iter().filter(|(k, _)| *k == key);
+        // one that is being fetched right now will have it in a moment
+        held.any(|(_, s)| s.try_lock().map_or(true, |s| s.ahead.contains_key(id)))
+    }
     async fn fetch(&self, id: &ObjectId, _len: u32) -> Result<Option<Bytes>> {
-        let Some((url, off, len)) = self.index.get(id).cloned() else {
+        let Some(&(file, at)) = self.index.get(id) else {
             return Ok(None);
         };
-        let client = self.client.clone();
-        let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut last = None;
-            for attempt in 0..3 {
-                match client.get(&url, off, Some(len as u64)) {
-                    Ok((_, _, r)) => {
-                        let mut buf = Vec::with_capacity(len as usize);
-                        match r.take(len as u64).read_to_end(&mut buf) {
-                            Ok(_) if buf.len() == len as usize => return Ok(buf),
-                            Ok(_) => last = Some(io_err(&url, "short range response")),
-                            Err(e) => last = Some(io_err(&url, e)),
-                        }
-                    }
-                    Err(e) => last = Some(e),
-                }
-                std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+        let f = &self.files[file];
+        let (off, len, _) = f.chunks[at];
+        let stretch = self.stretch((file, off / STRETCH));
+        let mut s = stretch.lock().await;
+        if let Some(b) = s.ahead.remove(id) {
+            return Ok(Some(b));
+        }
+        s.asked += 1;
+        if s.asked < 2 {
+            // whether more of this part is wanted is not known yet
+            s.had.insert(at);
+            drop(s);
+            return self.range(&f.url, off, u64::from(len)).await.map(Some);
+        }
+        // everything around it in this stretch that was not fetched yet; requests come in no particular order
+        let free = |i: &usize| {
+            let same = f
+                .chunks
+                .get(*i)
+                .is_some_and(|c| c.0 / STRETCH == off / STRETCH);
+            same && !s.had.contains(i) && !self.held.contains(&f.chunks[*i].2)
+        };
+        let first = (0..at).rev().take_while(free).last().unwrap_or(at);
+        let last = (at + 1..).take_while(free).last().unwrap_or(at);
+        let part = &f.chunks[first..=last];
+        let (from, end) = (part[0].0, f.chunks[last].0 + u64::from(f.chunks[last].1));
+        let all = self.range(&f.url, from, end - from).await?;
+        let mut wanted = None;
+        for (i, (o, l, c)) in part.iter().enumerate() {
+            let start = (o - from) as usize;
+            let data = all.slice(start..start + *l as usize);
+            s.had.insert(first + i);
+            if first + i == at {
+                wanted = Some(data);
+            } else {
+                s.ahead.insert(*c, data);
             }
-            Err(last.expect("at least one attempt"))
-        })
-        .await
-        .map_err(|e| Error::Store(format!("blocking task failed: {e}")))??;
-        Ok(Some(Bytes::from(data)))
+        }
+        Ok(wanted)
     }
     fn admit_to_l3(&self) -> bool {
         self.cache
     }
 }
 
-/// The web source for `manifest`, if a seed was recorded for it.
+/// The addresses `manifest` can be read from: the seed recorded for it, and the places it is credibly said to be at.
 pub fn web_sources(
     store: &ObjectStore,
     root: &ObjectId,
     manifest: &Manifest,
 ) -> Result<Vec<Arc<dyn ObjectSource>>> {
-    Ok(match load_seed(store, root)? {
-        Some(seed) => vec![Arc::new(WebSource::new(manifest, &seed))],
-        None => Vec::new(),
-    })
+    web_sources_except(store, root, manifest, &Default::default())
+}
+
+/// [`web_sources`] that do not read the chunks of `held` along with others: those are to be had elsewhere.
+pub fn web_sources_except(
+    store: &ObjectStore,
+    root: &ObjectId,
+    manifest: &Manifest,
+    held: &Arc<std::collections::HashSet<ObjectId>>,
+) -> Result<Vec<Arc<dyn ObjectSource>>> {
+    let mut seeds = Vec::new();
+    seeds.extend(load_seed(store, root)?);
+    let settings = crate::places::Settings::load(store)?;
+    let keep = store.is_pinned(root);
+    for k in store.origins(root)? {
+        if k.accepted && !k.gone && settings.allows(&k.origin) {
+            seeds.extend(crate::places::origin_seed(&k.origin, manifest, keep));
+        }
+    }
+    Ok(seeds
+        .into_iter()
+        .map(|seed| {
+            let mut s = WebSource::new(manifest, &seed);
+            s.held = held.clone();
+            Arc::new(s) as Arc<dyn ObjectSource>
+        })
+        .collect())
 }
 
 /// A tiny range-capable HTTP origin for tests (also used by the CLI's tests).
@@ -375,6 +707,12 @@ pub mod testing {
     pub struct Origin {
         pub addr: String,
         pub seen_auth: Arc<Mutex<Vec<Option<String>>>>,
+        /// Set to make it hang up on everybody.
+        pub down: Arc<std::sync::atomic::AtomicBool>,
+        /// Bytes a second it sends on one connection; 0: as fast as it can.
+        pub speed: Arc<std::sync::atomic::AtomicU64>,
+        /// Bytes of files sent.
+        pub sent: Arc<std::sync::atomic::AtomicU64>,
     }
 
     pub fn serve(
@@ -386,8 +724,19 @@ pub mod testing {
         let addr = l.local_addr().unwrap().to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
+        let (down, sent): (
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU64>,
+        ) = Default::default();
+        let speed: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let speed2 = speed.clone();
+        let (down2, sent2) = (down.clone(), sent.clone());
         std::thread::spawn(move || {
             for stream in l.incoming().flatten() {
+                if down2.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let (sent, speed) = (sent2.clone(), speed2.clone());
                 let (files, redirect_to, seen) = (files.clone(), redirect_to.clone(), s2.clone());
                 std::thread::spawn(move || {
                     let mut r = BufReader::new(stream.try_clone().unwrap());
@@ -436,19 +785,33 @@ pub mod testing {
                         return;
                     }
                     let body = &data[a..=b];
+                    sent.fetch_add(body.len() as u64, std::sync::atomic::Ordering::SeqCst);
                     let _ = write!(
                         w,
                         "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {a}-{b}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         data.len(),
                         body.len()
                     );
-                    let _ = w.write_all(body);
+                    let speed = speed.load(std::sync::atomic::Ordering::SeqCst);
+                    for part in body.chunks(256 << 10) {
+                        if w.write_all(part).is_err() {
+                            break;
+                        }
+                        if speed > 0 {
+                            std::thread::sleep(Duration::from_secs_f64(
+                                part.len() as f64 / speed as f64,
+                            ));
+                        }
+                    }
                 });
             }
         });
         Origin {
             addr,
             seen_auth: seen,
+            down,
+            speed,
+            sent,
         }
     }
 }
@@ -553,6 +916,8 @@ mod tests {
             "where the bytes came from does not change their identity"
         );
         assert_eq!(remote.tensors.len(), 2);
+        // a size and a content request for each file, one more to go back after the header; not one for each tensor
+        assert_eq!(o.seen_auth.lock().unwrap().len(), 2 + 2 + 1 + 1);
     }
 
     #[tokio::test]

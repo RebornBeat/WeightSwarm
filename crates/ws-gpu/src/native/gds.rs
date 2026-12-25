@@ -5,7 +5,10 @@
 //! The structure layouts below follow `cufile.h` (CUDA 12): `CUfileError_t` is two ints returned by value;
 //! `CUfileDescr_t` is `{ int type; union { int fd; void* handle; } handle; const void* fs_ops; }`.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::ffi::c_void;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
 use libloading::Library;
@@ -89,8 +92,15 @@ impl CuFile {
         })
     }
 
+    /// The library exists for Linux only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_to_device(&self, _: &std::path::Path, _: u64, _: u64, _: usize) -> Result<()> {
+        Err(Error::Device("cuFile works on Linux only".into()))
+    }
+
     /// Reads `len` bytes of `path` starting at `offset` into the device pointer `dev`. The file is opened with
     /// `O_DIRECT`, which GDS requires; offsets and lengths need not be aligned (cuFile handles the remainder).
+    #[cfg(target_os = "linux")]
     pub fn read_to_device(
         &self,
         path: &std::path::Path,
@@ -101,7 +111,7 @@ impl CuFile {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc_o_direct())
+            .custom_flags(O_DIRECT)
             .open(path)
             .map_err(|e| Error::Device(format!("open {}: {e}", path.display())))?;
         let mut descr = CuFileDescr {
@@ -145,15 +155,11 @@ impl CuFile {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn libc_o_direct() -> i32 {
-    0o40000
-}
-
-#[cfg(not(target_os = "linux"))]
-fn libc_o_direct() -> i32 {
-    0
-}
+/// Its value differs between processors.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECT: i32 = 0o200000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_DIRECT: i32 = 0o40000;
 
 #[cfg(test)]
 mod tests {

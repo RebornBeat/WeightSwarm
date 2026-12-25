@@ -15,6 +15,14 @@ use crate::manifest::*;
 /// idempotent: the same id may arrive many times.
 pub trait ChunkSink {
     fn put(&mut self, id: &ObjectId, data: &[u8]) -> Result<()>;
+    /// A file begins; its chunks follow in order.
+    fn begin_file(&mut self, _path: &str, _size: u64) -> Result<()> {
+        Ok(())
+    }
+    /// All chunks of the file were put. An error here stops the import.
+    fn end_file(&mut self, _path: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Discards chunk bytes (index-only import).
@@ -142,6 +150,11 @@ pub trait FileSource {
 
 struct LocalFile(PathBuf);
 
+/// A file on this machine as a source, whatever it is called here.
+pub fn local_file(path: PathBuf) -> Box<dyn FileSource> {
+    Box::new(LocalFile(path))
+}
+
 impl FileSource for LocalFile {
     fn size(&self) -> u64 {
         std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0)
@@ -225,6 +238,7 @@ pub fn import_sources(
             FileKind::Opaque => None,
         };
 
+        sink.begin_file(rel, size)?;
         let mut file_hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
         let mut total = 0u64;
@@ -255,6 +269,7 @@ pub fn import_sources(
                 "file changed while it was being imported",
             ));
         }
+        sink.end_file(rel)?;
         if src.local().is_some() {
             let mut probe = [0u8; 1];
             if src.open_at(size)?.read(&mut probe)? != 0 {

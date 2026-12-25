@@ -311,11 +311,11 @@ pub(crate) async fn read(
     p: &WeightProvider,
     name: &str,
 ) -> Result<(TensorEntry, ws_quant::blob::Blob)> {
-    let Some(entry) = p.manifest().tensor(name) else {
+    if let Some(parts) = small_float(p.manifest(), name) {
+        return read_small_float(p, name, parts).await;
+    }
+    if p.manifest().tensor(name).is_none() {
         return Err(Error::MissingTensor(name.into()));
-    };
-    if entry.dtype.eq_ignore_ascii_case("F8_E4M3") {
-        return read_fp8(p, name).await;
     }
     read_raw(p, name).await
 }
@@ -331,74 +331,86 @@ async fn read_raw(p: &WeightProvider, name: &str) -> Result<(TensorEntry, Blob)>
     Ok((v.info, ws_quant::blob::Blob::from_bytes(v.data.to_bytes())))
 }
 
-/// An 8-bit float matrix whose blocks have scales of their own, as DeepSeek and GLM publish them, as BF16. With power-of-two
-/// scales (MXFP8, `U8` exponents) that is exact; with float scales it rounds to BF16's 8 bits.
-async fn read_fp8(p: &WeightProvider, name: &str) -> Result<(TensorEntry, Blob)> {
-    let scale = format!("{name}_scale_inv");
-    if p.manifest().tensor(&scale).is_none() {
-        return Err(bad(name, "is FP8 without block scales"));
-    }
-    let (v, s) = futures::future::try_join(read_raw(p, name), read_raw(p, &scale)).await?;
-    let out = decode_fp8(&v.0.shape, &v.1, &s.0.dtype, &s.0.shape, &s.1)
-        .ok_or_else(|| bad(name, "does not fit its block scales"))?;
-    let mut info = v.0;
-    info.dtype = "BF16".into();
-    Ok((info, Blob::from_bytes(out.into())))
+/// Where a matrix of 8- or 4-bit floats keeps its values and scales.
+struct SmallFloat {
+    kind: ws_quant::mini::Kind,
+    values: String,
+    scales: String,
+    /// One more scale, for the whole matrix, and whether it divides.
+    whole: Option<(String, bool)>,
 }
 
-/// BF16 bytes of an E4M3 matrix. Every scale covers `⌈rows / scale rows⌉ × ⌈columns / scale columns⌉` values.
-pub fn decode_fp8(
-    shape: &[u64],
-    values: &[u8],
-    scale_dtype: &str,
-    scale_shape: &[u64],
-    scales: &[u8],
-) -> Option<Vec<u8>> {
-    let (&[rows, cols], &[sr, sc]) = (shape, scale_shape) else {
-        return None;
+/// The layouts the publishing tools use: DeepSeek's and Qwen's `weight_scale_inv` (a factor, whatever its name says), the
+/// `weight_scale` of compressed-tensors and ModelOpt, and the two spellings of NVFP4.
+fn small_float(m: &ws_core::Manifest, name: &str) -> Option<SmallFloat> {
+    use ws_quant::mini::Kind;
+    let has = |s: &str| {
+        let n = format!("{name}{s}");
+        m.tensor(&n).is_some().then_some(n)
     };
-    let [rows, cols, sr, sc] = [rows, cols, sr, sc].map(|n| n as usize);
-    if [rows, cols, sr, sc].contains(&0) || values.len() != rows.checked_mul(cols)? {
-        return None;
-    }
-    let scales: Vec<f32> = match scale_dtype {
-        // an exponent; 255 is not a number
-        "U8" | "F8_E8M0" => scales
-            .iter()
-            .map(|e| {
-                if *e == 255 {
-                    f32::NAN
-                } else {
-                    2f32.powi(i32::from(*e) - 127)
-                }
-            })
-            .collect(),
-        d => decode_float(d, scales)?,
+    let Some(e) = m.tensor(name) else {
+        return Some(SmallFloat {
+            kind: Kind::E2M1,
+            values: has("_packed")?,
+            scales: has("_scale")?,
+            whole: Some((has("_global_scale")?, true)),
+        });
     };
-    let (tall, wide) = (rows.div_ceil(sr), cols.div_ceil(sc));
-    if scales.len() != sr.checked_mul(sc)?
-        || rows.div_ceil(tall) != sr
-        || cols.div_ceil(wide) != sc
-        || scales.iter().any(|s| !s.is_finite())
-    {
-        return None;
+    match e.dtype.to_ascii_uppercase().as_str() {
+        "F8_E4M3" => Some(SmallFloat {
+            kind: Kind::E4M3,
+            values: name.into(),
+            scales: has("_scale_inv").or(has("_scale")).unwrap_or_default(),
+            whole: None,
+        }),
+        "U8" => Some(SmallFloat {
+            kind: Kind::E2M1,
+            values: name.into(),
+            scales: has("_scale")?,
+            whole: Some((has("_scale_2")?, false)),
+        }),
+        _ => None,
     }
-    let table: Vec<f32> = (0..=255u8)
-        .map(|b| ws_quant::fp8::Fp8::E4M3.decode(b))
-        .collect();
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for (r, row) in values.chunks_exact(cols).enumerate() {
-        let scales = &scales[r / tall * sc..][..sc];
-        for (part, s) in row.chunks(wide).zip(scales) {
-            for v in part {
-                let bits = (table[usize::from(*v)] * s).to_bits();
-                // to the nearest, ties to even
-                let half = (bits >> 16) + u32::from(bits & 0xFFFF > 0x8000 - (bits >> 16 & 1));
-                out.extend_from_slice(&(half as u16).to_le_bytes());
-            }
-        }
+}
+
+/// Such a matrix in one piece, as [`ws_quant::mini::DTYPE`].
+async fn read_small_float(
+    p: &WeightProvider,
+    name: &str,
+    s: SmallFloat,
+) -> Result<(TensorEntry, Blob)> {
+    use ws_quant::mini::{DTYPE, Kind, MiniMatrix, scale_values};
+    if s.scales.is_empty() {
+        return Err(bad(name, "is FP8 without scales"));
     }
-    Some(out)
+    let ((mut info, values), scales) =
+        futures::future::try_join(read_raw(p, &s.values), read_raw(p, &s.scales)).await?;
+    let mut times = 1.0;
+    if let Some((n, divides)) = &s.whole {
+        let (e, b) = read_raw(p, n).await?;
+        let v = vector(n, &e, &b, 1)?[0];
+        times = if *divides { 1.0 / v } else { v };
+    }
+    let two = if s.kind == Kind::E2M1 { 2 } else { 1 };
+    let made = match info.shape[..] {
+        [r, c] => scale_values(&scales.0.dtype, &scales.1).and_then(|v| {
+            let c = c.checked_mul(two)?;
+            info.shape = vec![r, c];
+            MiniMatrix::new(
+                s.kind,
+                [r as usize, c as usize],
+                &values,
+                &scales.0.shape,
+                v,
+                times,
+            )
+        }),
+        _ => None,
+    };
+    let m = made.ok_or_else(|| bad(name, "does not fit its scales"))?;
+    info.dtype = DTYPE.into();
+    info.name = name.into();
+    Ok((info, Blob::from_vec(m.to_bytes())))
 }
 
 /// `x.weight` → `x.bias` (and the GGUF-style equivalents).
@@ -462,6 +474,12 @@ pub(crate) fn matrix(
         return ws_quant::QuantMatrix::from_bytes(fmt, rows, cols, b.clone())
             .map(Matrix::Quant)
             .ok_or_else(|| bad(name, "byte length does not match its quantized shape"));
+    }
+    // so do small floats
+    if e.dtype == ws_quant::mini::DTYPE && (quantize.is_none() || !requantize) {
+        return ws_quant::mini::MiniMatrix::from_bytes(b)
+            .map(|m| Matrix::Mini(Box::new(m)))
+            .ok_or_else(|| bad(name, "is not in one piece"));
     }
     // 16-bit checkpoints stay 16-bit in memory unless the caller asks to re-quantize them
     if quantize.is_none() || !requantize {

@@ -17,6 +17,7 @@ use crate::simd::f16_to_f32;
 /// Rows per group.
 pub const GROUP: usize = 16;
 /// Four-column strips per block.
+#[cfg(target_arch = "x86_64")]
 const STRIPS: usize = BLOCK / 4;
 
 /// One group's block, Q4_0: 16 f16 scales, then for each pair of strips `(s, s + 4)` 64 bytes whose low nibbles are strip `s` and
@@ -229,6 +230,7 @@ const MAX_INPUTS: usize = 16;
 /// Whether block `b` of every input is zero, so that the weights under it need not be read (sparse activations, see
 /// [`crate::activation::silence`]).
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 fn silent(acts: &[QuantizedActs], b: usize) -> bool {
     acts.iter().all(|a| a.scales[b] == 0.0)
 }

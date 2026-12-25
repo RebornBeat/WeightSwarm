@@ -152,6 +152,36 @@ async fn requests_reach_the_model_they_name_and_the_budget_holds() {
     )
     .await;
     assert_eq!(st, 404, "{b}");
+    // and in Ollama's language
+    let ask = r#"{"model":"c:latest","prompt":"the","raw":true,"stream":false,"options":{"num_predict":2}}"#;
+    let (st, b) = call(addr, "POST", "/api/generate", ask).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["model"],
+        "c:latest"
+    );
+    let (st, b) = call(
+        addr,
+        "POST",
+        "/api/generate",
+        r#"{"model":"zz","prompt":"the"}"#,
+    )
+    .await;
+    assert_eq!(
+        (
+            st,
+            serde_json::from_str::<Value>(&b).unwrap()["error"].is_string()
+        ),
+        (404, true)
+    );
+    let (_, b) = call(addr, "GET", "/api/tags", "").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
     let (_, b) = call(addr, "GET", "/v1/models", "").await;
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["data"].as_array().unwrap().len(), 3);

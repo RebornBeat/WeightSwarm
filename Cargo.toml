@@ -1,6 +1,7 @@
 [workspace]
+exclude = ["vendor"]
 resolver = "3"
-members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime", "crates/ws-gpu", "crates/ws-mount", "crates/ws-bench"]
+members = ["crates/ws-core", "crates/ws-store", "crates/ws-provider", "crates/ws-cli", "crates/ws-ffi", "crates/ws-erasure", "crates/ws-net", "crates/ws-swarm", "crates/ws-telemetry", "crates/ws-quant", "crates/ws-moe", "crates/ws-spec", "crates/ws-kv", "crates/ws-workflow", "crates/ws-infer", "crates/ws-foundry", "crates/ws-compress", "crates/ws-runtime", "crates/ws-gpu", "crates/ws-mount", "crates/ws-bench", "crates/ws-hub"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +22,7 @@ hex = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal", "net"] }
@@ -46,6 +48,7 @@ ws-runtime = { path = "crates/ws-runtime" }
 ws-gpu = { path = "crates/ws-gpu" }
 ws-mount = { path = "crates/ws-mount" }
 ws-bench = { path = "crates/ws-bench" }
+ws-hub = { path = "crates/ws-hub" }
 
 [profile.dev]
 # Full debug info made the build tree balloon past 13 GB; line tables keep backtraces.
@@ -61,3 +64,6 @@ debug = "line-tables-only"
 inherits = "release"
 lto = "off"
 codegen-units = 16
+
+[patch.crates-io]
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

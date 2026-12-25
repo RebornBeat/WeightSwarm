@@ -14,6 +14,9 @@ pub enum Error {
     BadModelFile { path: String, reason: String },
     #[error("integrity failure for object {id}: {reason}")]
     Integrity { id: ObjectId, reason: String },
+    /// The choice of files fits none that are there.
+    #[error("{0}")]
+    NothingChosen(String),
     #[error("object {0} is unavailable from every source")]
     Unavailable(ObjectId),
     #[error("signature error: {0}")]

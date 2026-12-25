@@ -523,8 +523,8 @@ pub static LEVERS: [Lever; 120] = [
         "Multipath/connection-pool optimization",
         Ly::Network,
         S::Conditional,
-        P,
-        "application-level pool: up to N QUIC connections per peer, grown only while the others are busy (`--connections-per-peer`); true QUIC multipath (several paths per connection) is not in quinn, and the throughput gain on lossy paths is unmeasured",
+        I,
+        "QUIC multipath in ws-net::node (`--max-paths`, `--also-at`; library noq, a fork of quinn): several paths per connection, silent ones closed, new ones looked for; connection pool (`--connections-per-peer`). Tested with two limited links between network namespaces, not on real lines",
         [Network]
     ),
     lever!(
@@ -749,7 +749,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Network,
         S::Core,
         I,
-        "ws-provider source chain",
+        "ws-swarm::sync: the network first, a model's place of origin only for what no node has",
         [Network]
     ),
     lever!(
@@ -866,7 +866,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Core,
         P,
-        "Q8_0 and Q4_0 weights run with int8 activations through AVX2, AVX-512 VNNI or AMX, picked at run time; FP8 is a KV format; FP4 and GPU-native FP8 are not built",
+        "Q8_0 and Q4_0 weights run with int8 activations through AVX2, AVX-512 VNNI or AMX, picked at run time; published FP8 and NVFP4 checkpoints stay in memory as they are (ws-quant::mini, four real ones agree with transformers to 0.00001); on a GPU they are widened first, its own FP8/FP4 units are not used",
         [Gpu]
     ),
     lever!(
@@ -893,7 +893,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Moe,
         S::Research,
         P,
-        "the refinement is a quantized residual tensor fetched by itself (lever 80), not bit planes",
+        "the refinement is a quantized residual tensor fetched by itself (lever 80); bit planes would hold the same values in the same space, so they are not built",
         [Moe]
     ),
     lever!(
@@ -1073,7 +1073,7 @@ pub static LEVERS: [Lever; 120] = [
         Ly::Kernel,
         S::Conditional,
         P,
-        "ws-runtime::sampler + ws-runtime::json (JSON-constrained decoding, token filtering); not fused with the logits kernel",
+        "ws-runtime::sampler + ws-runtime::json (JSON-constrained decoding, token filtering); a choice orders only the part of the vocabulary that top-k and top-p need (0.9 ms instead of 8 ms with 151,936 tokens and top-k 40); on a GPU all logits still come back to the CPU",
         []
     ),
     lever!(

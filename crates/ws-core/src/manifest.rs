@@ -7,8 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::id::ObjectId;
 
-pub const SCHEMA_VERSION: u32 = 1;
-const ROOT_DOMAIN: &[u8] = b"weightswarm.manifest.v1\0";
+/// Schema 1 mixed the name, origin and time of import into the id, so equal files got different ids. Schema 2 hashes content only.
+pub const SCHEMA_VERSION: u32 = 2;
+const ROOT_DOMAIN_1: &[u8] = b"weightswarm.manifest.v1\0";
+const ROOT_DOMAIN: &[u8] = b"weightswarm.manifest.v2\0";
+const CARD_DOMAIN: &[u8] = b"weightswarm.card.v2\0";
+const WEIGHTS_DOMAIN: &[u8] = b"weightswarm.weights.v2\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,18 +100,88 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Canonical serialisation. Field order is fixed by the struct
-    /// definitions and all maps are `BTreeMap`s, so this is deterministic.
+    /// Canonical serialisation of what the id covers: everything read from the files, and nothing said about them. Field
+    /// order is fixed and all maps are `BTreeMap`s, so this is deterministic.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(self)?)
+        #[derive(Serialize)]
+        struct Content<'a> {
+            schema: u32,
+            architecture: &'a Architecture,
+            files: &'a [FileEntry],
+            tensors: &'a [TensorEntry],
+        }
+        Ok(serde_json::to_vec(&Content {
+            schema: self.schema,
+            architecture: &self.architecture,
+            files: &self.files,
+            tensors: &self.tensors,
+        })?)
     }
 
-    /// The manifest's identity.
+    /// The package's identity: the same files give the same id, whoever imports them, whenever, from wherever.
     pub fn root_id(&self) -> Result<ObjectId> {
         let mut h = blake3::Hasher::new();
         h.update(ROOT_DOMAIN);
         h.update(&self.canonical_bytes()?);
         Ok(h.finalize().into())
+    }
+
+    /// The id this manifest had under schema 1.
+    pub fn legacy_root_id(&self) -> Result<ObjectId> {
+        let mut h = blake3::Hasher::new();
+        h.update(ROOT_DOMAIN_1);
+        h.update(&serde_json::to_vec(self)?);
+        Ok(h.finalize().into())
+    }
+
+    /// Digest of what is *said* about the package: name, revision, licence, base and origin. Signatures cover it together with
+    /// the id, so nobody can pass on a signed package under another name or licence.
+    pub fn card_digest(&self) -> Result<ObjectId> {
+        let card = (
+            &self.name,
+            &self.revision,
+            &self.license,
+            &self.base,
+            &self.provenance,
+        );
+        let mut h = blake3::Hasher::new();
+        h.update(CARD_DOMAIN);
+        h.update(&serde_json::to_vec(&card)?);
+        Ok(h.finalize().into())
+    }
+
+    /// The identity of the weights alone: the same tensors give the same id however they are ordered or split over files.
+    /// `None` for packages without tensors.
+    pub fn weights_id(&self) -> Result<Option<ObjectId>> {
+        if self.tensors.is_empty() {
+            return Ok(None);
+        }
+        let mut lines = Vec::with_capacity(self.tensors.len());
+        for t in &self.tensors {
+            let Some(f) = self.files.get(t.file as usize) else {
+                return Err(Error::InvalidManifest("tensor without a file".into()));
+            };
+            // chunks are cut anew at every tensor, so a tensor's chunk list depends on its content alone
+            let (mut at, mut content) = (0u64, blake3::Hasher::new());
+            for c in &f.chunks {
+                if at >= t.offset && at + u64::from(c.len) <= t.offset + t.len {
+                    content.update(c.id.as_bytes());
+                }
+                at += u64::from(c.len);
+            }
+            let content = ObjectId::from(content.finalize());
+            lines.push(serde_json::to_vec(&(
+                &t.name, &t.dtype, &t.shape, &t.quant, t.len, content,
+            ))?);
+        }
+        lines.sort_unstable();
+        let mut h = blake3::Hasher::new();
+        h.update(WEIGHTS_DOMAIN);
+        for l in &lines {
+            h.update(&(l.len() as u64).to_le_bytes());
+            h.update(l);
+        }
+        Ok(Some(h.finalize().into()))
     }
 
     pub fn total_size(&self) -> u64 {
@@ -116,6 +190,15 @@ impl Manifest {
 
     pub fn chunk_ids(&self) -> impl Iterator<Item = &ChunkRef> {
         self.files.iter().flat_map(|f| f.chunks.iter())
+    }
+
+    /// What the package takes on disk: chunks that occur more than once are stored once.
+    pub fn unique_bytes(&self) -> u64 {
+        let mut seen = std::collections::HashSet::new();
+        self.chunk_ids()
+            .filter(|c| seen.insert(c.id))
+            .map(|c| u64::from(c.len))
+            .sum()
     }
 
     pub fn unique_chunk_ids(&self) -> HashSet<ObjectId> {
@@ -337,6 +420,12 @@ mod tests {
         assert_eq!(m.root_id().unwrap(), m.clone().root_id().unwrap());
         let mut m2 = m.clone();
         m2.revision = "r2".into();
+        m2.provenance.created_unix = 99;
+        m2.license = Some("x".into());
+        // what is said about the files is not part of the id, but signatures cover it
+        assert_eq!(m.root_id().unwrap(), m2.root_id().unwrap());
+        assert_ne!(m.card_digest().unwrap(), m2.card_digest().unwrap());
+        m2.tensors[0].dtype = "BF16".into();
         assert_ne!(m.root_id().unwrap(), m2.root_id().unwrap());
     }
 

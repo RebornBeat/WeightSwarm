@@ -9,7 +9,7 @@ rules. Read those first if you are about to commit.
 Model weights are **content-addressed**: a model is a *manifest* (an ordered list of chunk hashes cut
 on tensor boundaries, plus tensor metadata), and every byte that reaches an engine is verified against
 a hash in that manifest. Where the bytes come from is a detail: your own files, the local store,
-an HTTPS web seed, or other peers. A source can be slow or hostile; it can never be believed.
+other peers, or, for what no peer has, the place a model came from ([SOURCES.md](SOURCES.md)). A source can be slow or hostile; it can never be believed.
 
 ```
  tensor request ──► WeightProvider ──► RAM LRU (L2) ──► object store (L3, disk) ──► ObjectSource

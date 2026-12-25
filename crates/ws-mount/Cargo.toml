@@ -6,12 +6,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fuser = { version = "0.15", default-features = false }
 libc = "0.2"
 tokio.workspace = true
 tracing.workspace = true
 ws-core.workspace = true
 ws-provider.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,6 +1,6 @@
 # Alignment review: what the original documents require, what drifted, what was done about it
 
-Reviewed against the **original** documents only: `README.md`, `Roadmap.md`,
+Reviewed against the **original** documents only: `README.md` (now `docs/DESIGN.md`), `Roadmap.md`,
 `WeightSwarm_Full_Optimization_Review.md` ("the Review") and `inference/README.md`. `IMPLEMENTATION.md`,
 `CHECKLIST.md` and `MASTER_PROMPT.md` are working notes; where they disagree with the originals the originals win,
 and every claim below was re-checked against the code, not copied from the notes.
@@ -60,7 +60,7 @@ happens again. The list, item by item with its source section: `CHECKLIST.md` §
 Making things reachable also showed what tests of parts had missed: files from `quantize` could not be run, GGUF tokenizers ignored the file's own
 splitting rules, and swarm repair could not use a node's own fragments. Each has a test through the real path now.
 
-Lever status: 92 implemented, 26 partial, 2 explicit non-goals ([`LEVER_STATUS.md`](LEVER_STATUS.md) says what each partial row lacks). The partial
+Lever status: 93 implemented, 25 partial, 2 explicit non-goals ([`LEVER_STATUS.md`](LEVER_STATUS.md) says what each partial row lacks). The partial
 ones need hardware this project does not have (11, 13, 18, 58, 59, 84, 98, 116), a trained or published artifact (2, 3, 91, 92), a
 library feature that does not exist yet (40), or work nobody has done (39, 78, 81, 101).
 

@@ -32,6 +32,11 @@ pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     Ok(())
 }
 
+/// Bytes this user can still write to the disk that holds `path`; `None` when the system does not say.
+pub fn free_space(path: &Path) -> Option<u64> {
+    fs4::available_space(path).ok()
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A temp file name unique across processes and threads.

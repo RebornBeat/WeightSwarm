@@ -19,7 +19,11 @@ const REPLACEMENT_CACHE: usize = 8;
 const MAX_STRIKES: u32 = 3;
 /// Provider-record limits.
 pub const MAX_TTL_SECS: u32 = 24 * 3600;
-const MAX_PROVIDERS_PER_KEY: usize = 32;
+const MAX_PROVIDERS_PER_KEY: usize = 512;
+/// Records of one key from one public network (/24, or /48 for IPv6): identities are free, addresses are not.
+const MAX_PROVIDERS_PER_NET: usize = 32;
+/// Records in one answer, drawn at random when there are more.
+const MAX_ANSWER: usize = 128;
 const MAX_KEYS_PER_NODE: usize = 200_000;
 const MAX_KEYS_TOTAL: usize = 2_000_000;
 
@@ -152,6 +156,23 @@ impl RoutingTable {
 
 // ───────────────────────── provider store ─────────────────────────
 
+/// A random number below `n`, which must not be 0.
+fn any_below(n: usize) -> usize {
+    use rand_core::RngCore;
+    (rand_core::OsRng.next_u64() % n as u64) as usize
+}
+
+/// The network a public address belongs to; `None` at home, where one network is all there is.
+fn network_of(ip: std::net::IpAddr) -> Option<u64> {
+    if !crate::node::is_public(ip) {
+        return None;
+    }
+    Some(match ip {
+        std::net::IpAddr::V4(v) => u64::from(u32::from(v) >> 8),
+        std::net::IpAddr::V6(v) => (1 << 63) | (u128::from(v) >> 80) as u64,
+    })
+}
+
 #[derive(Default)]
 pub struct ProviderStore {
     map: HashMap<ObjectId, Vec<ProviderRecord>>,
@@ -167,8 +188,21 @@ impl ProviderStore {
             return true;
         }
         list.retain(|r| r.expires_unix > now);
-        if list.len() >= MAX_PROVIDERS_PER_KEY {
+        if let Some(net) = network_of(rec.addr.ip())
+            && list
+                .iter()
+                .filter(|r| network_of(r.addr.ip()) == Some(net))
+                .count()
+                >= MAX_PROVIDERS_PER_NET
+        {
             return false;
+        }
+        // A full list must not be closed to newcomers, or whoever comes first with enough identities owns the key.
+        if list.len() >= MAX_PROVIDERS_PER_KEY {
+            let out = list.swap_remove(any_below(list.len()));
+            if let Some(n) = self.per_node.get_mut(&out.node) {
+                *n = n.saturating_sub(1);
+            }
         }
         let count = self.per_node.entry(rec.node).or_default();
         if *count >= MAX_KEYS_PER_NODE {
@@ -186,7 +220,16 @@ impl ProviderStore {
         let now = now_unix();
         self.map
             .get(key)
-            .map(|l| l.iter().filter(|r| r.expires_unix > now).cloned().collect())
+            .map(|l| {
+                let mut live: Vec<ProviderRecord> =
+                    l.iter().filter(|r| r.expires_unix > now).cloned().collect();
+                for i in 0..live.len().min(MAX_ANSWER) {
+                    let other = i + any_below(live.len() - i);
+                    live.swap(i, other);
+                }
+                live.truncate(MAX_ANSWER);
+                live
+            })
             .unwrap_or_default()
     }
 
@@ -236,7 +279,8 @@ impl Dht {
         }
     }
 
-    fn local(&self) -> Contact {
+    /// This node, as it describes itself to others.
+    pub fn local(&self) -> Contact {
         *self.local.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -324,12 +368,19 @@ impl Dht {
 
     /// Joins the network through `seeds`.
     pub async fn bootstrap(&self, node: &Node, seeds: &[Contact]) -> usize {
-        for s in seeds {
-            if s.id != self.local().id {
-                match node.request(s, &Request::Ping { nonce: 0 }).await {
-                    Ok(_) => self.observe(*s),
-                    Err(e) => tracing::debug!(seed = %s.id, error = %e, "seed unreachable"),
+        let asked = seeds.iter().filter(|s| s.id != self.local().id);
+        let mut answers: FuturesUnordered<_> = asked
+            .map(|s| async move { (s, node.request(s, &Request::Ping { nonce: 0 }).await) })
+            .collect();
+        // once somebody has answered, the others get a moment more
+        let mut limit = Duration::from_secs(30);
+        while let Ok(Some((s, r))) = tokio::time::timeout(limit, answers.next()).await {
+            match r {
+                Ok(_) => {
+                    self.observe(*s);
+                    limit = Duration::from_millis(500);
                 }
+                Err(e) => tracing::debug!(seed = %s.id, error = %e, "seed unreachable"),
             }
         }
         // Looking up our own id fills the buckets nearest to us.
@@ -392,7 +443,9 @@ impl Dht {
                 kind: kind.clone(),
                 ttl_secs,
             };
-            tasks.push(async move { node.request(&c, &req).await });
+            // an announcement that is refused and not repeated makes what is here impossible to find until the next round
+            let patience = Duration::from_secs(20);
+            tasks.push(async move { node.probe_patiently(&c, &req, patience).await });
         }
         while let Some(r) = tasks.next().await {
             if matches!(r, Ok(Response::Ok)) {
@@ -442,87 +495,128 @@ impl Dht {
         seeds: Vec<Contact>,
         claimed: &Mutex<HashSet<NodeId>>,
     ) -> (Vec<Contact>, Vec<ProviderRecord>) {
-        // shortlist ordered by distance; value = queried?
-        let mut shortlist: BTreeMap<[u8; 32], (Contact, bool)> = BTreeMap::new();
+        // everyone heard of, by distance
+        let mut heard: BTreeMap<[u8; 32], (Contact, Asked)> = BTreeMap::new();
         for s in seeds {
-            shortlist.insert(s.id.distance(&target), (s, false));
+            heard.insert(s.id.distance(&target), (s, Asked::No));
         }
         let mut records = Vec::new();
-        let mut failed: HashSet<NodeId> = HashSet::new();
+        let mut waiting = FuturesUnordered::new();
+        let started = Instant::now();
         loop {
-            let batch: Vec<Contact> = {
-                let mut claimed = claimed.lock().unwrap_or_else(|p| p.into_inner());
-                let picked: Vec<Contact> = shortlist
-                    .values()
-                    .filter(|(c, queried)| {
-                        !queried
-                            && !failed.contains(&c.id)
-                            && !claimed.contains(&c.id)
-                            && c.id != self.local().id
-                    })
-                    .take(ALPHA)
-                    .map(|(c, _)| *c)
-                    .collect();
-                claimed.extend(picked.iter().map(|c| c.id));
-                picked
-            };
-            if batch.is_empty() {
-                break;
-            }
-            for c in &batch {
-                if let Some(e) = shortlist.get_mut(&c.id.distance(&target)) {
-                    e.1 = true;
+            // Peers that do not answer at once keep their chance to, but no longer hold a place: a lookup must not wait for
+            // the dead or the invented. Only so many of those may pile up.
+            let quick = heard
+                .values()
+                .filter(|(_, a)| matches!(a, Asked::At(t) if t.elapsed() < SLOW))
+                .count();
+            for _ in quick..ALPHA {
+                if waiting.len() >= MOST_WAITING {
+                    break;
                 }
-            }
-            let mut tasks: FuturesUnordered<_> = batch
-                .into_iter()
-                .map(|c| async move {
+                let mut claimed = claimed.lock().unwrap_or_else(|p| p.into_inner());
+                // among the K closest that are not known to be useless
+                let next = heard
+                    .values_mut()
+                    .filter(|(_, a)| match a {
+                        Asked::No | Asked::Answered => true,
+                        Asked::At(t) => t.elapsed() < SLOW,
+                        Asked::Failed => false,
+                    })
+                    .take(K)
+                    .find(|(c, a)| {
+                        *a == Asked::No && !claimed.contains(&c.id) && c.id != self.local().id
+                    });
+                let Some((c, asked)) = next else { break };
+                claimed.insert(c.id);
+                *asked = Asked::At(Instant::now());
+                let c = *c;
+                waiting.push(async move {
                     let req = match providers_of {
                         Some(key) => Request::FindProviders { key },
                         None => Request::FindNode { target },
                     };
-                    (c, node.request(&c, &req).await)
-                })
-                .collect();
-            while let Some((c, res)) = tasks.next().await {
-                let (list, found) = match res {
-                    Ok(Response::Nodes(l)) => (l, Vec::new()),
-                    Ok(Response::Providers { records, closer }) => (closer, records),
-                    _ => {
-                        failed.insert(c.id);
-                        self.table().mark_failed(&c.id);
-                        continue;
-                    }
-                };
-                self.observe(c);
-                records.extend(found);
-                for n in list {
-                    if n.id != self.local().id {
-                        shortlist
-                            .entry(n.id.distance(&target))
-                            .or_insert((n, false));
-                    }
-                }
+                    (c, node.probe_patiently(&c, &req, SLOW).await)
+                });
             }
-            // Converged when the K closest known nodes have all been queried.
-            let top_done = shortlist
+            let quick = heard
                 .values()
-                .filter(|(c, _)| !failed.contains(&c.id))
-                .take(K)
-                .all(|(_, q)| *q);
-            if top_done {
+                .any(|(_, a)| matches!(a, Asked::At(t) if t.elapsed() < SLOW));
+            if !quick {
+                // the K closest useful peers have answered; what is still out is slow
                 break;
             }
+            let Ok(Some((c, res))) =
+                tokio::time::timeout(Duration::from_millis(50), waiting.next()).await
+            else {
+                if started.elapsed() > LONGEST {
+                    break;
+                }
+                continue;
+            };
+            let (list, found) = match res {
+                Ok(Response::Nodes(l)) => (l, Vec::new()),
+                Ok(Response::Providers { records, closer }) => (closer, records),
+                // alive, but asked too much by us: no reason to forget it
+                Ok(Response::Busy { .. }) => {
+                    if let Some(e) = heard.get_mut(&c.id.distance(&target)) {
+                        e.1 = Asked::Failed;
+                    }
+                    continue;
+                }
+                _ => {
+                    if let Some(e) = heard.get_mut(&c.id.distance(&target)) {
+                        e.1 = Asked::Failed;
+                    }
+                    self.table().mark_failed(&c.id);
+                    continue;
+                }
+            };
+            if let Some(e) = heard.get_mut(&c.id.distance(&target)) {
+                e.1 = Asked::Answered;
+            }
+            self.observe(c);
+            records.extend(found.into_iter().take(MAX_ANSWER));
+            // nobody has reason to name more than a bucket's worth
+            for n in list.into_iter().take(K) {
+                if n.id != self.local().id {
+                    heard
+                        .entry(n.id.distance(&target))
+                        .or_insert((n, Asked::No));
+                }
+            }
         }
-        let closest = shortlist
+        // those that never answered count against the table, or they would be tried first again
+        for (c, a) in heard.values() {
+            if matches!(a, Asked::At(_)) {
+                self.table().mark_failed(&c.id);
+            }
+        }
+        let closest = heard
             .values()
-            .filter(|(c, q)| *q && !failed.contains(&c.id))
+            .filter(|(_, a)| *a == Asked::Answered)
             .take(K)
             .map(|(c, _)| *c)
             .collect();
         (closest, records)
     }
 }
+
+/// Where a lookup stands with a peer it has heard of.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    No,
+    At(Instant),
+    Answered,
+    Failed,
+}
+
+/// A peer that has not answered after this long no longer holds up a lookup.
+const SLOW: Duration = Duration::from_millis(400);
+/// Most unanswered questions of one lookup path.
+const MOST_WAITING: usize = 24;
+/// No lookup path takes longer, whatever it is told.
+const LONGEST: Duration = Duration::from_secs(10);
 
 // ───────────────────────── routing-table persistence ─────────────────────────
 
@@ -667,10 +761,25 @@ mod tests {
         assert_eq!(s.get(&key).len(), 1);
         s.add(key, rec(1, now_unix() + 500)); // refresh, not duplicate
         assert_eq!(s.get(&key).len(), 1);
-        for n in 10..(10 + MAX_PROVIDERS_PER_KEY as u8 + 5) {
-            s.add(key, rec(n, now_unix() + 100));
+        // a crowd cannot close the list to those who come later
+        let many = |i: usize, ip: [u8; 4]| ProviderRecord {
+            node: NodeId(*ObjectId::of(&i.to_le_bytes()).as_bytes()),
+            addr: (ip, 1).into(),
+            kind: ProviderKind::Whole,
+            expires_unix: now_unix() + 100,
+        };
+        for i in 0..2 * MAX_PROVIDERS_PER_KEY {
+            assert!(s.add(key, many(i, [127, 0, 0, 1])));
         }
-        assert!(s.get(&key).len() <= MAX_PROVIDERS_PER_KEY);
+        assert_eq!(s.map[&key].len(), MAX_PROVIDERS_PER_KEY);
+        assert_eq!(s.get(&key).len(), MAX_ANSWER);
+        let late = many(9999, [127, 0, 0, 1]);
+        assert!(s.add(key, late.clone()) && s.map[&key].iter().any(|r| r.node == late.node));
+        // but one public network has only so many places
+        let one = ObjectId::of(b"one network");
+        let got = (0..100).filter(|i| s.add(one, many(*i, [8, 8, 8, *i as u8])));
+        assert_eq!(got.count(), MAX_PROVIDERS_PER_NET);
+        assert!(s.add(one, many(500, [8, 8, 9, 1])));
         s.map.get_mut(&key).unwrap()[0].expires_unix = now_unix() - 1; // lapse one record
         assert_eq!(s.purge(), 1);
         assert!(s.get(&key).iter().all(|r| r.expires_unix > now_unix()));

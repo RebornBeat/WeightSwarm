@@ -80,7 +80,7 @@ impl LinkIndex {
                 continue;
             };
             let file = Arc::new(LinkedFile {
-                path: rec.base.join(&lf.path),
+                path: rec.path_of(lf),
                 size: lf.size,
                 mtime_ns: lf.mtime_ns,
                 checked: Mutex::new(None),
@@ -212,6 +212,7 @@ mod tests {
                     path: f.rel.clone(),
                     size: f.size,
                     mtime_ns: f.mtime_ns,
+                    at: None,
                 })
                 .collect(),
         };

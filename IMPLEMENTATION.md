@@ -1,6 +1,6 @@
 # WeightSwarm — Rust implementation guide
 
-This is the working implementation of the design in `README.md` (system),
+This is the working implementation of the design in `docs/DESIGN.md` (system; "README §x" means it),
 `inference/` (inference layer), `WeightSwarm_Full_Optimization_Review.md`
 (acceleration research) and `Roadmap.md` (build order). It is a Cargo
 workspace; everything below builds with `cargo build --release` and is
@@ -50,7 +50,7 @@ weightswarm pull <manifest-root> --seed <id>@host:7447               # fetch a m
 weightswarm publish llama3@f16 --seed … --k 4 --n 8 --sign key       # erasure-code and diffuse
 
 # models behind HTTPS (no local copy needed; every chunk is hash-verified)
-weightswarm import-hf Qwen/Qwen2.5-0.5B --include '*.safetensors' --include '*.json'   # token from $HF_TOKEN
+weightswarm import-hf Qwen/Qwen2.5-0.5B   # network first, then Hugging Face; hashes compared; token from $HF_TOKEN
 weightswarm import-url weights=https://host/model.gguf config.json=https://host/config.json --name m
 #   add --copy to keep chunks on disk; without it only the manifest is stored (disks too small for the model)
 
@@ -172,6 +172,9 @@ encoders and most hybrids (all but Falcon-H1) were compared with transformers on
 | Layers that run several times (GLM-5.4) | `config::LoopBlock`, `Config::{slots, slot}`, `model::enter_round`, two cache banks in `Attend::head` |
 | 8-bit float checkpoints with block scales (GLM, DeepSeek) | `loader::{read_fp8, decode_fp8}` |
 | Huge published checkpoints by byte range | `cargo run --release -p ws-runtime --example from_hub` |
+| QUIC over several paths, hole punching, peers left alone after failures | `ws-net::node` (`add_paths`, `watch_paths`, `punch`, `reached`), library `noq` |
+| Lookups that do not wait for the dead; provider lists that cannot be closed | `ws-net::dht` (`lookup_path`, `ProviderStore`) |
+| Network and swarm laboratories | `scripts/net_lab.py`, `ws-net` example `lab`, `ws-swarm` example `swarm_lab`, `tests/scale.rs` |
 | Sixteen more families | `config::from_hf_json`; `scripts/verify_families.py`, `scripts/verify_glm.py` |
 | Hybrids: Granite 4, Bamba, Falcon-H1, Jamba | `ws-runtime::mamba` (`HybridConfig`, `HybridBlock`), `loader::load_hybrid` |
 | BitNet | `ws-quant::ternary::BitMatrix`, `config::BitWeights`, `Matrix::Bits` |
@@ -255,3 +258,39 @@ Arms, workloads and statistics are described in `docs/TESTING_GUIDE.md` §1. Res
 
 `serve` accepts the same draft heads as `run`: `--medusa FILE`, `--mtp`, `--eagle REF`, `--dflash REF` (at most one; JSON mode is
 refused while any speculative mode is on, as before).
+
+## Sources, sync and rescue (2026-12-25)
+
+What it does: [docs/SOURCES.md](docs/SOURCES.md). Where it is:
+
+| | |
+|---|---|
+| `ws-core::manifest`, `signing` | Schema 2: `root_id` over content, `weights_id`, `card_digest`; signatures cover id and card |
+| `ws-core::origin` | `Origin`, `Claim`, `Statement`, `Signed`, `Statements` (merging, limits), `Confidence` |
+| `ws-store::object_store` | Format 2 and its conversion, names, `importing` marks that protect a running import from `gc`, `remove_unneeded` |
+| `ws-store::places`, `web`, `reader` | Addresses, `sources.json`, statements beside a package; range reads in stretches of 8 MB, system certificates, proxy; reading files out of chunks |
+| `ws-hub` | `hub` (Hugging Face, ModelScope), `pirateface`, `metainfo` (torrent files, Model Packing Standard), `torrent` (librqbit; seeds from the store), `check`, `import` |
+| `ws-swarm::shelf` | Statements kept for others: near keys win, 14 days, 50,000 keys |
+| `ws-swarm::sync` | `coverage` (full comparison with holders), `Reserve` (places outside only for what no node has), `sync_once` |
+| `ws-swarm::rescue` | `standing`, `State`, `decide` (budget, never gives up a needed copy), shares, `catalogue`, `fill` |
+| `ws-provider::fill` | Division among nodes that fetch at the same time |
+| `ws-cli` | `source …`, `pull PLACE`, `sync`, `rescue`, `node --rescue/--bt` |
+| `vendor/librqbit-tracker-comms` | A copy with one change: works on machines without IPv6 |
+
+Found and fixed on the way: announcements refused by a busy node were never repeated, so parts of a model could not be found; a busy node was treated as dead; `gc` and a full disk could delete the chunks of an import
+still running; importing over HTTPS opened one connection per tensor (323 s became 38 s for 260 MB).
+
+## Other programs, your own files, small floats (2026-12-25, second round)
+
+| Where | What |
+|---|---|
+| `ws-swarm::heartbeat` | Registered files: `register`, `heartbeat_once` (here, away, changed), `versions`, `difference` |
+| `ws-cli::apps`, `register_cmd` | Finds the libraries of six programs; `register`, `use`, `versions`, `settings` (`settings.json`) |
+| `ws-cli::gateway` | Hugging Face's API and an OCI registry for Ollama in one listener. Order: this store, the network, Hugging Face once. A file is given on while it arrives (`<home>/arriving`) and checked before it is kept |
+| `ws-runtime::ollama` | Ollama's API on `serve`; requests are translated into the server's own |
+| `ws-runtime::speech_server` | OpenAI's transcription API for Whisper models; `Sound::from_bytes` reads more formats (symphonia) |
+| `ws-quant::mini` | FP8 and NVFP4 matrices kept as published, widened row by row (AVX2). `loader::small_float` knows the five layouts; `scripts/verify_small_floats.py` compares with transformers |
+| `ws-runtime::sampler::likeliest` | Orders only what top-k and top-p need |
+| `crates/ws-cli/seeds.txt` | Nodes a new installation asks first; compiled in |
+
+A server or gateway without a key refuses public host names and web pages from elsewhere (`server::is_public_name`): a page can make a browser ask this machine.

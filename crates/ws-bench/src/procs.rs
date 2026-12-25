@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -77,6 +76,29 @@ fn sample_group(pgid: i64) -> (u64, u64) {
     (rss, ticks)
 }
 
+/// Asks a process and all it started to end, or ends them.
+fn signal_group(pid: u32, now: bool) {
+    #[cfg(unix)]
+    let mut c = {
+        let mut c = Command::new("kill");
+        c.args([
+            if now { "-KILL" } else { "-TERM" },
+            "--",
+            &format!("-{pid}"),
+        ]);
+        c
+    };
+    // programs without a window do not hear the polite request, so it is the firm one both times
+    #[cfg(windows)]
+    let mut c = {
+        let _ = now;
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    };
+    let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 impl Managed {
     pub fn spawn(
         argv: &[String],
@@ -90,8 +112,9 @@ impl Managed {
             .envs(env)
             .stdin(Stdio::null())
             .stdout(out)
-            .stderr(err)
-            .process_group(0);
+            .stderr(err);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let child = cmd.spawn()?;
         let pid = child.id();
         let shared = Arc::new(Shared::default());
@@ -166,20 +189,13 @@ impl Managed {
 
     /// Stops the whole group: SIGTERM, a grace period, then SIGKILL. Returns the final usage.
     pub fn stop(mut self) -> Usage {
-        let group = format!("-{}", self.pid);
-        let signal = |sig: &str| {
-            let _ = Command::new("kill")
-                .args([sig, "--", &group])
-                .stderr(Stdio::null())
-                .status();
-        };
-        signal("-TERM");
+        signal_group(self.pid, false);
         let t0 = Instant::now();
         while self.exited().is_none() && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(50));
         }
         if self.exited().is_none() {
-            signal("-KILL");
+            signal_group(self.pid, true);
         }
         let _ = self.child.wait();
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -193,10 +209,7 @@ impl Managed {
 impl Drop for Managed {
     fn drop(&mut self) {
         if self.exited().is_none() {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.pid)])
-                .stderr(Stdio::null())
-                .status();
+            signal_group(self.pid, true);
             let _ = self.child.wait();
         }
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -211,10 +224,11 @@ pub fn free_port() -> u16 {
         .unwrap_or(18080)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn spawn_watch_and_kill_a_process_group_including_children() {
         let dir = tempfile::tempdir().unwrap();

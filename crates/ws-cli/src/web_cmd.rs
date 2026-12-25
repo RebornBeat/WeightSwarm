@@ -1,4 +1,4 @@
-//! `import-url` / `import-hf`: register a model that lives behind HTTPS without keeping a copy.
+//! `import-url`: register a model that lives behind HTTPS without keeping a copy.
 
 use std::collections::BTreeMap;
 use ws_core::builder::{FileSource, ImportOptions, NullSink, import_sources};
@@ -63,6 +63,7 @@ pub fn import(store: &ObjectStore, a: WebImport) -> Result<Imported> {
         created_unix: a.created_unix,
         base: None,
     };
+    let _mark = a.copy.then(|| store.importing()).transpose()?;
     let result = if a.copy {
         import_sources(&sources, &opts, &mut StoreSink(store))?
     } else {
@@ -82,52 +83,4 @@ pub fn import(store: &ObjectStore, a: WebImport) -> Result<Imported> {
         root,
         manifest: result.manifest,
     })
-}
-
-/// The files of a Hugging Face repository matching `include` (suffix `*.ext`, exact name, or `*` for all).
-pub fn hf_files(
-    repo: &str,
-    revision: &str,
-    include: &[String],
-    token_env: Option<&str>,
-) -> Result<Vec<(String, String)>> {
-    let token = token_env
-        .and_then(|v| std::env::var(v).ok())
-        .filter(|t| !t.is_empty());
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1");
-    let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(60));
-    if let Some(t) = &token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
-    }
-    let body: serde_json::Value = req
-        .call()
-        .map_err(|e| err(format!("listing {repo}: {e}")))?
-        .into_string()
-        .map_err(err)
-        .and_then(|t| serde_json::from_str(&t).map_err(err))?;
-    let matches = |path: &str| {
-        include.is_empty()
-            || include.iter().any(|p| {
-                p == "*" || p == path || p.strip_prefix('*').is_some_and(|suf| path.ends_with(suf))
-            })
-    };
-    let mut out: Vec<(String, String)> = body
-        .as_array()
-        .ok_or_else(|| err(format!("unexpected answer listing {repo}")))?
-        .iter()
-        .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("file"))
-        .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
-        .filter(|p| matches(p))
-        .map(|p| {
-            (
-                p.to_string(),
-                format!("https://huggingface.co/{repo}/resolve/{revision}/{p}"),
-            )
-        })
-        .collect();
-    out.sort();
-    if out.is_empty() {
-        return Err(err(format!("no files of {repo} match {include:?}")));
-    }
-    Ok(out)
 }

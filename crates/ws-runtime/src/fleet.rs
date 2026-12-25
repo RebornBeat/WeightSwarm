@@ -571,7 +571,32 @@ impl Fleet {
     async fn handle(self: &Arc<Self>, req: Req, stream: &mut TcpStream) -> Result<(), ApiError> {
         let path = req.path.split('?').next().unwrap_or("").to_string();
         if path != "/health" {
-            authorize(&req, self.cfg.api_key.as_deref())?;
+            authorize(&req, self.cfg.api_key.as_deref(), stream)?;
+        }
+        if crate::ollama::is_path(&path) {
+            let models: Vec<Value> = if path == "/api/ps" {
+                self.loaded()
+                    .iter()
+                    .map(|n| crate::ollama::tag(n, 0))
+                    .collect()
+            } else {
+                self.specs
+                    .values()
+                    .map(|s| crate::ollama::tag(&s.name, 0))
+                    .collect()
+            };
+            if crate::ollama::general(&req.method, &path, &models, stream).await {
+                return Ok(());
+            }
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let asked = v.get("model").or(v.get("name")).and_then(Value::as_str);
+            let name = asked.map_or(self.default.as_str(), crate::ollama::plain_name);
+            if !self.specs.contains_key(name) {
+                return Err(
+                    api_err(404, "model_not_found", format!("model '{name}' not found")).plain(),
+                );
+            }
+            return self.serving(name).await?.handle(req, stream).await;
         }
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/health") => {

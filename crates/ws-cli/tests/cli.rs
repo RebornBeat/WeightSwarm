@@ -18,6 +18,8 @@ fn env() -> Env {
 impl Env {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+            .env("WEIGHTSWARM_NO_BT", "1")
+            .env("WEIGHTSWARM_SEEDS", "none")
             .arg("--home")
             .arg(self.home.path())
             .args(args)
@@ -266,7 +268,7 @@ fn rm_gc_and_pinning() {
     assert!(e.ok(&["gc", "--budget", "0"]).contains("evicted"));
     assert_eq!(count_files(&e.home.path().join("objects")), 0);
 
-    // a distinct revision is a distinct manifest, regardless of timestamps
+    // the same files under another revision: one package, two names
     e.ok(&[
         "import",
         dir.to_str().unwrap(),
@@ -332,6 +334,8 @@ impl Drop for Daemon {
 fn start_daemon(home: &Path, seeds: &[&str]) -> Daemon {
     use std::io::{BufRead, BufReader};
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_weightswarm"));
+    cmd.env("WEIGHTSWARM_NO_BT", "1")
+        .env("WEIGHTSWARM_SEEDS", "none");
     cmd.arg("--home")
         .arg(home)
         .args(["node", "--listen", "127.0.0.1:0"]);
@@ -1664,6 +1668,8 @@ fn serve_answers_openai_style_requests_for_a_stored_model() {
     ]);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .env("WEIGHTSWARM_NO_BT", "1")
+        .env("WEIGHTSWARM_SEEDS", "none")
         .arg("--home")
         .arg(e.home.path())
         .args([
@@ -1762,6 +1768,8 @@ fn serve_offers_several_models_and_a_cascade() {
         .contains("'zz', which is not served")
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .env("WEIGHTSWARM_NO_BT", "1")
+        .env("WEIGHTSWARM_SEEDS", "none")
         .arg("--home")
         .arg(e.home.path())
         .args([
@@ -1856,6 +1864,8 @@ fn chat_answers_each_line_from_stdin_and_remembers_the_conversation() {
         "r1",
     ]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_weightswarm"))
+        .env("WEIGHTSWARM_NO_BT", "1")
+        .env("WEIGHTSWARM_SEEDS", "none")
         .arg("--home")
         .arg(e.home.path())
         .args([

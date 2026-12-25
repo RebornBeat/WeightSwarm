@@ -66,4 +66,5 @@ Testers with a large machine: please run `scripts/verify_model.py` with the tran
 - Pictures and video, and the multi-token-prediction layer (layer 78), which would allow drafting.
 - Running it resident on a GPU: latent attention, experts and the loop are CPU paths.
 - The scorer on the real weights: it starts to matter above 2048 tokens. On tiny models it matches the reference.
+- (Done on 2026-12-25: MXFP8 stays as it is in memory, 1.125 bytes a weight with its scales instead of 2. Not run again with the real model.)
 - `quantize` reading MXFP8 files; quality after quantization.

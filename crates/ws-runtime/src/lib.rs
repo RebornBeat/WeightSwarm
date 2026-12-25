@@ -28,6 +28,7 @@ pub mod medusa;
 pub mod metrics;
 pub mod model;
 pub mod mtp;
+mod ollama;
 pub mod ops;
 pub mod pace;
 pub mod precision;
@@ -36,6 +37,7 @@ pub mod resident;
 pub mod sampler;
 pub mod server;
 pub mod speech;
+pub mod speech_server;
 pub mod spill;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

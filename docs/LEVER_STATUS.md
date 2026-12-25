@@ -2,12 +2,12 @@
 
 Generated from `crates/ws-foundry/src/levers.rs` by `scripts/gen_lever_status.py`. Do not edit by hand: change the registry and regenerate.
 
-**120 levers**: 92 implemented, 26 partial, 0 planned, 2 out of scope (explicit non-goals).
+**120 levers**: 93 implemented, 25 partial, 0 planned, 2 out of scope (explicit non-goals).
 
 *Implemented* means the mechanism exists in this repository with tests. It does not mean a speed-up has been measured on every
 machine; `docs/results/` holds the measurements that exist. *Partial* rows say in their own words what is missing.
 
-## Partial (26)
+## Partial (25)
 
 | # | Lever | Layer | Research class | Where / what is missing |
 |---:|---|---|---|---|
@@ -19,26 +19,25 @@ machine; `docs/results/` holds the measurements that exist. *Partial* rows say i
 | 18 | GPU-direct storage/network transfer | Hardware | Conditional | ws-gpu native: cuFile (GDS) storage-to-device reads for raw F32/F16/BF16 matrices via GpuMatrix::upload_file, WEIGHTSWARM_GDS=1, host fallback; struct layouts tested, driver path awaiting hardware validation; not used by the model loader, network-direct (GPUDirect RDMA) not built |
 | 34 | Adaptive erasure coding + replication | Network | Core | ws-swarm::curation tiers choose the code at publish (--tier); upkeep repairs to a margin; the simulate command shows which codes survive which churn; the code of a published plan does not change later |
 | 39 | Regional cache/manifest indexes | Network | Core | ws-swarm::bloom availability summaries served via GetSummary and used to order fetches; no regional manifest indexes |
-| 40 | Multipath/connection-pool optimization | Network | Conditional | application-level pool: up to N QUIC connections per peer, grown only while the others are busy (`--connections-per-peer`); true QUIC multipath (several paths per connection) is not in quinn, and the throughput gain on lossy paths is unmeasured |
 | 48 | Local-model seeding credit | Network | Conditional | served bytes earn standing in ws-swarm::ledger |
 | 54 | Structured sparsity/pruning variants | Compression | Research | quantize --prune-2-4 (ws-quant::sparsity) writes a pruned model; no retraining, so quality usually drops a lot |
 | 58 | CXL or memory expansion tiers | Hardware | Conditional | ws-core::memtier: sysfs NUMA/CXL topology detection (tested on fabricated trees), --mem-policy local\|expansion\|interleave via set_mempolicy, doctor line; effect needs a multi-node machine and is awaiting hardware validation; no per-tensor placement |
 | 59 | GPU-side decompression/quant unpack | Kernel | Conditional | device kernels read Q8_0/Q4_0/16-bit, 2:4-sparse and two-bit ternary weights in packed form, so nothing is unpacked before the upload; entropy-coded data is still decoded on the CPU; WGSL run on a software device, CUDA/HIP source checked on the CPU |
 | 62 | Draft-pair residency and warm-state planning | Memory | Core | ws-workflow::residency weighs whole models with their drafts; warm GPU state is not part of it |
 | 75 | Workload-calibrated quantization | Quantization | Conditional | importance from activations: ws-quant::metrics |
-| 78 | Hardware-native W4A8/W4A16/FP8/FP4 dispatch | Kernel | Core | Q8_0 and Q4_0 weights run with int8 activations through AVX2, AVX-512 VNNI or AMX, picked at run time; FP8 is a KV format; FP4 and GPU-native FP8 are not built |
-| 81 | Residual/refinement bitplane artifacts | Moe | Research | the refinement is a quantized residual tensor fetched by itself (lever 80), not bit planes |
+| 78 | Hardware-native W4A8/W4A16/FP8/FP4 dispatch | Kernel | Core | Q8_0 and Q4_0 weights run with int8 activations through AVX2, AVX-512 VNNI or AMX, picked at run time; published FP8 and NVFP4 checkpoints stay in memory as they are (ws-quant::mini, four real ones agree with transformers to 0.00001); on a GPU they are widened first, its own FP8/FP4 units are not used |
+| 81 | Residual/refinement bitplane artifacts | Moe | Research | the refinement is a quantized residual tensor fetched by itself (lever 80); bit planes would hold the same values in the same space, so they are not built |
 | 84 | Expert-pack H2D ring buffers and asynchronous staging | Moe | Core | ws-gpu::native::ring: pinned staging ring with per-slot events; scheduling tested against a late-completion model, driver glue awaiting hardware validation; not yet wired to MoE expert packs |
 | 91 | MTP-native speculative method | Speculation | External | ws-runtime::mtp + Engine::generate_mtp + --mtp: drafts with the checkpoint's own MiMo-style head, greedy output identical to plain generation (tested on a random tiny head); never run on a real MiMo checkpoint, speed gain unmeasured, no serve/batching wiring |
 | 92 | DFlash/DFlash2 block-diffusion drafting | Speculation | External | ws-runtime::dflash + Engine::generate_dflash + --dflash: DFlash drafter (z-lab layout, read from the published source) with persistent context K/V; draft logits match an independent PyTorch re-implementation to 1.4e-6 of the logit spread over 4 rounds (published reference code not executed), greedy output equal to plain generation; never run with a real DFlash checkpoint and its target, speed unmeasured; DFlash2 and other block-diffusion variants not loaded |
 | 94 | DSpine / newer speculative method portfolio | Speculation | External | ws-spec::portfolio is method-agnostic |
 | 98 | CUDA graph / piecewise graph warm-up cache | Kernel | External | ws-gpu native: per-(matrix,batch) launch-graph capture behind WEIGHTSWARM_GPU_GRAPHS=1, off by default because unmeasured; compiled only, awaiting hardware validation; single-launch graphs, not whole-layer |
 | 99 | Runtime kernel auto-tuning and persisted dispatch | Kernel | Core | ws-foundry::search (CPU) + capsules persist the result |
-| 101 | Fused sampling/logits/grammar processing | Kernel | Conditional | ws-runtime::sampler + ws-runtime::json (JSON-constrained decoding, token filtering); not fused with the logits kernel |
+| 101 | Fused sampling/logits/grammar processing | Kernel | Conditional | ws-runtime::sampler + ws-runtime::json (JSON-constrained decoding, token filtering); a choice orders only the part of the vocabulary that top-k and top-p need (0.9 ms instead of 8 ms with 151,936 tokens and top-k 40); on a GPU all logits still come back to the CPU |
 | 105 | CPU matrix-engine-aware KV layout (TileKV class) | Kv | Conditional | ws-runtime::kv --kv tiled: keys in tiles scored eight positions per AVX2 pass (1.3-3x in isolation, 1.02-1.15x end to end here); no AMX path for the cache |
 | 116 | Hardware-supported structured sparsity (N:M/2:4) | Compression | Research | ws-quant::sparsity prunes 2:4; matrices with that pattern go to the device in a 22-byte block with their own kernels (WGSL, CUDA, HIP), half the multiplications; no use of the vendors' sparse tensor cores, no speed measured on hardware |
 
-## Implemented (92)
+## Implemented (93)
 
 | # | Lever | Layer | Research class | Where / what is missing |
 |---:|---|---|---|---|
@@ -73,6 +72,7 @@ machine; `docs/results/` holds the measurements that exist. *Partial* rows say i
 | 36 | Tensor/expert-aware chunk grouping | Network | Core | ws-core chunking at tensor boundaries + ws-moe::pack |
 | 37 | Topology/locality-aware peer selection | Network | Core | ws-net::peers::rank_near orders holders in ws-swarm::source by shared prefix, measured round trip and speed |
 | 38 | LAN shared cache | Network | Core | ws-swarm::lan + LAN source |
+| 40 | Multipath/connection-pool optimization | Network | Conditional | QUIC multipath in ws-net::node (`--max-paths`, `--also-at`; library noq, a fork of quinn): several paths per connection, silent ones closed, new ones looked for; connection pool (`--connections-per-peer`). Tested with two limited links between network namespaces, not on real lines |
 | 41 | Predictive next-model warming | Workflow | Core | ws-workflow::predict in ws-runtime::fleet: the model that usually comes next is loaded ahead when memory allows (--no-prewarm turns it off) |
 | 42 | Staged old-model/new-model handover | Workflow | Core | ws-workflow::handover drives every load and release in ws-runtime::fleet |
 | 43 | Model-family deltas | Compression | Conditional | ws-compress::planes::delta_compress + `weightswarm delta` |
@@ -92,7 +92,7 @@ machine; `docs/results/` holds the measurements that exist. *Partial* rows say i
 | 61 | Model metadata and tokenizer warm-up | Kernel | Core | tokenizer and metadata load in parallel with the weights (ws-runtime loader) |
 | 63 | Per-task adapter routing | Workflow | Core | ws-workflow::adapters in ws-runtime::fleet: serve --adapter-as NAME=ADAPTER, chosen by the request's model name |
 | 64 | Local energy/thermal-aware optimization | Orchestration | Core | --tune-threads energy chooses thread counts by joules per token (ws-runtime::pace, ws-infer::energy) and --max-temperature takes cores away while the processor is hot (ws-infer::thermal); both tested on fabricated sensor trees, as the development machine has neither counters nor sensors |
-| 65 | Automatic fallback to origin/local cache | Network | Core | ws-provider source chain |
+| 65 | Automatic fallback to origin/local cache | Network | Core | ws-swarm::sync: the network first, a model's place of origin only for what no node has |
 | 66 | KV-cache reuse across identical prefixes | Kv | External | ws-runtime::engine prefix reuse and the server's engine pool |
 | 67 | Quantized KV cache | Kv | External | ws-runtime::kv (Q8_0 KV cache with rollback) + ws-kv::quant planning |
 | 69 | Mid-session precision replacement | Quantization | Research | ws-runtime::precision: layers re-read in a better format and swapped atomically while serving (`--upgrade-precision`); embedding/output and MoE experts keep their load format; KV already cached keeps the old precision |

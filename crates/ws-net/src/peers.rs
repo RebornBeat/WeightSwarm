@@ -83,6 +83,15 @@ impl PeerBook {
         });
     }
 
+    /// The peer has not answered in the time it should have needed. It is asked last until it delivers something.
+    pub fn record_stall(&self, id: &NodeId) {
+        self.with(|m| {
+            if let Some(e) = m.get_mut(id) {
+                e.strikes += 1;
+            }
+        });
+    }
+
     pub fn touch(&self, id: NodeId, addr: SocketAddr) {
         self.with(|m| {
             Self::entry(m, id, addr).last_seen = Instant::now();

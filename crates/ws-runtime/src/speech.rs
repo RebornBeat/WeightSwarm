@@ -31,13 +31,21 @@ const LONGEST: usize = 86_400;
 pub struct Sound(pub Vec<f32>);
 
 impl Sound {
+    /// Reads a recording: WAV, or MP3, FLAC, Ogg Vorbis, AAC in M4A or MP4. Opus, which browsers record, is not among them.
+    pub fn from_bytes(b: &[u8]) -> Result<Sound> {
+        if b.len() >= 12 && &b[..4] == b"RIFF" {
+            return Sound::from_wav(b);
+        }
+        // a damaged file must not end the program that reads it
+        std::panic::catch_unwind(|| decode_other(b))
+            .unwrap_or_else(|_| Err(Error::Context("the sound file is damaged".into())))
+    }
+
     /// Reads a WAV file: 8 to 32-bit integer or float samples, any rate, channels averaged.
     pub fn from_wav(b: &[u8]) -> Result<Sound> {
         let bad = |m: &str| Error::Context(format!("the sound file: {m}"));
         if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-            return Err(bad(
-                "only WAV is read; convert others first (ffmpeg -i in.mp3 out.wav)",
-            ));
+            return Err(bad("it is not a WAV file"));
         }
         let word = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
         let (mut at, mut shape, mut data) = (12usize, None, None);
@@ -88,6 +96,72 @@ impl Sound {
     pub fn seconds(&self) -> f64 {
         self.0.len() as f64 / RATE as f64
     }
+}
+
+fn decode_other(b: &[u8]) -> Result<Sound> {
+    use symphonia::core::{audio::SampleBuffer, codecs::CODEC_TYPE_NULL, errors::Error as Se};
+    let bad = |m: String| Error::Context(format!("the sound file: {m}"));
+    let unknown = |e: Se| {
+        bad(format!(
+            "{e}. WAV, MP3, FLAC, Ogg Vorbis and AAC are read; convert others first (ffmpeg -i in.webm out.wav)"
+        ))
+    };
+    let source = symphonia::core::io::MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(b.to_vec())),
+        Default::default(),
+    );
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &Default::default(),
+            source,
+            &Default::default(),
+            &Default::default(),
+        )
+        .map_err(unknown)?
+        .format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| bad("it has no sound".into()))?
+        .clone();
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .map_err(unknown)?;
+    let (mut mono, mut rate) = (Vec::new(), 0usize);
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track.id {
+            continue;
+        }
+        let sound = match decoder.decode(&packet) {
+            Ok(s) => s,
+            // a damaged piece is left out
+            Err(Se::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let spec = *sound.spec();
+        let channels = spec.channels.count();
+        if channels == 0
+            || (rate != 0 && rate != spec.rate as usize)
+            || !(1000..=768_000).contains(&spec.rate)
+        {
+            return Err(bad("its channels or rate are out of range or change".into()));
+        }
+        rate = spec.rate as usize;
+        let mut all = SampleBuffer::<f32>::new(sound.capacity() as u64, spec);
+        all.copy_interleaved_ref(sound);
+        mono.extend(all.samples().chunks_exact(channels).map(|f| {
+            let v = f.iter().sum::<f32>() / channels as f32;
+            if v.is_finite() { v } else { 0.0 }
+        }));
+        if mono.len() / rate > LONGEST {
+            return Err(bad("it is longer than a day".into()));
+        }
+    }
+    if mono.is_empty() {
+        return Err(bad("nothing in it could be read".into()));
+    }
+    Ok(Sound(resample(&mono, rate, RATE)))
 }
 
 /// Windowed-sinc resampling: every output sample is a weighted sum of the inputs around it.

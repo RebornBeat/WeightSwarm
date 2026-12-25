@@ -22,11 +22,12 @@ tracing.workspace = true
 ws-core.workspace = true
 ws-erasure.workspace = true
 ws-net.workspace = true
+ws-provider.workspace = true
 ws-store.workspace = true
 ws-telemetry.workspace = true
 
 [dev-dependencies]
+ws-store = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-ws-provider.workspace = true
 ws-core = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

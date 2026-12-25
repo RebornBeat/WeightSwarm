@@ -18,7 +18,7 @@ import re
 import sys
 
 DOCS = {
-    "README": "README.md",
+    "README": "docs/DESIGN.md",
     "Review": "WeightSwarm_Full_Optimization_Review.md",
     "Inference": "inference/README.md",
 }

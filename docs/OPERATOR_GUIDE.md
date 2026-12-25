@@ -16,14 +16,14 @@ orphans and evicts unpinned objects over the budget; `pin`/`unpin` protect model
 
 - UDP/QUIC. Open the listen port; one node id per `--home` (the identity key lives there — back it up or
   the node id changes).
-- `--seed` bootstraps the DHT; repeatable. `--lan` also finds peers on the local network.
+- `--seed` bootstraps the DHT; repeatable. Without it the node asks those in `settings --seed`, else those the program comes with (`crates/ws-cli/seeds.txt`, empty until the first release); `--seed none` asks nobody. `--lan` also finds peers on the local network.
 - `--upload-limit` caps what this node serves per second; the reciprocity ledger decides who is served first.
 - `--trust <hex public key>` (repeatable): only erasure plans signed by these keys are accepted. Without any,
   plans from anyone are accepted — suitable for private swarms only.
 - Every chunk received is hash-verified before it is stored or forwarded; a peer that serves bad data is
   penalized, never believed.
 - Every request handler is rate-limited per peer (a token bucket: 500 tokens/s, burst 1000; pings cost 1,
-  chunk reads 1, document reads and challenges 5). A peer over its limit gets `Busy` with a retry hint; other
+  chunk reads, announcements and lookups 1, document reads and challenges 5). A peer over its limit gets `Busy` with a retry hint; other
   peers are unaffected. The node remembers the peers it has seen in `<home>/routing.bin` and re-pings them
   on restart, so it can rejoin without its seeds (a missing or damaged file is ignored).
 - `--metrics-addr 127.0.0.1:9477` serves Prometheus text at `GET /metrics` (routing-table size, provider records,
@@ -34,6 +34,16 @@ orphans and evicts unpinned objects over the budget; `pin`/`unpin` protect model
   localhost or a private interface.
 - Upkeep: every `--upkeep-minutes` (default 10; 0 turns it off) the node audits part of the objects it knows, rebuilds lost fragments up to
   `--repair-margin` percent beyond what decoding needs, asks holders to prove what they announced, and copies what is in demand.
+- **Keeping models complete** ([SOURCES.md](SOURCES.md)). Every `--rescue-minutes` (default 60) the node checks part of its store, repairs what is damaged or missing (from other nodes; from the model's place of
+  origin only what no node has), and holds models the network has too few copies of, in at most `--rescue 20GB` (the default; 0 holds nothing), leaving `--rescue-keep-free 20GB` of the disk free and aiming at `--rescue-copies 3`.
+  Held models are listed in `<home>/holds.json`. `weightswarm rescue --budget 100GB --seed <peer> --dry-run` shows how the network's models stand and what this machine would take.
+- **Torrents are on by default.** Models that are in a Pirate Face torrent are given to its peers, and what the network does not need of `--rescue` goes to files that site asks for. **Peers and trackers see this
+  machine's address**, and the node says so when it starts. `settings --torrents off` turns it off for good, `--no-bt` for one run, `--bt-upload-limit 2MB` slows it.
+- `settings --hold SIZE` changes the 20 GB for good. Settings are in `<home>/settings.json`; a flag wins over them.
+- **Registered files** (`register`) are looked at every `--heartbeat-minutes` (default 5). `<home>/heartbeat.json` has the last result of each.
+- **Gateway** (`--gateway 127.0.0.1:7448`): other programs ask this node as if it were Hugging Face or an Ollama registry ([INTEGRATIONS.md](INTEGRATIONS.md)). It brings in whatever they ask for, has no login and refuses web
+  pages and public host names. Keep it on this machine or a network you trust.
+- Statements about where models come from are kept for others in `<home>/shelf`, at most 50,000 keys. `<home>/sources.json` lists the keys this node believes and extra servers it may read from.
 - `--share-measurements` (off by default) sends, every six hours, this machine's median decode speed and time to first token per stored model
   with the kind of hardware, and how often each expert of its mixture models was used. Prompts, texts, file names and addresses are
   never part of it. An aggregating node sees one vote per node under a pseudonym and publishes only medians of at least five.
@@ -43,9 +53,20 @@ orphans and evicts unpinned objects over the budget; `pin`/`unpin` protect model
   ledger and routing table are flushed, and `serve` stops accepting and lets in-flight requests finish.
 - `packaging/weightswarm-node.service` and `weightswarm-serve.service` are hardened systemd units.
 
+### A seed node
+
+New installations need a node they can ask first. Such a node needs a public address with UDP 7447 open, an address that does not change (a DNS name is best) and little else: 1 GB of memory and a small disk are enough with
+`--rescue 0`.
+
+    weightswarm --home /var/lib/weightswarm node --listen 0.0.0.0:7447 --rescue 0 --no-bt --metrics-addr 127.0.0.1:9477
+
+Its first line is `listening <node-id>@<address>`. What others need is `<node-id>@seed1.example.org:7447`. **Back up `node.key`** in the home folder: with another key the node is another node, and the line that everybody has
+no longer works. Three seeds with different providers are a sensible minimum. The project's own go into `crates/ws-cli/seeds.txt` before a release is built.
+
 ## Publishing and pulling
 
     weightswarm publish <ref> --seed <peer> --k 4 --n 8 --replication 2 --sign key.json
+    weightswarm pull hf:org/name --seed <peer>          # by the name at its place of origin: network first
     weightswarm pull <root-hex> --seed <peer> --trust <pubkey> --threshold 1 [--plan] [--manifest-only]
 
 `publish` refuses a model whose manifest does not name a licence known to allow redistribution, unless you add `--i-have-the-rights`. `--tier a|b|c`

@@ -41,6 +41,10 @@ pub trait ObjectSource: Send + Sync {
     /// Cheap, non-blocking hint that the object is likely available here.
     fn contains(&self, id: &ObjectId) -> bool;
     async fn fetch(&self, id: &ObjectId, len: u32) -> Result<Option<Bytes>>;
+    /// Whether it was fetched already, together with something else, and only has to be handed over.
+    fn at_hand(&self, _id: &ObjectId) -> bool {
+        false
+    }
     /// The chunk in place inside a file mapping, for sources that are local files. Unverified.
     fn map_chunk(&self, _id: &ObjectId) -> Option<MappedChunk> {
         None

@@ -91,6 +91,8 @@ pub enum Matrix {
         data: ws_quant::blob::Halves,
         brain: bool,
     },
+    /// 8- or 4-bit floats with block scales, kept as published.
+    Mini(Box<ws_quant::mini::MiniMatrix>),
     /// A base matrix with a LoRA update applied alongside it.
     Adapted {
         base: Box<Matrix>,
@@ -211,6 +213,7 @@ impl Matrix {
             Matrix::Packed(p) => p.rows,
             Matrix::K(k) => k.rows,
             Matrix::Bits(b) => b.rows,
+            Matrix::Mini(m) => m.rows,
             Matrix::Half { rows, .. } => *rows,
             Matrix::Adapted { base, .. } => base.rows(),
             Matrix::Gpu { gpu, .. } => gpu.rows(),
@@ -228,6 +231,7 @@ impl Matrix {
             Matrix::Packed(p) => p.cols,
             Matrix::K(k) => k.cols,
             Matrix::Bits(b) => b.cols,
+            Matrix::Mini(m) => m.cols,
             Matrix::Half { cols, .. } => *cols,
             Matrix::Adapted { base, .. } => base.cols(),
             Matrix::Gpu { gpu, .. } => gpu.cols(),
@@ -253,6 +257,7 @@ impl Matrix {
             Matrix::Packed(p) => p.bytes(),
             Matrix::K(k) => k.data.len(),
             Matrix::Bits(b) => b.bytes(),
+            Matrix::Mini(m) => m.bytes(),
             Matrix::Half { data, .. } => data.len() * 2,
             Matrix::Adapted { base, lora } => base.bytes() + lora.bytes(),
             Matrix::Gpu { cpu, .. } => cpu.bytes(),
@@ -285,6 +290,7 @@ impl Matrix {
             }
             Matrix::K(k) => k.dequantize_row(i, out),
             Matrix::Bits(b) => b.row(i, out),
+            Matrix::Mini(m) => m.row(i, out),
             Matrix::Half {
                 cols, data, brain, ..
             } => out
@@ -410,6 +416,7 @@ impl Matrix {
             }
             Matrix::K(k) => k.matmul_rows(x, 1, first, out.len(), out),
             Matrix::Bits(b) => b.matmul_rows(x, 1, first, out.len(), out),
+            Matrix::Mini(m) => m.matmul_rows(x, 1, first, out.len(), out),
             Matrix::Gpu { cpu, .. } => cpu.rows_into(x, first, out),
             Matrix::Of(..) => unreachable!("a shared matrix names one its layer has"),
             Matrix::Adapted { base, lora } => {
@@ -457,6 +464,7 @@ impl Matrix {
             }
             Matrix::K(k) => k.matmul_rows(xs, batch, first, n, out),
             Matrix::Bits(b) => b.matmul_rows(xs, batch, first, n, out),
+            Matrix::Mini(m) => m.matmul_rows(xs, batch, first, n, out),
             Matrix::Gpu { cpu, .. } => cpu.matmul_rows(xs, batch, first, n, out),
             Matrix::Of(..) => unreachable!("a shared matrix names one its layer has"),
             Matrix::Adapted { base, lora } => {

@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
+futures.workspace = true
+sha2 = "0.10"
 clap.workspace = true
 hex.workspace = true
 serde.workspace = true
@@ -21,6 +23,7 @@ tracing-subscriber.workspace = true
 ws-core.workspace = true
 ws-provider.workspace = true
 ws-store.workspace = true
+ws-hub.workspace = true
 ureq = "2"
 ws-net.workspace = true
 ws-erasure.workspace = true
@@ -39,6 +42,7 @@ ws-mount.workspace = true
 ws-bench.workspace = true
 
 [dev-dependencies]
+sha2 = "0.10"
 ws-store = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 ws-core = { workspace = true, features = ["testing"] }

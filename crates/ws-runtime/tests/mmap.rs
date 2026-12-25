@@ -44,6 +44,7 @@ fn linked(dir: &Path, mmap: bool) -> WeightProvider {
                 path: f.rel.clone(),
                 size: f.size,
                 mtime_ns: f.mtime_ns,
+                at: None,
             })
             .collect(),
     };
@@ -196,6 +197,7 @@ fn linked_with_manifest_of(p: &WeightProvider, dir: &Path) -> WeightProvider {
             path: "model.safetensors".into(),
             size: meta.len(),
             mtime_ns: ws_core::builder::mtime_ns(&meta),
+            at: None,
         }],
     };
     let index = Arc::new(LinkIndex::new());

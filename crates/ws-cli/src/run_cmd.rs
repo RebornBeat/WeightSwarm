@@ -673,20 +673,7 @@ async fn mamba_load(
         .map_err(err)?,
     };
     let cfg = ws_runtime::mamba::MambaConfig::from_hf_json(&text).map_err(err)?;
-    let quantize = match a.quantize.as_deref() {
-        None | Some("none") => None,
-        Some(s) => Some(
-            Format::parse(s).ok_or_else(|| err(format!("unknown quantization format '{s}'")))?,
-        ),
-    };
-    let opts = LoadOptions {
-        prepack: false,
-        quantize,
-        threads: a
-            .threads
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
-        adapter: None,
-    };
+    let opts = load_options(a)?;
     let m = ws_runtime::loader::load_mamba(provider, &cfg, &opts)
         .await
         .map_err(err)?;
@@ -1439,21 +1426,7 @@ async fn build_draft(
             "choose one of --medusa, --mtp, --eagle, --dflash, --draft-model, --early-exit",
         ));
     }
-    let quantize = match a.load.quantize.as_deref() {
-        None | Some("none") => None,
-        Some(s) => Some(
-            Format::parse(s).ok_or_else(|| err(format!("unknown quantization format '{s}'")))?,
-        ),
-    };
-    let opts = LoadOptions {
-        prepack: false,
-        quantize,
-        threads: a
-            .load
-            .threads
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
-        adapter: None,
-    };
+    let opts = load_options(&a.load)?;
     let gamma = MTP.get().map_or(3, |(_, g)| *g).max(1);
     if let Some((heads, g)) = medusa {
         println!(
@@ -1668,6 +1641,9 @@ pub async fn serve(
     let slo = a.serving.slo()?;
     let listener = tokio::net::TcpListener::bind(&a.addr).await?;
     let addr = listener.local_addr()?;
+    if ws_runtime::speech::is_speech(provider) {
+        return serve_speech(store, provider, reference, a, listener).await;
+    }
     if ws_runtime::loader::is_mamba(provider) || ws_runtime::encoder::is_encoder(provider) {
         return serve_other(store, provider, reference, a, listener).await;
     }
@@ -1709,7 +1685,7 @@ pub async fn serve(
     }
     let listening = || {
         println!(
-            "listening   http://{addr}  (POST /v1/chat/completions, /v1/completions, /v1/embeddings; GET /v1/models, /health, /metrics)"
+            "listening   http://{addr}  (POST /v1/chat/completions, /v1/completions, /v1/embeddings, and Ollama's /api/chat, /api/generate, /api/embed; GET /v1/models, /health, /metrics)"
         )
     };
     let name = cfg.model_name.clone();
@@ -1732,6 +1708,61 @@ pub async fn serve(
         listening();
         ws_runtime::fleet::serve(listener, fleet, shutdown_signal()).await;
     }
+    println!("stopped");
+    Ok(())
+}
+
+fn load_options(a: &LoadArgs) -> Result<LoadOptions> {
+    let quantize = match a.quantize.as_deref() {
+        None | Some("none") => None,
+        Some(s) => Some(
+            Format::parse(s).ok_or_else(|| err(format!("unknown quantization format '{s}'")))?,
+        ),
+    };
+    Ok(LoadOptions {
+        prepack: false,
+        quantize,
+        threads: a
+            .threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        adapter: None,
+    })
+}
+
+/// Serves a Whisper model.
+async fn serve_speech(
+    store: &ws_store::ObjectStore,
+    provider: &WeightProvider,
+    reference: &str,
+    a: ServeArgs,
+    listener: tokio::net::TcpListener,
+) -> Result<()> {
+    use ws_runtime::speech_server::{SpeechServer, SpeechServerConfig, serve};
+    let addr = listener.local_addr()?;
+    if a.api_key.is_none() && !addr.ip().is_loopback() {
+        eprintln!(
+            "warning: listening on a non-loopback address without --api-key; anyone who can reach it can use the model"
+        );
+    }
+    let model = ws_runtime::speech::load_speech(provider, &load_options(&a.load)?)
+        .await
+        .map_err(err)?;
+    let server = SpeechServer::new(
+        Arc::new(model),
+        SpeechServerConfig {
+            model_name: a.name.clone().unwrap_or_else(|| reference.to_string()),
+            api_key: a.api_key.clone(),
+            ..Default::default()
+        },
+    );
+    let watched = server.clone();
+    let _mark = ws_store::activity::InferenceMark::while_busy(store.root(), move || {
+        watched.in_flight() > 0
+    });
+    println!(
+        "listening   http://{addr}  (POST /v1/audio/transcriptions, /v1/audio/translations; GET /v1/models, /health)"
+    );
+    serve(listener, server, shutdown_signal()).await;
     println!("stopped");
     Ok(())
 }

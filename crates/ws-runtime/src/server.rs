@@ -143,7 +143,7 @@ enum Backend {
 pub struct Server {
     backend: Backend,
     tokenizer: Arc<Tokenizer>,
-    cfg: ServerConfig,
+    pub(crate) cfg: ServerConfig,
     /// Exposed so embedders (and tests) can reserve capacity.
     pub slots: Arc<Semaphore>,
     pool: Mutex<Vec<Engine>>,
@@ -165,10 +165,29 @@ pub(crate) struct Req {
     pub(crate) body: Vec<u8>,
 }
 
+impl Req {
+    /// A header by its lower-case name, or nothing.
+    pub(crate) fn header(&self, name: &str) -> &str {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or("", |(_, v)| v.as_str())
+    }
+}
+
 pub(crate) struct ApiError {
     status: u16,
     kind: &'static str,
     message: String,
+    /// The error is a text by itself, as Ollama's clients expect.
+    plain: bool,
+}
+
+impl ApiError {
+    pub(crate) fn plain(mut self) -> ApiError {
+        self.plain = true;
+        self
+    }
 }
 
 pub(crate) fn api_err(status: u16, kind: &'static str, message: impl Into<String>) -> ApiError {
@@ -176,6 +195,7 @@ pub(crate) fn api_err(status: u16, kind: &'static str, message: impl Into<String
         status,
         kind,
         message: message.into(),
+        plain: false,
     }
 }
 
@@ -184,6 +204,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -199,9 +220,57 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Checks the bearer key, when one is configured.
-pub(crate) fn authorize(req: &Req, key: Option<&str>) -> std::result::Result<(), ApiError> {
-    let Some(key) = key else { return Ok(()) };
+/// A page in the user's browser can have its own name point at this machine and then ask as if it were a program here. Its requests
+/// carry that name, so a name of the public kind is not answered when nothing but being on this machine protects the server.
+pub fn is_public_name(host: &str) -> bool {
+    let name = if host.starts_with('[') {
+        return false; // an IPv6 address
+    } else {
+        host.split(':')
+            .next()
+            .unwrap_or(host)
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    name.contains('.')
+        && name.parse::<std::net::Ipv4Addr>().is_err()
+        && ![".localhost", ".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|s| name.ends_with(s))
+}
+
+/// Checks the bearer key, when one is configured, and without one that the asker means this machine.
+pub(crate) fn authorize(
+    req: &Req,
+    key: Option<&str>,
+    stream: &TcpStream,
+) -> std::result::Result<(), ApiError> {
+    let Some(key) = key else {
+        let host = req.header("host");
+        let here = stream.local_addr().is_ok_and(|a| a.ip().is_loopback());
+        // and a page on another site can send a form to this address; no answer reaches it, but the work would be done
+        let origin = req.header("origin");
+        let page = origin == "null" || is_public_name(origin.split("://").nth(1).unwrap_or(""));
+        if here && page {
+            return Err(api_err(
+                403,
+                "authentication_error",
+                format!(
+                    "this server has no API key and does not answer web pages from elsewhere ({origin}); start it with --api-key"
+                ),
+            ));
+        }
+        if here && is_public_name(host) {
+            return Err(api_err(
+                403,
+                "authentication_error",
+                format!(
+                    "this server has no API key and answers only to this machine's own names, not to {host}; start it with --api-key"
+                ),
+            ));
+        }
+        return Ok(());
+    };
     let given = req
         .headers
         .iter()
@@ -228,13 +297,13 @@ pub(crate) struct Answer {
 }
 
 /// A request that passed validation and is generating.
-struct Started {
-    rx: mpsc::Receiver<Event>,
+pub(crate) struct Started {
+    pub(crate) rx: mpsc::Receiver<Event>,
     id: u64,
     created: u64,
     streaming: bool,
     include_usage: bool,
-    t0: std::time::Instant,
+    pub(crate) t0: std::time::Instant,
     /// What [`Server::compacted`] did, for the answer to say.
     compacted: Option<Value>,
 }
@@ -358,7 +427,19 @@ fn parse_params(
 ) -> std::result::Result<Params, ApiError> {
     let bad = |m: &str| Err(api_err(400, "invalid_request_error", m));
     let num = |k: &str| v.get(k).filter(|x| !x.is_null());
-    let max_tokens = match num("max_tokens") {
+    // better said than left out: the program would wait for a call that never comes
+    if v.get("tools")
+        .and_then(|t| t.as_array())
+        .is_some_and(|t| !t.is_empty())
+        && v.get("tool_choice").and_then(|c| c.as_str()) != Some("none")
+    {
+        return Err(api_err(
+            400,
+            "invalid_request_error",
+            "this server does not support tools",
+        ));
+    }
+    let max_tokens = match num("max_tokens").or(num("max_completion_tokens")) {
         None => default_max.min(cap),
         Some(x) => match x.as_u64() {
             Some(n) if n >= 1 => (n as usize).min(cap),
@@ -456,7 +537,7 @@ fn parse_params(
     })
 }
 
-enum Event {
+pub(crate) enum Event {
     Text(String),
     Done {
         finish: &'static str,
@@ -538,7 +619,7 @@ impl Server {
     }
 
     /// Records the latency of one finished request: time to first text, mean time per later token, and the whole request.
-    fn record_latency(
+    pub(crate) fn record_latency(
         &self,
         started: std::time::Instant,
         first_text: Option<std::time::Instant>,
@@ -900,7 +981,7 @@ impl Server {
     }
 
     /// `POST /v1/embeddings`.
-    async fn embed(self: &Arc<Self>, v: &Value) -> std::result::Result<Value, ApiError> {
+    pub(crate) async fn embed(self: &Arc<Self>, v: &Value) -> std::result::Result<Value, ApiError> {
         use crate::encoder::{Pooling, finish};
         let bad = |m: String| api_err(400, "invalid_request_error", m);
         enum Item {
@@ -1412,7 +1493,7 @@ impl Server {
     }
 
     /// [`begin`](Self::begin), after making room in a chat that is too long.
-    async fn begin_fitting(
+    pub(crate) async fn begin_fitting(
         self: &Arc<Self>,
         chat: bool,
         v: &Value,
@@ -1574,7 +1655,7 @@ impl Server {
     }
 
     /// The longest context; a recurrent model has no limit of its own.
-    fn max_seq(&self) -> usize {
+    pub(crate) fn max_seq(&self) -> usize {
         match &self.backend {
             Backend::Attention(m) => m.cfg.max_seq,
             Backend::Recurrent(_) => 1 << 20,
@@ -1589,7 +1670,11 @@ impl Server {
     ) -> std::result::Result<(), ApiError> {
         let path = req.path.split('?').next().unwrap_or("");
         if path != "/health" {
-            authorize(&req, self.cfg.api_key.as_deref())?;
+            authorize(&req, self.cfg.api_key.as_deref(), stream)?;
+        }
+        if crate::ollama::is_path(path) {
+            let r = self.ollama(&req.method, path, &req.body, stream).await;
+            return r.map_err(ApiError::plain);
         }
         match (req.method.as_str(), path) {
             ("GET", "/health") => {
@@ -1946,7 +2031,12 @@ pub(crate) async fn write_json(s: &mut TcpStream, status: u16, v: &Value) {
 }
 
 pub(crate) async fn write_error(s: &mut TcpStream, e: ApiError) {
-    let body = json!({"error": {"message": e.message, "type": e.kind}}).to_string();
+    let body = if e.plain {
+        json!({ "error": e.message })
+    } else {
+        json!({"error": {"message": e.message, "type": e.kind}})
+    }
+    .to_string();
     let mut extra: Vec<(&str, String)> = vec![
         ("content-type", "application/json".into()),
         ("content-length", body.len().to_string()),

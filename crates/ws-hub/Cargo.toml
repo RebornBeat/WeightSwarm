@@ -1,0 +1,28 @@
+[package]
+name = "ws-hub"
+description = "The places models come from: Hugging Face, ModelScope, Pirate Face, torrents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+hex.workspace = true
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing.workspace = true
+ws-core.workspace = true
+ws-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ws-core = { workspace = true, features = ["testing"] }
+ws-store = { workspace = true, features = ["testing"] }
+
+# faster on processors without SHA instructions; the assembly does not build for Windows
+[target.'cfg(not(windows))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

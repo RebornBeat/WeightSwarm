@@ -6,6 +6,15 @@ use half::{bf16, f16};
 /// ragged lengths.
 pub fn decode_float(dtype: &str, bytes: &[u8]) -> Option<Vec<f32>> {
     Some(match dtype.to_ascii_uppercase().as_str() {
+        crate::mini::DTYPE => {
+            let m =
+                crate::mini::MiniMatrix::from_bytes(&crate::blob::Blob::from_vec(bytes.to_vec()))?;
+            let mut out = vec![0.0; m.rows * m.cols];
+            out.chunks_exact_mut(m.cols.max(1))
+                .enumerate()
+                .for_each(|(i, r)| m.row(i, r));
+            out
+        }
         "F32" => {
             if !bytes.len().is_multiple_of(4) {
                 return None;

@@ -1478,7 +1478,10 @@ impl Config {
             .and_then(|s| s.ok())
             .ok_or_else(|| Error::MissingTensor(names.embed.into()))?;
         let layers = (0..)
-            .take_while(|i| manifest.tensor(&names.layer(*i, names.q)).is_some())
+            .take_while(|i| {
+                let n = names.layer(*i, names.q);
+                manifest.tensor(&n).is_some() || manifest.tensor(&format!("{n}_packed")).is_some()
+            })
             .count();
         let params = &manifest.architecture.parameters;
         let param = |k: &str| params.get(k).and_then(|s| s.parse::<f64>().ok());

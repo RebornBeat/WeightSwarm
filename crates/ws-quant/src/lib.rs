@@ -18,6 +18,7 @@ pub mod iq_tables;
 pub mod kquants;
 pub mod lowrank;
 pub mod metrics;
+pub mod mini;
 pub mod pipeline;
 pub mod prepack;
 pub mod simd;

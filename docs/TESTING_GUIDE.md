@@ -122,9 +122,28 @@ Follow [`OPERATOR_GUIDE.md`](OPERATOR_GUIDE.md) to run a node and publish a mode
 the store warm. Send the node log (`-v`), the Prometheus metrics (`--metrics-addr`) from before and after, and your region/ISP type
 (no addresses; they are removed anyway).
 
+To test routers and several links on one Linux machine (needs root, iproute2, nft), and a swarm with hostile peers:
+
+    cargo build --release -p ws-net --example lab && sudo python3 scripts/net_lab.py
+    cargo run --release -p ws-swarm --example swarm_lab -- --nodes 300 --hostile 20
+
+To test sources: the first needs a model folder from Hugging Face, the second `pip install libtorrent`; both use this machine only.
+
+    cargo build --release -p ws-cli
+    python3 scripts/sources_lab.py target/release/weightswarm /path/to/model_dir
+    python3 scripts/bt_interop.py target/release/weightswarm
+
+**What we need most from you:** Pirate Face with real BitTorrent peers, which our machine cannot reach. Run `weightswarm --home /tmp/t source import pf:HuggingFaceTB/SmolLM2-135M-Instruct --bt-dht` and send the lines
+"from peers" and "from web". Then two people on different networks: one runs `node`, the other `pull hf:org/name --seed ...`; send the line starting with "from".
+
+Options for real networks: `--max-paths N` (1 turns multipath off) and `--also-at ADDRESS` for a forwarded port.
+
+**Other programs:** `python3 scripts/integrations_lab.py target/release/weightswarm --more --speech` tries every installed one through the gateway. The "Not run" rows of [INTEGRATIONS.md](INTEGRATIONS.md) are the ones we
+want to hear about; there is an issue form for them.
+
 ### 2.9 You already have a large local model library (§21.8)
 This is the case WeightSwarm most wants to be right about: **no duplicate copy, nothing re-downloaded, your files left alone.**
-1. `weightswarm import /path/to/your/model.gguf --name mine` (it links your file; `weightswarm status` shows the store did not grow).
+1. `weightswarm register --scan --dry-run` lists what it finds in other programs; `weightswarm register /path/to/your/model.gguf` takes one file (`weightswarm status` shows the store did not grow).
 2. `scripts/tester.sh --gguf /path/to/your/model.gguf`.
 3. Tell us how many models you have, their total size, and what `weightswarm status` says about shared chunks between fine-tunes.
 

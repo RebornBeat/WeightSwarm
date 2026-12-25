@@ -148,6 +148,21 @@ pub enum Request {
     GetUsage {
         model: ObjectId,
     },
+    /// Where else can you be reached? For further paths of the same connection.
+    Addresses,
+    /// What is known about a package, a place or a file: signed statements (JSON).
+    GetStatements {
+        key: ObjectId,
+    },
+    /// Keep these signed statements (JSON) under `key`.
+    PutStatements {
+        key: ObjectId,
+        body: Vec<u8>,
+    },
+    /// Which packages do you keep statements about? A part of them, from `after` on.
+    GetCatalogue {
+        after: ObjectId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,6 +201,9 @@ pub enum Response {
     Error(String),
     /// Reporters and typical use; `None` when too few reported.
     Usage(Option<(u32, Vec<Vec<u16>>)>),
+    Addresses(Vec<SocketAddr>),
+    Statements(Vec<u8>),
+    Catalogue(Vec<ObjectId>),
 }
 
 pub fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {

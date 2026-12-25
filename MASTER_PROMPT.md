@@ -55,7 +55,8 @@ unless noted.
 | `MASTER_PROMPT.md` | this file | operating rules and workflow |
 | `CHECKLIST.md` | **the ledger**: verified results, findings, what is done by roadmap phase, **what is left and what is known about each remaining item**, decisions pending, honest limits | start here to pick work; update it whenever status changes |
 | `IMPLEMENTATION.md` | crate map, CLI usage, design rules the code enforces, what is/isn't built, verification recipes | the user/operator view of the code; keep it truthful |
-| `README.md` | *WeightSwarm — Full Technical Documentation v2.2*: vision, scope, storage/network/compression design, reciprocity, bootstrap, client design, interop, risks | the system specification; resolve design questions here first |
+| `README.md` | the front page for new users | keep it short, and true |
+| `docs/DESIGN.md` | *WeightSwarm — Full Technical Documentation v2.2* (was `README.md` until 2026-12-25; "README §x" in the checklist means this file): vision, scope, storage/network/compression design, reciprocity, bootstrap, client design, interop, risks | the system specification; resolve design questions here first |
 | `inference/README.md` | *Inference Layer v1.1*: the runtime-side half — speedup engines E1–E3/W1–W3, tiers, integration modes, C ABI, session orchestration, telemetry/privacy, targets, honest limits | spec for everything in `ws-infer`, `ws-runtime`, `ws-ffi` |
 | `WeightSwarm_Full_Optimization_Review.md` | the research: the 120-lever matrix, revisions 1–4, interactions, evidence | the *candidate space*; do not build levers blindly — build vertical slices, measure, keep what wins. `weightswarm levers` is the live status of each lever |
 | `Roadmap.md` | dependency-ordered phases 0–18, invariants (§0.2), exit criteria, evidence gates (Part X), risks | decides **order** and **done-ness**; each phase's exit criteria are acceptance tests |

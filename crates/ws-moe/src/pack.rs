@@ -16,7 +16,6 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -324,7 +323,7 @@ impl PackReader {
             )));
         }
         let dst = &mut buf.as_mut_slice()[..e.padded_len as usize];
-        self.file.read_exact_at(dst, e.offset)?;
+        read_exact_at(&self.file, dst, e.offset)?;
         let payload = &buf.as_slice()[..e.len as usize];
         if ObjectId::of(payload) != e.digest {
             return Err(Error::Integrity {
@@ -359,7 +358,37 @@ impl PackReader {
     }
 }
 
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buf, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buf, offset);
+}
+
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match read_at(file, buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Only Linux has reads past the page cache in this form.
+#[cfg(not(target_os = "linux"))]
+fn open_direct(_: &Path) -> Option<File> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn open_direct(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECT)
@@ -367,7 +396,7 @@ fn open_direct(path: &Path) -> Option<File> {
         .ok()?;
     // Some filesystems accept the flag but fail the first aligned read.
     let mut probe = AlignedBuf::new(DEFAULT_ALIGN as usize, DEFAULT_ALIGN as usize);
-    match f.read_at(&mut probe.as_mut_slice()[..DEFAULT_ALIGN as usize], 0) {
+    match read_at(&f, &mut probe.as_mut_slice()[..DEFAULT_ALIGN as usize], 0) {
         Ok(_) => Some(f),
         Err(_) => None,
     }
@@ -377,7 +406,7 @@ fn open_direct(path: &Path) -> Option<File> {
 /// when the handle is O_DIRECT (which requires alignment).
 fn read_at_unaligned(file: &File, buf: &mut [u8], offset: u64, mode: ReadMode) -> Result<()> {
     match mode {
-        ReadMode::Buffered => Ok(file.read_exact_at(buf, offset)?),
+        ReadMode::Buffered => Ok(read_exact_at(file, buf, offset)?),
         ReadMode::Direct => {
             let a = DEFAULT_ALIGN;
             let start = offset / a * a;
@@ -388,7 +417,8 @@ fn read_at_unaligned(file: &File, buf: &mut [u8], offset: u64, mode: ReadMode) -
             // a direct read at EOF may return short; only the covered range matters
             let mut got = 0;
             while got < want {
-                let n = file.read_at(
+                let n = read_at(
+                    file,
                     &mut tmp.as_mut_slice()[got..(end - start) as usize],
                     start + got as u64,
                 )?;

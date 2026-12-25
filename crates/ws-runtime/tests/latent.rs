@@ -117,6 +117,7 @@ fn provider(dir: &std::path::Path) -> (tempfile::TempDir, WeightProvider) {
             path: f.rel.clone(),
             size: f.size,
             mtime_ns: f.mtime_ns,
+            at: None,
         })
         .collect();
     store
@@ -310,41 +311,5 @@ fn impossible_loops_and_scorers_are_refused() {
         assert!(json.contains(a), "{a}");
         let c = Config::from_hf_json(&json.replace(a, b)).and_then(|c| c.validate());
         assert!(c.is_err(), "{b}");
-    }
-}
-
-#[test]
-fn eight_bit_floats_decode_exactly_with_power_of_two_scales() {
-    use ws_runtime::loader::decode_fp8;
-    // 1.0, -1.5, the smallest and the largest value
-    let row = [0x38u8, 0xBC, 0x01, 0x7E];
-    let values: Vec<u8> = row.iter().chain(&row).copied().collect();
-    let out = decode_fp8(&[2, 4], &values, "U8", &[2, 2], &[127, 128, 120, 7]).unwrap();
-    let got: Vec<f32> = out
-        .chunks_exact(2)
-        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
-        .collect();
-    let small = 2f32.powi(-9);
-    let tiny = 2f32.powi(-120);
-    let want = [
-        1.0,
-        -1.5,
-        2.0 * small,
-        896.0,
-        1.0 / 128.0,
-        -1.5 / 128.0,
-        small * tiny,
-        448.0 * tiny,
-    ];
-    assert_eq!(got, want);
-    // one float scale over a 2 × 4 block
-    let s = 0.5f32.to_le_bytes();
-    assert!(decode_fp8(&[2, 4], &values, "F32", &[1, 1], &s).is_some());
-    for (shape, dtype, scales) in [
-        ([2u64, 3], "U8", vec![127u8; 4]), // does not match the bytes
-        ([2, 4], "U8", vec![127; 3]),
-        ([2, 4], "U8", vec![255; 4]), // not a number
-    ] {
-        assert!(decode_fp8(&shape, &values, dtype, &[2, 2], &scales).is_none());
     }
 }

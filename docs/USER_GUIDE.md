@@ -18,16 +18,39 @@ From local files (the store *links* to your files and copies nothing unless you 
     weightswarm import ./Qwen2.5-0.5B --name qwen
     weightswarm import ./model.Q4_K_M.gguf --name gemma-q4
 
-From a Hugging Face repository without keeping a local copy (disks too small for the model):
+From the network, by the name a model has at Hugging Face, ModelScope or Pirate Face:
 
-    HF_TOKEN=...  weightswarm import-hf Qwen/Qwen2.5-0.5B --include '*.safetensors' --include '*.json'
+    weightswarm pull hf:Qwen/Qwen2.5-0.5B --seed <node-id>@host:7447      # --seed only the first time
+    weightswarm pull pf:HuggingFaceTB/SmolLM2-135M-Instruct
+    weightswarm source find hf:Qwen/Qwen2.5-0.5B                          # only look
+
+The data comes from other nodes. If nobody has the model yet, it is read from that place once, and from then on others get it from you. Every file is compared with the hashes the place publishes. For
+models that need an account set `HF_TOKEN`; only the variable's name is stored, and the token goes to that site alone. [SOURCES.md](SOURCES.md) explains the whole of it.
+
+Without a network, straight from the place:
+
+    weightswarm source import hf:Qwen/Qwen2.5-0.5B
+    weightswarm source import hf:unsloth/some-GGUF --include '*Q4_K_M*'
     weightswarm import-url weights=https://host/model.gguf tokenizer.json=https://host/tokenizer.json --name m
 
-The file is streamed once to build its manifest; afterwards chunks are fetched with HTTP `Range`
-requests and hash-verified. The token is read from the environment at request time, only its *name* is
-stored, and it is never sent to a different host after a redirect (CDN). Use `--copy` to keep chunks on disk.
+If the disk is too small, `--no-keep` stores only the description and reads the data from the place whenever it is needed. That is slow, and it loads the place every time.
 
-From the swarm: `weightswarm pull <root>` (see the operator guide for running nodes).
+### Models you already have
+
+    weightswarm register --scan --dry-run                  # what Ollama, LM Studio, the Hugging Face cache, llama.cpp, GPT4All and Jan have
+    weightswarm register --scan                            # offer them; --app ollama for one program only
+    weightswarm register ./my-model --from hf:org/name     # one folder or file, compared with the place it is from
+    weightswarm versions org/name                          # the same model elsewhere: same files, same weights, other weights
+    weightswarm status                                     # are they still there and unchanged?
+
+The files stay where they are and nothing is copied. A running `weightswarm node` looks at them every five minutes, compares some parts with their hashes, and offers them only while they are there and
+unchanged. If a file is gone, others are not sent to it; when it is back, it is offered again. If its content has changed, it becomes a version of its own (`changed-...`) that **stays private** until you register it again.
+
+A model is offered only when its licence is known to let anyone pass it on. The others are registered for you alone; `--license apache-2.0` says what you know, `--private` keeps one to yourself.
+
+`weightswarm source add MODEL hf:org/name` compares an imported model with a place and records it; nothing is downloaded.
+
+Is a model still complete? `weightswarm sync --seed <peer>` checks everything stored and repairs it. A running `weightswarm node` does that by itself.
 
 List and inspect: `weightswarm list`, `show <ref>`, `verify <ref>`, `status`. A `<ref>` is a name or a manifest root prefix.
 
@@ -66,26 +89,37 @@ or SigLIP towers, Muse Glimmer text decoder; Whisper for speech (`transcribe`); 
 Q8_0, Q2_K–Q8_K, IQ4_NL, IQ4_XS as listed by `CHECKLIST.md`). A model whose `model_type` is not supported
 is refused with a message naming it.
 
+### Several network lines
+
+`--max-paths N` (default 4; 1 turns it off): network paths one connection may use at once, for example Wi-Fi and cable. `--also-at ADDRESS:PORT`: another address this
+node can be reached at, such as a forwarded port. Peers behind ordinary home routers are reached with the help of a peer both sides know; this does not work with
+"symmetric" routers.
+
 ### Speech
 
     weightswarm import ./whisper-tiny --name whisper
     weightswarm transcribe whisper talk.wav                      # the text
     weightswarm transcribe whisper talk.wav --format srt         # subtitles; also: segments, json
-    weightswarm transcribe whisper charla.wav --language es      # detected when not given; --translate writes English
+    weightswarm transcribe whisper charla.mp3 --language es      # detected when not given; --translate writes English
+    weightswarm serve whisper --addr 127.0.0.1:8081              # OpenAI's transcription API for other programs
 
-Input is WAV of any rate (`ffmpeg -i in.mp3 out.wav` converts the rest). Decoding is greedy, one window at a time: a recording that sends the
+Input is WAV, MP3, FLAC, Ogg Vorbis or M4A of any rate (`ffmpeg -i in.webm out.wav` converts the rest). Decoding is greedy, one window at a time: a recording that sends the
 model into repetition is not tried again with other settings, and there are no word-level times.
 
 ## 4. The HTTP API
 
-`serve` speaks a subset of the OpenAI API:
+`serve` speaks a subset of the OpenAI API, and of Ollama's (`/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`). Which programs have been tried with it:
+[INTEGRATIONS.md](INTEGRATIONS.md).
 
 - `POST /v1/chat/completions`, `POST /v1/completions` — `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`,
   `stop`, `stream` (server-sent events), `response_format: {"type": "json_object"}` for JSON-constrained decoding,
   `cache_salt` (requests share cached context only with the same one), `service_tier: "batch"` for work that can wait.
   Message content may be a list of `text` and `image_url` parts; pictures must be `data:image/...;base64,...` URLs.
 - `POST /v1/embeddings` — `input` as text, a list of texts, or token ids; `dimensions` shortens the vectors.
+- `POST /v1/audio/transcriptions`, `/v1/audio/translations` — for Whisper models: a form with `file`, `language`, `response_format` (json, text, srt, vtt, verbose_json).
 - `GET /v1/models`, `GET /health` (no key needed), `GET /metrics` (JSON), `GET /metrics/prometheus` (text exposition).
+
+Tool calls are refused with 400. Without an API key the server answers only to this machine's own names and not to web pages from elsewhere (403).
 
 Errors use `{"error": {"message", "type"}}`. `401` bad key, `408` slow request, `413` body too large,
 `503` all slots busy or too many connections (with `Retry-After`). With `--api-key`, send `Authorization: Bearer <key>`.
@@ -122,7 +156,10 @@ quantize it here.
 
 ## 7. Using another engine on a stored model, and comparing engines
 
+The easiest way is the gateway: `weightswarm node --gateway 127.0.0.1:7448` answers in Hugging Face's place and as a registry for Ollama. [INTEGRATIONS.md](INTEGRATIONS.md) has every program. With files:
+
 ```
+weightswarm use mymodel --in ollama        # or lmstudio, or a folder; one copy on disk serves both
 weightswarm mount mymodel /mnt/ws          # read-only FUSE directory; any engine can open the files in it
 llama-server -m /mnt/ws/model.gguf         # unmodified engine, verified bytes
 weightswarm export mymodel out/            # or write ordinary files
